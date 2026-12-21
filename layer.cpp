@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -225,6 +226,9 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     TemporalFrame f{};
     {
         std::lock_guard guard(resources.mutex);
+        // Consume it here: the previous frame presents on another thread, often
+        // between this frame's view pass and TAA, so a present cannot expire it.
+        const auto p=std::exchange(resources.projection,{});
         const auto& s=cmd.computeSet;
         auto it=resources.sets.find(s.set);
         if(it==resources.sets.end())return;
@@ -235,7 +239,6 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         if(!size.width || !same(size,f.depth.size) || !same(size,f.velocity.size) || x!=(size.width+7)/8 || y!=(size.height+7)/8 ||
            f.color.format!=VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f.velocity.format!=VK_FORMAT_R16G16B16A16_UINT)return;
         if(!getCamera(buffer(s,b,0),size,f.camera)){
-            const auto& p=resources.projection;
             if(p.groupsX!=x || p.groupsY!=y || !getCamera(p.constants,size,f.camera))return;
             if(trace){
                 static unsigned recovered;
@@ -1027,7 +1030,6 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     {
         std::lock_guard guard(resources.mutex);
         family=lookup(resources.queues,q);
-        resources.projection={};
     }
     std::lock_guard guard(effects);
     if(antiLagAvailable)markPresentation();
