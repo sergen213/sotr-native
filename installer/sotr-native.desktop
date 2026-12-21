@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SOTR Native Installer
+Comment=Install the graphics companion for Shadow of the Tomb Raider on Linux
+Exec=sotr-native-installer
+Icon=sotr-native
+Terminal=false
+Categories=Game;

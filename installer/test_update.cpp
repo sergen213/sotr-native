@@ -1,0 +1,120 @@
+#include "update.hpp"
+
+#include <QCoreApplication>
+#include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QTemporaryDir>
+
+#define CHECK(condition) do { if (!(condition)) { qCritical() << __LINE__ << #condition; return 1; } } while (false)
+
+static bool save(const QString& path, const QByteArray& data) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.flush();
+}
+
+static QByteArray load(const QString& path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+// Keep the real Qt reply, streaming and event loop, but never contact GitHub.
+class Fixture final : public QNetworkAccessManager {
+public:
+    QDir files;
+    int images = 0;
+
+    QNetworkReply* createRequest(Operation op, const QNetworkRequest& request, QIODevice* data) override {
+        const QString name = request.url().fileName();
+        if (request.url() != QUrl("https://github.com/sergen213/sotr-native/releases/latest/download/" + name))
+            qFatal("Unexpected update URL");
+        if (name.endsWith(".AppImage"))
+            ++images;
+        return QNetworkAccessManager::createRequest(op, QNetworkRequest(QUrl::fromLocalFile(files.filePath(name))), data);
+    }
+};
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    // The signed fixture is this executable. Only a valid launch can write the receipt.
+    if (argc == 3 && app.arguments()[1] == "--upgrade") {
+        CHECK(qEnvironmentVariableIsEmpty("APPDIR") && qEnvironmentVariableIsEmpty("APPIMAGE"));
+        CHECK(qEnvironmentVariableIsEmpty("QT_PLUGIN_PATH") && qEnvironmentVariableIsEmpty("LD_LIBRARY_PATH"));
+        CHECK(qEnvironmentVariable("APPIMAGE_EXTRACT_AND_RUN") == "1");
+        const auto root = app.arguments()[2];
+        CHECK(QDir::isAbsolutePath(root) && save(root + "/receipt", "upgraded"));
+        return 0;
+    }
+
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const auto root = tmp.filePath("Game Folder");
+    const auto mod = root + "/bin/sotr-native";
+    const auto ready = mod + "/.update-ready";
+    const auto receipt = root + "/receipt";
+    const auto signer = tmp.filePath("sign.sh");
+    const auto key = tmp.filePath("test.pem");
+    const auto pub = tmp.filePath("release-public.pem");
+    const auto asset = tmp.filePath("SOTR-Native-Installer-x86_64.AppImage");
+    const auto manifest = tmp.filePath("manifest.txt");
+    const auto signature = tmp.filePath("manifest.sig");
+    CHECK(QDir().mkpath(mod));
+    CHECK(QFile::copy(QFileInfo(__FILE__).dir().filePath("sign.sh"), signer));
+    CHECK(QFile::copy(app.applicationFilePath(), asset));
+    CHECK(QProcess::execute("openssl", {"genpkey", "-algorithm", "ED25519", "-out", key}) == 0);
+    CHECK(QProcess::execute("openssl", {"pkey", "-in", key, "-pubout", "-out", pub}) == 0);
+    const auto pem = load(pub);
+    const auto sign = [&](const QString& version) {
+        return QProcess::execute("bash", {signer, version, key, asset}) == 0;
+    };
+    Fixture fixture;
+    fixture.files = QDir(tmp.path());
+    const auto check = [&] { return installer::detail::checkUpdate(root, pem, fixture); };
+    const auto apply = [&] { return installer::applyUpdate(root, pem); };
+    CHECK(sign(SOTR_VERSION) && check() == 0 && !QFileInfo::exists(ready));
+    CHECK(sign("0.0.0") && check() != 0 && !QFileInfo::exists(ready));
+    CHECK(save(ready, load(manifest) + load(signature) + load(asset)));
+    CHECK(apply() != 0 && !QFileInfo::exists(ready) && !QFileInfo::exists(receipt));
+    CHECK(!sign("01.2.3"));
+    const auto other = tmp.filePath("other.pem");
+    CHECK(QProcess::execute("openssl", {"genpkey", "-algorithm", "ED25519", "-out", other}) == 0);
+    CHECK(QProcess::execute("bash", {signer, "999999.10.0", other, asset}) != 0);
+    CHECK(sign("999999.10.0"));
+    const auto sig = load(signature);
+    const auto text = load(manifest);
+    CHECK(QFile::remove(signature) && check() != 0);
+    CHECK(save(signature, sig + 'x') && check() != 0);
+    CHECK(save(signature, sig) && save(manifest, text + '\n') && check() != 0);
+    CHECK(QProcess::execute("openssl", {"pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", manifest,
+                                       "-out", signature}) == 0);
+    CHECK(check() != 0 && fixture.images == 0 && !QFileInfo::exists(ready));
+    CHECK(save(manifest, text) && save(signature, sig));
+    CHECK(QFile::rename(asset, asset + ".saved") && save(asset, "tampered"));
+    CHECK(check() != 0 && !QFileInfo::exists(ready));
+    CHECK(QFile::remove(asset) && QFile::rename(asset + ".saved", asset));
+    CHECK(QFile::link(asset, ready));
+    CHECK(check() != 0 && apply() != 0 && QFileInfo(ready).isSymLink());
+    CHECK(QFile::remove(ready));
+
+    CHECK(check() == 0);
+    const auto package = load(ready);
+    CHECK(package == text + sig + load(asset));
+    for (qsizetype offset : {text.size(), package.size() - 1}) {
+        auto corrupted = package;
+        corrupted[offset] ^= 1;
+        CHECK(save(ready, corrupted));
+        CHECK(apply() != 0 && !QFileInfo::exists(ready) && !QFileInfo::exists(receipt));
+    }
+    CHECK(save(ready, package));
+    for (const auto name : {"APPDIR", "APPIMAGE", "QT_PLUGIN_PATH", "LD_LIBRARY_PATH"})
+        qputenv(name, tmp.path().toUtf8());
+    qputenv("APPIMAGE_EXTRACT_AND_RUN", "1");
+    CHECK(apply() == 0 && load(receipt) == "upgraded" && !QFileInfo::exists(ready));
+    CHECK(QFile::remove(receipt));
+    CHECK(apply() == 0 && !QFileInfo::exists(receipt));
+    return 0;
+}

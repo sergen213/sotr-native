@@ -4,7 +4,38 @@ An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam releas
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version.
 
-## 1. Prepare your system
+## Install with the AppImage
+
+**[Download the x86-64 installer](https://github.com/sergen213/sotr-native/releases/latest/download/SOTR-Native-Installer-x86_64.AppImage)** · [All releases and checksums](https://github.com/sergen213/sotr-native/releases)
+
+Use the **native Linux** version from Steam, not Proton. On Steam Deck, switch to **Desktop Mode**. Close the game first. If you built this repository inside `bin/sotr-native/`, keep using the source build: the installer and automatic updater won't overwrite a Git checkout.
+
+1. Right-click `SOTR-Native-Installer-x86_64.AppImage` → **Properties → Permissions**, allow execution, then open it.
+2. Check the game folder and select **Install**. The installer reads Steam’s registered libraries, including mounted external drives and SD cards. If needed, use **Browse** to select the folder containing `ShadowOfTheTombRaider.sh`.
+3. Select **Copy**. In Steam, open **Shadow of the Tomb Raider → Properties → General → Launch Options**. Save any existing options before replacing them. Paste this line while the installer is open:
+
+   ```sh
+   ./bin/sotr-native/run %command%
+   ```
+
+4. Start the game from Steam. See [in-game settings](#4-choose-your-settings).
+
+The installer leaves `sotr-native.so`, the `sotr-native/` launcher folder, and a reusable `SOTR-Native-Installer-x86_64.AppImage` **inside the game’s `bin/` folder**. It doesn’t edit Steam settings, game binaries or saves. After reinstalling your OS, reconnect the game library in Steam, open the saved AppImage and copy the launch option again. Your personal graphics preferences live outside the game and may need to be reset.
+
+### Automatic updates
+
+AppImage and Decky installs check [GitHub Releases](https://github.com/sergen213/sotr-native/releases) in the background at most once per day when you play. Only newer companion releases signed with the project’s Ed25519 key are accepted. The launcher applies a verified download on the **next launch**, before the game loads the layer. No service runs at login. If you’re offline or verification fails, the game keeps using the installed copy. To skip update checks and installation, use `SOTR_AUTO_UPDATE=0 ./bin/sotr-native/run %command%`.
+
+### Optional Decky plugin
+
+**[Download the Decky ZIP](https://github.com/sergen213/sotr-native/releases/latest/download/SOTR-Native-Decky.zip)**. This is a manual install for [Decky Loader](https://wiki.deckbrew.xyz/en/user-guide/home), not a Decky Store plugin. Read [Deckbrew’s safety guidance](https://wiki.deckbrew.xyz/en/user-guide/plugin-safety) before installing a plugin outside the store.
+
+1. Close the game. In Decky’s developer settings, install the ZIP or paste its download URL. Do not use the GitHub source archive.
+2. Open **Quick Access → Decky → SOTR Native → Use SOTR Native**. This installs the bundled companion and sets this game’s launch option without root. For multiple installs or unsupported custom launch commands, use Desktop Mode instead.
+
+Disable the toggle before removing the plugin to restore the previous launch options. The companion updates independently of the plugin.
+
+## 1. Prepare your system to build from source
 
 - Use x86-64 Linux with a Vulkan 1.2 or newer driver. In Steam → **Properties → Compatibility**, don’t force Proton.
 - Install Git, CMake 3.22+, Ninja, a C compiler, a C++20 compiler, Python 3.9+ and `glslangValidator`.
@@ -35,7 +66,30 @@ CMake builds only the required [AMD FidelityFX SDK](https://github.com/GPUOpen-L
 
 For existing checkouts, add `-DYAMI=/absolute/path/to/etiyami` and `-DUNDERWORLD=/absolute/path/to/openunderworld` to the configure command. To reuse matching generated shaders instead of running Python, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
-## 3. Install and launch
+### Build the installer instead
+
+On x86-64 Linux, also install Qt 6.4+ Widgets and Network with XCB, Wayland and OpenSSL plugins, OpenSSL 3 development files and CLI, `qmake6`, `linuxdeploy`, `file`, `desktop-file-utils` and `appimagetool`. Use a separate build directory so packaging never writes into the game. To build for other distributions, use an older compatible system such as Ubuntu 24.04 rather than a rolling-release host.
+
+```sh
+cmake -S sotr-native -B build-appimage -G Ninja -DCMAKE_BUILD_TYPE=Release -DSOTR_BUILD_INSTALLER=ON
+cmake --build build-appimage -j4
+ctest --test-dir build-appimage --output-on-failure
+bash sotr-native/installer/package.sh build-appimage
+```
+
+The installer and its SHA-256 checksum appear in `build-appimage/`. For offline packaging, set `APPIMAGE_RUNTIME` to a local x86-64 AppImage type 2 runtime.
+
+To package the optional Decky plugin, use Node 22.18+ and pnpm from `sotr-native/decky/`:
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm test
+pnpm run zip ../../build-appimage/SOTR-Native-Installer-x86_64.AppImage
+```
+
+Maintainers: set a higher project version in `CMakeLists.txt` for each release. Run `bash sotr-native/installer/sign.sh VERSION /path/to/private-key.pem build-appimage/SOTR-Native-Installer-x86_64.AppImage` using the key matching `installer/release-public.pem`. Upload the AppImage, `manifest.txt` and `manifest.sig` together to a stable GitHub release. **Never commit or upload the private key.**
+
+## 3. Install and launch manually
 
 Close the game. In Steam, choose **Manage → Browse local files**. If your library is elsewhere, change `game` below to that folder. Keep the quotes around the path.
 
@@ -44,10 +98,9 @@ game="$HOME/.local/share/Steam/steamapps/common/Shadow of the Tomb Raider"
 install -Dm755 sotr-native/run "$game/bin/sotr-native/run"
 install -Dm644 sotr-native/sotr.json "$game/bin/sotr-native/sotr.json"
 install -Dm755 sotr-native.so "$game/bin/sotr-native.so"
-printf '"%s/bin/sotr-native/run" %%command%%\n' "$game"
 ```
 
-Copy the **line printed by `printf`**, including the quotes and `%command%`, into Steam → **Properties → General → Launch Options**. Start the game from Steam. The wrapper can skip Feral’s launcher; look for the new options **in the game**.
+Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General → Launch Options**. Start the game from Steam. The wrapper can skip Feral’s launcher; look for the new options **in the game**.
 
 ## 4. Choose your settings
 

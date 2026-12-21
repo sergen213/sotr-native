@@ -39,6 +39,18 @@ steam_host() {
     echo 'sotr-native: using host libraries (SOTR_STEAM_RUNTIME=1 for stock runtime).' >&2
     exec ${hud:+"$hud"} "$wrapper" -- "$reaper" SteamLaunch AppId=750920 -- "$here/run" --direct "$@"
 }
+# Check off the game thread. Only an already downloaded, verified release
+# can be applied at startup, before the Vulkan loader maps the library.
+installer="$here/../SOTR-Native-Installer-x86_64.AppImage"
+if [ "${1-}" != --direct ] && [ "${SteamAppId:-750920}" = 750920 ] &&
+   [ "${SOTR_AUTO_UPDATE:-1}" = 1 ] && [ "${SOTR_DISABLE:-0}" != 1 ] &&
+   [ -x "$installer" ] && [ ! -d "$here/.git" ]; then
+    if [ -f "$here/.update-ready" ]; then
+        LD_PRELOAD= LD_LIBRARY_PATH= APPIMAGE_EXTRACT_AND_RUN=1 "$installer" --apply || :
+    elif [ ! -f "$here/.last-check" ] || [ -n "$(find "$here/.last-check" -mtime +0 -print)" ]; then
+        LD_PRELOAD= LD_LIBRARY_PATH= APPIMAGE_EXTRACT_AND_RUN=1 "$installer" --check </dev/null >/dev/null 2>&1 &
+    fi
+fi
 if [ "${SOTR_STEAM_RUNTIME:-0}" != 1 ]; then
     steam_host "$@"
 fi
