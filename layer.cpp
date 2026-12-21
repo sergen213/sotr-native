@@ -1,0 +1,1290 @@
+#include "casters.hpp"
+#include "cortao.hpp"
+#include "menu.hpp"
+#include <atomic>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <unistd.h>
+
+namespace sotr {
+namespace {
+// Hash translated SPIR-V, not addresses or allocation order. An unknown permutation
+// stays on the game's normal path. All matched resources are borrowed for recording only.
+constexpr uint64_t taa = 0xf6f3af0eff144315, scale = 0x2b9901f511de669c, composite = 0xfad4bd8cd61168d5;
+// The game selects this variant when compositing a second premultiplied
+// layer before color grading. It still has the same final HUD and LUT.
+constexpr uint64_t layeredComposite = 0x292fe47a42f0ea9f;
+constexpr uint64_t resolve = 0xb698848aa5f62af5;
+constexpr uint64_t sun = 0xa70a04b00438d141;
+constexpr uint64_t spot = 0x05461c27c0fd8a86;
+constexpr uint64_t btao = 0x3c67a6bb86b03a92;
+// Both use idx_uniforms2_cs, including the exact jittered projection used by TAA.
+constexpr uint64_t viewPass = 0x5246472903b08b15, depthPass = 0x85bf2f4f060340a4;
+const bool trace = [] { auto v=std::getenv("SOTR_TRACE");return v && !std::strcmp(v,"1"); }();
+bool enabled(const char* key) {
+    auto value = std::getenv(key);
+    return !value || std::strcmp(value,"0") != 0;
+}
+struct Buffer { VkDeviceMemory memory; VkDeviceSize offset, size; };
+struct Mapping { const unsigned char* ptr; VkDeviceSize offset, size; };
+struct ImageInfo { VkExtent2D size; bool single; };
+struct View { Image image; uint32_t layer; bool sunDepth, sunMask, whole; };
+struct SunLayouts { VkImageLayout mask, depth; };
+struct Bindings {
+    VkDescriptorImageInfo images[11]{};
+    VkDescriptorBufferInfo buffers[8]{};
+    std::array<unsigned,8> dynamicIndex{};
+    uint32_t dynamicCount{};
+};
+struct Template {
+    std::vector<VkDescriptorUpdateTemplateEntry> fields;
+    std::array<unsigned,8> dynamicIndex{};
+    unsigned dynamicCount{};
+};
+struct Targets {
+    VkImage image{};
+    uint32_t layer{};
+    bool sunDepth{};
+    VkImageView mask{};
+    VkImage depth{};
+};
+struct BoundSet {
+    VkDescriptorSet set{};
+    VkPipelineLayout layout{};
+    uint32_t count{};
+    uint32_t offsets[16]{};
+};
+struct Command {
+    VkPipeline compute{};
+    VkPipeline graphicsPipe{};
+    CasterPipeline caster{};
+    FeedbackStream stream{};
+    bool casting{};
+    uint32_t activeQueries{};
+    uint64_t cs{}, ps{};
+    BoundSet computeSet{}, graphics[2]{};
+    VkFramebuffer framebuffer{};
+    VkRenderPass pass{};
+    bool nativeResolve{};
+    ShadowFrame directional{};
+    uint32_t sunCascades{};
+    uint64_t shadowFrame{}, recording{};
+    VkRect2D shadowArea{};
+    Image hud{}, lut{}, sceneOverlay{};
+    VkDescriptorBufferInfo constants{};
+};
+struct Resources {
+    std::mutex mutex;
+    std::unordered_map<VkImage, ImageInfo> images;
+    std::unordered_map<VkImage,VkFormat> shadowImages;
+    std::unordered_map<VkRenderPass,SunLayouts> sunLayouts;
+    std::unordered_set<VkRenderPass> atlasClears;
+    std::unordered_map<VkImageView, View> views;
+    std::unordered_map<VkFramebuffer, Targets> targets;
+    std::unordered_map<VkRenderPass,VkImageLayout> layouts;
+    std::unordered_map<VkBuffer, Buffer> buffers;
+    std::unordered_map<VkDeviceMemory, Mapping> maps;
+    std::unordered_map<VkSampler,VkCompareOp> samplers;
+    std::unordered_map<VkDescriptorUpdateTemplate, Template> templates;
+    std::unordered_map<VkDescriptorSet, Bindings> sets;
+    std::unordered_map<VkDescriptorPool,std::vector<VkDescriptorSet>> pools;
+    std::unordered_map<VkCommandBuffer,VkCommandPool> commandPools;
+    uint64_t nextRecording{};
+    std::unordered_map<VkShaderModule,uint64_t> modules;
+    std::unordered_map<VkPipeline,uint64_t> pipelines;
+    std::unordered_map<VkQueue,uint32_t> queues;
+    struct Projection {
+        VkDescriptorBufferInfo constants{};
+        uint32_t groupsX{}, groupsY{};
+    } projection;
+    std::unordered_set<uint64_t> reported;
+};
+Resources resources;
+Device gpu{};
+PFN_vkGetInstanceProcAddr nextInstance;
+PFN_vkGetDeviceProcAddr nextDevice;
+VkSwapchainKHR swapchain;
+VkSwapchainCreateInfoKHR surface{};
+uint32_t surfaceMinImages{};
+bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, antiLagAvailable{}, cortaoAvailable{};
+std::atomic<bool> rt{}, fsr{}, fg{};
+// The game records into independent command buffers on worker threads. Only
+// identified passes enter the effects lock, never ordinary draws.
+thread_local std::unordered_map<VkCommandBuffer,Command> commands;
+std::mutex effects;
+std::condition_variable outputConsumed;
+std::thread::id presenter;
+uint64_t serial{1}, scaled{}, composed{};
+VkExtent2D inputSize{};
+Output output{};
+bool ready{}, displayed{};
+// UnregisterResourcesVK retires D's views when recording D+3, not D+4.
+// Advance only after a real SDK dispatch, not on skipped/menu presents.
+std::array<VkFence,3> fences{};
+unsigned slot{};
+void updateOptions() {
+    rt=selected(SunShadows);
+    fsr=selected(Upscaling);
+    // The game may composite front-end UI after the HUD draw we intercept.
+    // Never interpolate a menu, loading screen, or the transition into one.
+    fg=selected(Generation) && inGameplay();
+}
+
+bool same(VkExtent2D a,VkExtent2D b) { return a.width==b.width && a.height==b.height; }
+template<class Map> auto lookup(const Map& map,typename Map::key_type key) {
+    auto i=map.find(key);
+    return i==map.end()?typename Map::mapped_type{}:i->second;
+}
+Image image(const Bindings& b,unsigned slot) {
+    auto in=b.images[slot];
+    auto result=lookup(resources.views,in.imageView).image;
+    result.layout=in.imageLayout;
+    return result;
+}
+VkDescriptorBufferInfo buffer(const BoundSet& set,const Bindings& b,unsigned slot) {
+    auto result=b.buffers[slot];
+    if(const unsigned ordinal=b.dynamicIndex[slot]) {
+        if(ordinal>set.count)return {};
+        result.offset+=set.offsets[ordinal-1];
+    }
+    if(result.range==VK_WHOLE_SIZE) {
+        const auto size=lookup(resources.buffers,result.buffer).size;
+        if(result.offset>=size)return {};
+        result.range=size-result.offset;
+    }
+    return result;
+}
+bool getCamera(const VkDescriptorBufferInfo& info,VkExtent2D size,Camera& camera) {
+    // idx_uniforms2_cs: r18.zw are distances in centimetres. r75..78
+    // contain this draw's projection, including the jitter actually applied.
+    auto buf=lookup(resources.buffers,info.buffer);
+    auto map=lookup(resources.maps,buf.memory);
+    constexpr size_t bytes=78*16;
+    if(!map.ptr || info.range<bytes || buf.offset+info.offset<map.offset) return false;
+    auto offset=buf.offset+info.offset-map.offset;
+    if(offset>map.size || bytes>map.size-offset) return false;
+    auto value=[&](unsigned row,unsigned col) {
+        float result;
+        std::memcpy(&result,map.ptr+offset+row*16+col*4,4);
+        return result;
+    };
+    camera={value(77,0)*size.width*.5f,-value(77,1)*size.height*.5f,
+            value(18,2)*.01f,value(18,3)*.01f,2.f*std::atan(1.f/value(76,1)),value(77,2)<0};
+    return camera.nearPlane>0 && camera.farPlane>camera.nearPlane && camera.verticalFov>0 && camera.verticalFov<3.14f &&
+           std::abs(camera.jitterX)<1.1f && std::abs(camera.jitterY)<1.1f;
+}
+void resetTemporal() {
+    drainPresentation();
+    vkDeviceWaitIdle(gpu.device);
+    for(auto& fence:fences){
+        if(fence)vkDestroyFence(gpu.device,fence,nullptr);
+        fence={};
+    }
+    slot=0;
+    destroyPresentation();
+    destroyTemporal();
+    output={}; inputSize={}; ready=displayed=false;
+}
+void resetEffects() {
+    if(!swapchain) return;
+    resetTemporal();
+    destroyCortao();
+    destroyShadows();
+    destroyScene();
+}
+void restore(VkCommandBuffer cb,const Command& cmd) {
+    const auto& s=cmd.computeSet;
+    vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,cmd.compute);
+    vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,s.layout,0,1,&s.set,s.count,s.offsets);
+}
+// Survival Instinct substitutes an unmapped 64 KiB buffer at the TAA pass.
+// Retain the same frame's earlier view binding, never a previous camera/jitter.
+void rememberProjection(const BoundSet& s,unsigned slot,uint32_t x,uint32_t y){
+    std::lock_guard guard(resources.mutex);
+    auto it=resources.sets.find(s.set);
+    if(it==resources.sets.end())return;
+    auto info=buffer(s,it->second,slot);
+    if(info.range==112*16 && resources.maps.contains(lookup(resources.buffers,info.buffer).memory))
+        resources.projection={info,x,y};
+}
+void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
+    TemporalFrame f{};
+    {
+        std::lock_guard guard(resources.mutex);
+        const auto& s=cmd.computeSet;
+        auto it=resources.sets.find(s.set);
+        if(it==resources.sets.end())return;
+        auto& b=it->second;
+        f.color=image(b,2); f.velocity=image(b,4); f.depth=image(b,5);
+        f.directColor=lookup(resources.views,f.color.view).whole;
+        auto size=f.color.size;
+        if(!size.width || !same(size,f.depth.size) || !same(size,f.velocity.size) || x!=(size.width+7)/8 || y!=(size.height+7)/8 ||
+           f.color.format!=VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f.velocity.format!=VK_FORMAT_R16G16B16A16_UINT)return;
+        if(!getCamera(buffer(s,b,0),size,f.camera)){
+            const auto& p=resources.projection;
+            if(p.groupsX!=x || p.groupsY!=y || !getCamera(p.constants,size,f.camera))return;
+            if(trace){
+                static unsigned recovered;
+                if(++recovered==1 || recovered%240==0)
+                    std::fprintf(stderr,"[SOTR] Same-frame view projection: %u frames\n",recovered);
+            }
+        }
+    }
+    std::unique_lock guard(effects);
+    // Feral can record the next TAA before its queue worker consumes the
+    // previous scaled frame. Don't drop that TAA and reset the following pair.
+    if(output.upscaled.image && displayed && fg && presenter!=std::thread::id{} &&
+       presenter!=std::this_thread::get_id()){
+        const auto previous=serial;
+        const auto chain=swapchain;
+        // Release effects while waiting. A duplicate pass or a submit that
+        // depends on this recorder must still fall back to the game's own TAA.
+        if(!outputConsumed.wait_for(guard,std::chrono::milliseconds(20),[&]{return serial!=previous;}) ||
+           swapchain!=chain || !fsr)return;
+    }
+    f.outputSize=surface.imageExtent;
+    if(!swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return;
+    if(fences[slot] && vkWaitForFences(gpu.device,1,&fences[slot],VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return;
+    // Caster draws for this frame may already be recorded against the live scene.
+    if(!same(inputSize,f.color.size)){
+        if(inputSize.width)resetTemporal();
+        std::fprintf(stderr,"[SOTR] Render size %ux%u -> %ux%u (direct color %d)\n",
+                     f.color.size.width,f.color.size.height,f.outputSize.width,f.outputSize.height,f.directColor);
+    }
+    inputSize=f.color.size;
+    f.serial=serial; f.generate=fg;
+    output=temporal(gpu,cb,f);
+    ready=output.upscaled.image!=VK_NULL_HANDLE;
+    displayed=false;
+    restore(cb,cmd);
+    if(!scaled || serial%600==0) std::fprintf(stderr,"[SOTR] TAA %lu: %ux%u -> %ux%u jitter %.3f %.3f clip %.3f..%.1f fov %.3f reverse %d; FSR %d FG %d\n",serial,inputSize.width,inputSize.height,f.outputSize.width,f.outputSize.height,f.camera.jitterX,f.camera.jitterY,f.camera.nearPlane,f.camera.farPlane,f.camera.verticalFov,f.camera.reversed,ready,output.generated.image!=VK_NULL_HANDLE);
+}
+bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
+    Image target;
+    {
+        std::lock_guard guard(resources.mutex);
+        if(native){
+            target.image=lookup(resources.targets,cmd.framebuffer).image;
+            target.layout=lookup(resources.layouts,cmd.pass);
+            target.size=lookup(resources.images,target.image).size;
+            if(target.layout==VK_IMAGE_LAYOUT_UNDEFINED)return false;
+        }else{
+            auto it=resources.sets.find(cmd.computeSet.set);
+            if(it==resources.sets.end())return false;
+            target=image(it->second,2);
+            if(target.format!=VK_FORMAT_R8G8B8A8_UNORM || target.layout!=VK_IMAGE_LAYOUT_GENERAL)return false;
+        }
+    }
+    std::lock_guard guard(effects);
+    if(!ready || !target.image || !same(target.size,output.upscaled.size))return false;
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    barrier.oldLayout=target.layout;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.image=target.image;
+    barrier.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT; barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier barriers[]{barrier,barrier};
+    barriers[1].image=output.upscaled.image;
+    barriers[1].oldLayout=VK_IMAGE_LAYOUT_GENERAL;
+    barriers[1].newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barriers[1].dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,2,barriers);
+    const VkImageSubresourceLayers level{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+    if(native){
+        VkImageBlit blit{};
+        blit.srcSubresource=blit.dstSubresource=level;
+        blit.srcOffsets[1]=blit.dstOffsets[1]={int(target.size.width),int(target.size.height),1};
+        vkCmdBlitImage(cb,output.upscaled.image,barriers[1].newLayout,target.image,barriers[0].newLayout,1,&blit,VK_FILTER_NEAREST);
+    }else{
+        VkImageCopy copy{};
+        copy.srcSubresource=copy.dstSubresource=level;
+        copy.extent={target.size.width,target.size.height,1};
+        vkCmdCopyImage(cb,output.upscaled.image,barriers[1].newLayout,target.image,barriers[0].newLayout,1,&copy);
+    }
+    for(auto& b:barriers){
+        std::swap(b.oldLayout,b.newLayout);
+        b.srcAccessMask=b.dstAccessMask;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+    }
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,2,barriers);
+    ready=false;displayed=true;
+    if(++scaled==1 || scaled%600==0)std::fprintf(stderr,"[SOTR] FSR outputs %lu\n",scaled);
+    return true;
+}
+// Both callers hold resources.mutex. Only shadow recordings need an identity.
+void shadowRecording(VkCommandBuffer cb,Command& cmd,ShadowFrame& frame){
+    if(!gpu.cutouts)return;
+    if(!cmd.recording)cmd.recording=++resources.nextRecording;
+    frame.recording=cmd.recording;
+    frame.commandPool=lookup(resources.commandPools,cb);
+}
+const unsigned char* mappedUniform(const VkDescriptorBufferInfo& info,VkDeviceSize bytes){
+    if(!info.buffer || info.range<bytes)return nullptr;
+    const auto buf=lookup(resources.buffers,info.buffer);
+    const auto map=lookup(resources.maps,buf.memory);
+    if(!map.ptr || buf.offset+info.offset<map.offset)return nullptr;
+    const auto offset=buf.offset+info.offset-map.offset;
+    if(offset>map.size || bytes>map.size-offset)return nullptr;
+    return map.ptr+offset;
+}
+ShadowFrame getShadow(VkCommandBuffer cb,Command& cmd) {
+    const auto& set=cmd.graphics[0];
+    auto it=resources.sets.find(set.set);
+    auto target=lookup(resources.targets,cmd.framebuffer);
+    auto layouts=lookup(resources.sunLayouts,cmd.pass);
+    if(it==resources.sets.end() || !target.mask || !layouts.mask || !layouts.depth)return {};
+    const auto& b=it->second;
+    ShadowFrame f{};
+    f.mask={target.image,target.mask,lookup(resources.images,target.image).size,VK_FORMAT_R8_UNORM,layouts.mask};
+    f.maskLayer=target.layer;
+    f.depth=image(b,2);
+    if(!f.depth.view || f.depth.image!=target.depth || !same(f.mask.size,f.depth.size) ||
+       !same(f.mask.size,cmd.shadowArea.extent) || cmd.shadowArea.offset.x || cmd.shadowArea.offset.y)return {};
+    f.depth.layout=layouts.depth;
+    const auto atlas=lookup(resources.views,b.images[5].imageView);
+    if(atlas.layer!=0 || atlas.image.format!=VK_FORMAT_D16_UNORM)return {};
+    f.atlas=atlas.image.image;
+    f.compare=lookup(resources.samplers,b.images[8].sampler);
+    if(f.compare!=VK_COMPARE_OP_GREATER && f.compare!=VK_COMPARE_OP_GREATER_OR_EQUAL &&
+       f.compare!=VK_COMPARE_OP_LESS && f.compare!=VK_COMPARE_OP_LESS_OR_EQUAL)return {};
+    f.constants[0]=buffer(set,b,0);
+    f.constants[1]=buffer(set,b,1);
+    if(!f.constants[0].buffer || !f.constants[1].buffer ||
+       f.constants[0].range<94*16 || f.constants[1].range<12*16)return {};
+    // The receiver's c[93].y is the last active cascade, not the RT quality.
+    cmd.sunCascades=shadowCascades;
+    if(const auto camera=mappedUniform(f.constants[0],94*16)){
+        uint32_t last;
+        std::memcpy(&last,camera+93*16+4,sizeof(last));
+        if(last<shadowCascades)cmd.sunCascades=last+1;
+    }
+    shadowRecording(cb,cmd,f);
+    return f;
+}
+void onShadow(VkCommandBuffer cb,Command& cmd) {
+    std::lock_guard guard(effects);
+    if(!rt)return;
+    shadows(gpu,cb,cmd.shadowFrame,cmd.sunCascades,cmd.directional);
+    // Unlike an intercepted dispatch, a graphics pass may precede all compute binds.
+    if(cmd.compute)vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,cmd.compute);
+    const auto& s=cmd.computeSet;
+    if(s.set)vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,s.layout,0,1,&s.set,s.count,s.offsets);
+}
+void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
+    // Sunlight and local lights have independent masks. A valid sun atlas
+    // can be entirely occluded indoors while spotlights illuminate the room.
+    const uint64_t frame=casterFrame();
+    ShadowFrame f{};
+    VkDescriptorBufferInfo records{};
+    {
+        std::lock_guard guard(resources.mutex);
+        const auto& set=cmd.computeSet;
+        auto it=resources.sets.find(set.set);
+        if(it==resources.sets.end())return;
+        const auto& b=it->second;
+        f.depth=image(b,2);
+        f.mask=image(b,6);
+        if(!f.depth.view || !f.mask.view || !same(f.depth.size,f.mask.size) ||
+           f.mask.format!=VK_FORMAT_R8_UNORM || f.mask.layout!=VK_IMAGE_LAYOUT_GENERAL ||
+           (f.mask.size.width+7)/8!=x || (f.mask.size.height+7)/8!=y)return;
+        f.constants[0]=buffer(set,b,0);
+        f.constants[1]=buffer(set,b,1);
+        records=buffer(set,b,4);
+        if(!f.constants[0].buffer || !f.constants[1].buffer || !records.buffer ||
+           f.constants[0].range<83*16 || f.constants[1].range<5*16)return;
+        shadowRecording(cb,cmd,f);
+    }
+    std::lock_guard guard(effects);
+    if(buildReceivers(gpu,cb,frame,f))localShadows(gpu,cb,f,records);
+    restore(cb,cmd);
+}
+// Replace only the visibility writer. The game filters the R16F result,
+// reprojects it with motion vectors and applies it to indirect lighting.
+bool onCortao(VkCommandBuffer cb,const Command& cmd,uint32_t x,uint32_t y) {
+    Image depth,normals,mask;
+    VkDescriptorBufferInfo camera;
+    {
+        std::lock_guard guard(resources.mutex);
+        const auto& set=cmd.computeSet;
+        auto it=resources.sets.find(set.set);
+        if(it==resources.sets.end())return false;
+        const auto& b=it->second;
+        camera=buffer(set,b,1);
+        depth=image(b,2);
+        normals=image(b,3);
+        mask=image(b,4);
+    }
+    if(x!=(mask.size.width+7)/8 || y!=(mask.size.height+7)/8)return false;
+    std::lock_guard guard(effects);
+    if(!swapchain || !cortao(gpu,cb,depth,normals,mask,camera))return false;
+    restore(cb,cmd);
+    return true;
+}
+void cmdDispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){
+    if(z==1){
+        auto& cmd=commands[cb];
+        if(cmd.cs==btao && selected(Cortao) && onCortao(cb,cmd,x,y))return;
+        // The game's CAS pass has one write-only output and no side effects.
+        // Never shade the whole display just to overwrite it with FSR.
+        if(cmd.cs==scale && fsr && cmd.computeSet.set && onScale(cb,cmd))return;
+        vkCmdDispatch(cb,x,y,z);
+        if(cmd.cs==taa && fsr && cmd.computeSet.set)onTaa(cb,cmd,x,y);
+        else if((cmd.cs==viewPass || cmd.cs==depthPass) && fsr)
+            rememberProjection(cmd.computeSet,cmd.cs==viewPass?1:0,x,y);
+        else if(cmd.cs==spot && rt && cmd.computeSet.set)onSpot(cb,cmd,x,y);
+    }else vkCmdDispatch(cb,x,y,z);
+}
+void cmdBeginQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index,VkQueryControlFlags flags){
+    auto& cmd=commands[cb];
+    cmd.stream.end(cb);
+    ++cmd.activeQueries;
+    vkCmdBeginQuery(cb,pool,index,flags);
+}
+void cmdEndQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index){
+    vkCmdEndQuery(cb,pool,index);
+    --commands[cb].activeQueries;
+}
+// The cutout programs use set 1, with tightly packed vec4 rows in UBOs 0 and 2.
+// Copy only the current draw's constants while its descriptor mapping is live.
+bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cutout& out){
+    std::lock_guard guard(resources.mutex);
+    const auto it=resources.sets.find(set.set);
+    if(it==resources.sets.end() || it->second.dynamicCount!=set.count)return false;
+    const auto& b=it->second;
+    using M=CasterMaterial;
+    const bool dual=material==M::MaskedAlpha || material==M::Layered ||
+                    material==M::LayeredDetail || material==M::LayeredTerrain;
+    const bool fade=material==M::Fade || material==M::FadeScaledAlpha || dual;
+    const bool instanced=material==M::InstanceAlpha || material==M::FadeAlpha;
+    const auto object=mappedUniform(buffer(set,b,0),fade || instanced?16ull*(instances+3ull):36);
+    if(!object)return false;
+    auto value=[](const unsigned char* p,unsigned row,unsigned component){
+        float x;
+        std::memcpy(&x,p+row*16+component*4,sizeof(x));
+        return x;
+    };
+    // The first image in a fading LOD pair is screen-space noise, not a
+    // material texture. Select the dominant LOD at the median dither value;
+    // projecting the noise onto a ray would crawl as the atlas moves.
+    const float cutoff=material==M::FadeAlpha?0.53f:value(object,2,0);
+    if(textured(material) && (!(cutoff>0) || !std::isfinite(cutoff) || (!instanced && cutoff>1)))return false;
+    out.material=instanced?M::InstanceAlpha:material;
+    out.cutoff=cutoff;
+    if(fade || instanced) {
+        for(uint32_t i=0;i<instances;++i) {
+            const auto row=i+3;
+            const bool hidden=fade && (0.5f*value(object,row,1)+value(object,row,2))*value(object,row,3)<0;
+            const float opacity=instanced?value(object,row,0):1.0f;
+            if(!std::isfinite(opacity))return false;
+            float threshold=-1;
+            if(!hidden && opacity>0) {
+                if(material==M::FadeAlpha && value(object,row,3)<0)return false;
+                // The shader tests sampled alpha * instance opacity against cutoff.
+                // Thresholds above one must stay above one, not cast a solid leaf.
+                threshold=material==M::Fade?1.0f:cutoff/opacity;
+                if(!std::isfinite(threshold) || !(threshold>0))return false;
+            }
+            if(!i)out.cutoff=threshold;
+            if(threshold!=out.cutoff && !out.instanceCount) {
+                if(instances>maxDraws || !textured(material))return false;
+                out.instanceCount=instances;
+                std::fill_n(out.cutoffs,i,out.cutoff);
+            }
+            if(out.instanceCount)out.cutoffs[i]=threshold;
+        }
+        if(!out.instanceCount && out.cutoff<0) {
+            out.visible=false;
+            return true;
+        }
+    }
+    if(material==M::Fade)return cutoff<=1;
+    if(material==M::FadeScaledAlpha)out.material=M::ScaledAlpha;
+    // Material UV transforms are device-local, not necessarily mapped.
+    out.constants=buffer(set,b,2);
+    const unsigned rows=material==M::LayeredDetail?13:material==M::LayeredTerrain?21:dual?4:3;
+    if(!out.constants.buffer || out.constants.range<rows*16)return false;
+    const unsigned sampler=dual?6:material==M::InstanceAlpha?4:5;
+    auto bind=[&](VkDescriptorImageInfo& image,unsigned slot) {
+        image=b.images[slot];
+        image.sampler=b.images[sampler].sampler;
+        return image.imageView && image.sampler &&
+               (image.imageLayout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                image.imageLayout==VK_IMAGE_LAYOUT_GENERAL);
+    };
+    if(dual)return bind(out.image,5) && bind(out.mask,material==M::Layered?3:4);
+    return bind(out.image,fade || material==M::FadeAlpha?4:3);
+}
+template<class Draw>
+void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,bool indexed,Draw draw){
+    auto& cmd=commands[cb];
+    if(!cmd.casting || !count || !instances)return draw();
+    if(!cmd.caster.pipeline && !cmd.activeQueries) {
+        cmd.caster=casterPipeline(cmd.graphicsPipe);
+        // This variant preserves rasterization and alpha testing even when
+        // feedback is inactive. Leave it bound for the whole draw batch.
+        if(cmd.caster.pipeline)vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.caster.pipeline);
+    }
+    const auto material=cmd.caster.material;
+    const uint64_t triangles=cmd.caster.strip?count-std::min(count,2u):count/3;
+    Cutout cutout;
+    if(cmd.activeQueries || !cmd.caster.pipeline ||
+       (material!=CasterMaterial::Opaque && (!gpu.cutouts || !getCutout(cmd.graphics[1],material,instances,cutout)))) {
+        cmd.stream.end(cb);
+        skipCaster(cb);
+    } else if(!cutout.visible) {
+        // The alternate LOD owns this draw. Keep its original raster pass.
+        cmd.stream.end(cb);
+    } else if(!beginStream(cb,cmd.stream,triangles*instances,textured(material)?&cutout:nullptr,
+                           indexed && cmd.caster.restart)) {
+        cmd.stream.end(cb);
+    }
+    draw();
+    if(cmd.stream.counter)cmd.stream.end(cb);
+}
+// Indirect draws don't have a CPU-visible post-assembly vertex count.
+template<auto& fn,typename... Args>
+void indirectDraw(VkCommandBuffer cb,Args... args) {
+    auto& cmd=commands[cb];
+    if(cmd.casting) {
+        cmd.stream.end(cb);
+        skipCaster(cb);
+    }
+    fn(cb,args...);
+}
+void cmdDrawIndexed(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t first,int32_t offset,uint32_t base){
+    captureDraw(cb,count,instances,true,[&]{vkCmdDrawIndexed(cb,count,instances,first,offset,base);});
+}
+void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t first,uint32_t base){
+    captureDraw(cb,vertices,instances,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
+    if(!active || (vertices!=3 && vertices!=4))return;
+    auto& cmd=commands[cb];
+    if(fsr && cmd.ps==resolve) cmd.nativeResolve=true;
+    else if(rt && cmd.ps==sun){
+        std::lock_guard guard(resources.mutex);
+        cmd.directional=getShadow(cb,cmd);
+    }else if(fg && (cmd.ps==composite || cmd.ps==layeredComposite)){
+        std::lock_guard guard(resources.mutex);
+        auto& s=cmd.graphics[1];
+        auto it=resources.sets.find(s.set);
+        if(it==resources.sets.end())return;
+        cmd.hud=image(it->second,2);cmd.lut=image(it->second,3);
+        cmd.sceneOverlay=cmd.ps==layeredComposite ? image(it->second,4) : Image{};
+        cmd.constants=buffer(s,it->second,0);
+    }else if(trace && fg && cmd.ps && cmd.ps!=sun && cmd.ps!=resolve){
+        std::lock_guard guard(resources.mutex);
+        const auto it=resources.sets.find(cmd.graphics[1].set);
+        if(it!=resources.sets.end() && image(it->second,3).format==VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+           resources.reported.insert(cmd.ps).second)
+            std::fprintf(stderr,"[SOTR] Unmatched fullscreen LUT candidate %016lx\n",cmd.ps);
+    }
+}
+void cmdEndRenderPass(VkCommandBuffer cb){
+    auto& cmd=commands[cb];
+    cmd.stream.end(cb);
+    vkCmdEndRenderPass(cb);
+    if(cmd.casting){
+        if(cmd.caster.pipeline) {
+            vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.graphicsPipe);
+            cmd.caster={};
+        }
+        endCasters(cb);
+        cmd.casting=false;
+    }
+    if(cmd.directional.mask.view){
+        onShadow(cb,cmd);
+        cmd.directional={};
+    }
+    if(cmd.nativeResolve){onScale(cb,cmd,true);cmd.nativeResolve=false;}
+    if(!fg)return;
+    if(!cmd.hud.view || !cmd.lut.view || !cmd.constants.buffer)return;
+    std::lock_guard guard(effects);
+    if(displayed && output.generated.image && captureHud(gpu,cb,cmd.hud,cmd.lut,cmd.sceneOverlay,
+                                                         cmd.constants.buffer,cmd.constants.offset,output,surface.imageFormat)){
+        if(++composed==1 || composed%600==0)std::fprintf(stderr,"[SOTR] HUD compositions %lu\n",composed);
+    }else output.generated={};
+    cmd.hud={};
+}
+
+VkResult allocateCommandBuffers(VkDevice d,const VkCommandBufferAllocateInfo* info,VkCommandBuffer* out){
+    auto result=vkAllocateCommandBuffers(d,info,out);
+    if(result==VK_SUCCESS && gpu.cutouts && d==gpu.device){
+        std::lock_guard guard(resources.mutex);
+        for(uint32_t i=0;i<info->commandBufferCount;++i)resources.commandPools[out[i]]=info->commandPool;
+    }
+    return result;
+}
+void freeCommandBuffers(VkDevice d,VkCommandPool pool,uint32_t count,const VkCommandBuffer* buffers){
+    if(count && gpu.cutouts && d==gpu.device){
+        releaseShadowTextures(pool,count,buffers);
+        std::lock_guard guard(resources.mutex);
+        for(uint32_t i=0;i<count;++i)resources.commandPools.erase(buffers[i]);
+    }
+    vkFreeCommandBuffers(d,pool,count,buffers);
+}
+void destroyCommandPool(VkDevice d,VkCommandPool pool,const VkAllocationCallbacks* a){
+    if(pool && gpu.cutouts && d==gpu.device){
+        releaseShadowTextures(pool,0,nullptr);
+        std::lock_guard guard(resources.mutex);
+        std::erase_if(resources.commandPools,[pool](const auto& entry){return entry.second==pool;});
+    }
+    vkDestroyCommandPool(d,pool,a);
+}
+VkResult beginCommandBuffer(VkCommandBuffer cb,const VkCommandBufferBeginInfo* info){
+    commands[cb]={};
+    return vkBeginCommandBuffer(cb,info);
+}
+VkResult endCommandBuffer(VkCommandBuffer cb){
+    commands.erase(cb);
+    return vkEndCommandBuffer(cb);
+}
+void cmdBeginRenderPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* info,VkSubpassContents contents){
+    auto& cmd=commands[cb];
+    cmd.framebuffer=info->framebuffer;
+    cmd.pass=info->renderPass;
+    cmd.shadowArea={};
+    if(rt){
+        cmd.shadowFrame=casterFrame();
+        Targets target;
+        bool clear;
+        {
+            std::lock_guard guard(resources.mutex);
+            target=lookup(resources.targets,info->framebuffer);
+            clear=target.sunDepth && resources.atlasClears.contains(info->renderPass);
+        }
+        if(target.sunDepth)cmd.casting=beginCasters(gpu,cb,target.image,target.layer,clear,contents);
+        if(target.mask && contents==VK_SUBPASS_CONTENTS_INLINE)cmd.shadowArea=info->renderArea;
+    }
+    vkCmdBeginRenderPass(cb,info,contents);
+}
+// Most pipeline binds are unrelated to a full-screen pass. Cache hits and
+// misses per worker; invalidate when a matched pipeline is added or retired.
+std::atomic<uint64_t> pipelineVersion{1};
+uint64_t shaderFor(VkPipeline pipeline) {
+    struct Entry { VkPipeline pipeline; uint64_t version, shader; };
+    thread_local Entry cache[256]{};
+    auto& entry=cache[std::hash<VkPipeline>{}(pipeline)>>4 & 255];
+    auto version=pipelineVersion.load(std::memory_order_acquire);
+    if(entry.pipeline!=pipeline || entry.version!=version){
+        std::lock_guard guard(resources.mutex);
+        entry={pipeline,version,lookup(resources.pipelines,pipeline)};
+    }
+    return entry.shader;
+}
+void cmdBindPipeline(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeline pipeline){
+    auto& cmd=commands[cb];
+    if(point==VK_PIPELINE_BIND_POINT_COMPUTE){
+        cmd.cs=shaderFor(pipeline);cmd.compute=pipeline;
+    }else if(point==VK_PIPELINE_BIND_POINT_GRAPHICS){
+        cmd.stream.end(cb);
+        cmd.caster={};
+        cmd.graphicsPipe=pipeline;
+        cmd.ps=cmd.casting?0:shaderFor(pipeline);
+    }
+    vkCmdBindPipeline(cb,point,pipeline);
+}
+void cmdBindDescriptorSets(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipelineLayout layout,
+                           uint32_t first,uint32_t count,const VkDescriptorSet* sets,
+                           uint32_t dynamicCount,const uint32_t* offsets){
+    vkCmdBindDescriptorSets(cb,point,layout,first,count,sets,dynamicCount,offsets);
+    if(first>=2 || !count)return;
+    auto& cmd=commands[cb];
+    bool compute=point==VK_PIPELINE_BIND_POINT_COMPUTE;
+    if(compute && first!=0)return;
+    // The sole set always consumes all offsets. Don't serialize the worker
+    // threads on descriptor metadata on every draw.
+    std::unique_lock guard(resources.mutex,std::defer_lock);
+    if(count>1 && dynamicCount)guard.lock();
+    unsigned index=0;
+    for(unsigned j=0;j<count && first+j<(compute?1u:2u);j++){
+        auto& dst=compute?cmd.computeSet:cmd.graphics[first+j];
+        unsigned n=dynamicCount-index;
+        if(n && j+1!=count){
+            auto it=resources.sets.find(sets[j]);
+            n=it==resources.sets.end()?0u:it->second.dynamicCount;
+        }
+        if(n>dynamicCount-index || n>std::size(dst.offsets)){dst={};return;}
+        dst.set=sets[j];dst.layout=layout;dst.count=n;
+        if(n)std::copy_n(offsets+index,n,dst.offsets);
+        index+=n;
+    }
+}
+VkResult createDescriptorUpdateTemplate(VkDevice device,const VkDescriptorUpdateTemplateCreateInfo* info,
+                                        const VkAllocationCallbacks* alloc,VkDescriptorUpdateTemplate* out){
+    auto result=vkCreateDescriptorUpdateTemplate(device,info,alloc,out);
+    if(result==VK_SUCCESS){
+        Template t;
+        for(unsigned k=0;k<info->descriptorUpdateEntryCount;k++){
+            auto e=info->pDescriptorUpdateEntries[k];
+            if(e.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+               e.descriptorType==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                t.dynamicCount+=e.descriptorCount;
+                // Dynamic offsets are packed by binding, not template order.
+                if(e.dstBinding<t.dynamicIndex.size())t.dynamicIndex[e.dstBinding]+=e.descriptorCount;
+            }
+            if(e.dstBinding<11 && e.descriptorCount && !e.dstArrayElement)t.fields.push_back(e);
+        }
+        std::lock_guard guard(resources.mutex);
+        unsigned index=1;
+        for(auto& count:t.dynamicIndex)if(count) {
+            const unsigned n=count;
+            count=index;
+            index+=n;
+        }
+        resources.templates[*out]=std::move(t);
+    }
+    return result;
+}
+void updateDescriptorSetWithTemplate(VkDevice d,VkDescriptorSet set,VkDescriptorUpdateTemplate t,const void* src){
+    vkUpdateDescriptorSetWithTemplate(d,set,t,src);
+    std::lock_guard guard(resources.mutex);
+    auto i=resources.templates.find(t);
+    if(i==resources.templates.end())return;
+    auto& b=resources.sets[set];b.dynamicCount=i->second.dynamicCount;
+    b.dynamicIndex=i->second.dynamicIndex;
+    for(const auto& e:i->second.fields){
+        auto data=static_cast<const unsigned char*>(src)+e.offset;
+        if(e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            std::memcpy(&b.images[e.dstBinding],data,sizeof(VkDescriptorImageInfo));
+        else if(e.dstBinding<std::size(b.buffers) && e.descriptorType>=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+            std::memcpy(&b.buffers[e.dstBinding],data,sizeof(VkDescriptorBufferInfo));
+    }
+}
+VkResult allocateDescriptorSets(VkDevice d,const VkDescriptorSetAllocateInfo* i,VkDescriptorSet* out){
+    auto r=vkAllocateDescriptorSets(d,i,out);
+    if(!r){
+        std::lock_guard guard(resources.mutex);
+        auto& pool=resources.pools[i->descriptorPool];
+        pool.insert(pool.end(),out,out+i->descriptorSetCount);
+    }
+    return r;
+}
+void releaseSets(VkDescriptorPool pool){
+    std::lock_guard guard(resources.mutex);
+    auto it=resources.pools.find(pool);
+    if(it==resources.pools.end())return;
+    for(auto set:it->second)resources.sets.erase(set);
+    resources.pools.erase(it);
+}
+void destroyDescriptorPool(VkDevice d,VkDescriptorPool pool,const VkAllocationCallbacks* a){
+    releaseSets(pool);vkDestroyDescriptorPool(d,pool,a);
+}
+VkResult resetDescriptorPool(VkDevice d,VkDescriptorPool pool,VkDescriptorPoolResetFlags flags){
+    releaseSets(pool);return vkResetDescriptorPool(d,pool,flags);
+}
+VkResult createImage(VkDevice d,const VkImageCreateInfo* i,const VkAllocationCallbacks* a,VkImage* out){
+    auto r=vkCreateImage(d,i,a,out);
+    if(!r){
+        std::lock_guard guard(resources.mutex);
+        resources.images[*out]={{i->extent.width,i->extent.height},i->mipLevels==1 && i->arrayLayers==1};
+        if(rtAvailable && i->imageType==VK_IMAGE_TYPE_2D && i->samples==VK_SAMPLE_COUNT_1_BIT &&
+           ((i->arrayLayers==7 && i->format==VK_FORMAT_D16_UNORM) ||
+            (i->format==VK_FORMAT_R8_UNORM && (i->usage&VK_IMAGE_USAGE_STORAGE_BIT) &&
+             (i->usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))))resources.shadowImages[*out]=i->format;
+    }
+    return r;
+}
+VkResult createImageView(VkDevice d,const VkImageViewCreateInfo* i,const VkAllocationCallbacks* a,VkImageView* out){
+    auto r=vkCreateImageView(d,i,a,out);
+    if(!r){
+        std::lock_guard guard(resources.mutex);
+        auto imageInfo=lookup(resources.images,i->image);
+        auto range=i->subresourceRange;
+        auto format=lookup(resources.shadowImages,i->image);
+        bool single=range.layerCount==1 && !range.baseMipLevel && format==i->format;
+        resources.views[*out]={{i->image,*out,imageInfo.size,i->format},range.baseArrayLayer,
+                               single && format==VK_FORMAT_D16_UNORM,single && format==VK_FORMAT_R8_UNORM,
+                               imageInfo.single && i->viewType==VK_IMAGE_VIEW_TYPE_2D};
+    }
+    return r;
+}
+VkResult createRenderPass(VkDevice d,const VkRenderPassCreateInfo* i,const VkAllocationCallbacks* a,VkRenderPass* out){
+    auto r=vkCreateRenderPass(d,i,a,out);
+    if(!r && i->attachmentCount==1 && i->pAttachments[0].format==VK_FORMAT_B10G11R11_UFLOAT_PACK32){
+        std::lock_guard guard(resources.mutex);
+        resources.layouts[*out]=i->pAttachments[0].finalLayout;
+    }else if(!r && rtAvailable && i->attachmentCount==1 && i->pAttachments[0].format==VK_FORMAT_D16_UNORM &&
+             i->pAttachments[0].loadOp==VK_ATTACHMENT_LOAD_OP_CLEAR){
+        std::lock_guard guard(resources.mutex);
+        resources.atlasClears.insert(*out);
+    }else if(!r && rtAvailable && i->attachmentCount==2 && i->subpassCount==1){
+        const auto& color=i->pAttachments[0];
+        const auto& depth=i->pAttachments[1];
+        const auto& sub=i->pSubpasses[0];
+        if(color.format==VK_FORMAT_R8_UNORM && color.storeOp==VK_ATTACHMENT_STORE_OP_STORE &&
+           (depth.format==VK_FORMAT_D32_SFLOAT_S8_UINT || depth.format==VK_FORMAT_D32_SFLOAT) &&
+           depth.storeOp==VK_ATTACHMENT_STORE_OP_STORE && sub.colorAttachmentCount==1 &&
+           sub.pColorAttachments[0].attachment==0 && sub.pDepthStencilAttachment && sub.pDepthStencilAttachment->attachment==1){
+            std::lock_guard guard(resources.mutex);
+            resources.sunLayouts[*out]={color.finalLayout,depth.finalLayout};
+        }
+    }
+    return r;
+}
+VkResult createFramebuffer(VkDevice d,const VkFramebufferCreateInfo* i,const VkAllocationCallbacks* a,VkFramebuffer* out){
+    auto r=vkCreateFramebuffer(d,i,a,out);
+    if(!r && i->attachmentCount && i->pAttachments){
+        std::lock_guard guard(resources.mutex);
+        auto v=lookup(resources.views,i->pAttachments[0]);
+        auto& target=resources.targets[*out];
+        target={v.image.image,v.layer,v.sunDepth && i->layers==1 && i->attachmentCount==1};
+        if(v.sunMask && i->layers==1 && i->attachmentCount==2){
+            auto depth=lookup(resources.views,i->pAttachments[1]);
+            if(depth.layer || !depth.image.image)return r;
+            target.depth=depth.image.image;
+            // Attachment views can be arrays or restricted to color usage. Bind exactly
+            // this layer for storage, independently of other lights and their layouts.
+            VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+            usage.usage=VK_IMAGE_USAGE_STORAGE_BIT;
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,&usage};
+            view.image=target.image;
+            view.format=VK_FORMAT_R8_UNORM;
+            view.viewType=VK_IMAGE_VIEW_TYPE_2D;
+            view.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,target.layer,1};
+            if(vkCreateImageView(d,&view,nullptr,&target.mask)!=VK_SUCCESS)target.mask={};
+        }
+    }
+    return r;
+}
+VkResult createSampler(VkDevice d,const VkSamplerCreateInfo* i,const VkAllocationCallbacks* a,VkSampler* out){
+    auto r=vkCreateSampler(d,i,a,out);
+    if(!r && i->compareEnable){
+        std::lock_guard guard(resources.mutex);resources.samplers[*out]=i->compareOp;
+    }
+    return r;
+}
+VkResult createBuffer(VkDevice d,const VkBufferCreateInfo* i,const VkAllocationCallbacks* a,VkBuffer* out){
+    auto source=*i;
+    if(gpu.cutouts && (i->usage&VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))source.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    auto r=vkCreateBuffer(d,&source,a,out);
+    if(!r && (i->usage&(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))) {
+        std::lock_guard guard(resources.mutex);
+        resources.buffers[*out].size=i->size;
+    }
+    return r;
+}
+VkResult bindBufferMemory(VkDevice d,VkBuffer b,VkDeviceMemory m,VkDeviceSize offset){
+    auto r=vkBindBufferMemory(d,b,m,offset);
+    if(!r){
+        std::lock_guard guard(resources.mutex);
+        if(auto it=resources.buffers.find(b);it!=resources.buffers.end()) {
+            it->second.memory=m;
+            it->second.offset=offset;
+        }
+    }
+    return r;
+}
+VkResult mapMemory(VkDevice d,VkDeviceMemory m,VkDeviceSize offset,VkDeviceSize size,VkMemoryMapFlags flags,void** data){
+    auto r=vkMapMemory(d,m,offset,size,flags,data);
+    if(!r){
+        std::lock_guard guard(resources.mutex);
+        resources.maps[m]={static_cast<const unsigned char*>(*data),offset,size};
+    }
+    return r;
+}
+void unmapMemory(VkDevice d,VkDeviceMemory m){
+    {std::lock_guard guard(resources.mutex);resources.maps.erase(m);}
+    vkUnmapMemory(d,m);
+}
+VkResult createShaderModule(VkDevice d,const VkShaderModuleCreateInfo* i,const VkAllocationCallbacks* a,VkShaderModule* out){
+    auto r=vkCreateShaderModule(d,i,a,out);
+    if(!r){
+        uint64_t hash=14695981039346656037ull;
+        for(size_t j=0;j<i->codeSize/4;j++)hash=(hash^i->pCode[j])*1099511628211ull;
+        if(rtAvailable)rememberCasterShader(*out,*i,hash);
+        if(hash==taa || hash==scale || hash==resolve || hash==composite || hash==layeredComposite ||
+           hash==sun || hash==spot || hash==viewPass || hash==depthPass || hash==btao || trace){
+            std::lock_guard guard(resources.mutex);resources.modules[*out]=hash;
+        }
+    }
+    return r;
+}
+VkResult createGraphicsPipelines(VkDevice d,VkPipelineCache cache,uint32_t count,const VkGraphicsPipelineCreateInfo* infos,const VkAllocationCallbacks* a,VkPipeline* out){
+    auto r=vkCreateGraphicsPipelines(d,cache,count,infos,a,out);
+    if(!r)for(unsigned i=0;i<count;i++){
+        if(rtAvailable)trackCasterPipeline(gpu,out[i],infos[i]);
+        std::lock_guard guard(resources.mutex);
+        for(unsigned j=0;j<infos[i].stageCount;j++){
+            if(infos[i].pStages[j].stage!=VK_SHADER_STAGE_FRAGMENT_BIT)continue;
+            auto id=lookup(resources.modules,infos[i].pStages[j].module);
+            if(id){
+                resources.pipelines[out[i]]=id;
+                pipelineVersion.fetch_add(1,std::memory_order_release);
+            }
+        }
+    }
+    return r;
+}
+VkResult createComputePipelines(VkDevice d,VkPipelineCache cache,uint32_t count,const VkComputePipelineCreateInfo* infos,const VkAllocationCallbacks* a,VkPipeline* out){
+    auto r=vkCreateComputePipelines(d,cache,count,infos,a,out);
+    if(!r){
+        std::lock_guard guard(resources.mutex);
+        for(unsigned i=0;i<count;i++){
+            auto id=lookup(resources.modules,infos[i].stage.module);
+            if(id){
+                resources.pipelines[out[i]]=id;
+                pipelineVersion.fetch_add(1,std::memory_order_release);
+            }
+        }
+    }
+    return r;
+}
+#define DESTROY(type,field,extra) \
+void destroy##type(VkDevice d,Vk##type obj,const VkAllocationCallbacks* a){ \
+    { std::lock_guard guard(resources.mutex); resources.field.erase(obj); } \
+    extra; vkDestroy##type(d,obj,a); \
+}
+DESTROY(ShaderModule,modules,if(rtAvailable)forgetCasterShader(obj))
+void destroyPipeline(VkDevice d,VkPipeline obj,const VkAllocationCallbacks* a){
+    {
+        std::lock_guard guard(resources.mutex);
+        if(resources.pipelines.erase(obj))pipelineVersion.fetch_add(1,std::memory_order_release);
+    }
+    if(rtAvailable)forgetCasterPipeline(obj);
+    vkDestroyPipeline(d,obj,a);
+}
+void destroyFramebuffer(VkDevice d,VkFramebuffer fb,const VkAllocationCallbacks* a){
+    VkImageView mask{};
+    {
+        std::lock_guard guard(resources.mutex);
+        auto node=resources.targets.extract(fb);
+        if(node)mask=node.mapped().mask;
+    }
+    if(mask)vkDestroyImageView(d,mask,nullptr);
+    vkDestroyFramebuffer(d,fb,a);
+}
+DESTROY(RenderPass,layouts,{std::lock_guard guard(resources.mutex);resources.sunLayouts.erase(obj);resources.atlasClears.erase(obj);})
+DESTROY(Sampler,samplers,)
+DESTROY(ImageView,views,)
+DESTROY(Image,images,{std::lock_guard guard(resources.mutex);resources.shadowImages.erase(obj);})
+DESTROY(Buffer,buffers,)
+DESTROY(DescriptorUpdateTemplate,templates,)
+#undef DESTROY
+
+void getDeviceQueue(VkDevice d,uint32_t family,uint32_t index,VkQueue* out){
+    vkGetDeviceQueue(d,family,index,out);
+    std::lock_guard guard(resources.mutex);
+    resources.queues[*out]=family;
+}
+VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAllocationCallbacks* a,VkSwapchainKHR* out){
+    auto config=*i;
+    VkSurfaceCapabilitiesKHR caps{};
+    bool canGenerate=fgAvailable && canCopyGeneratedFrame(*i);
+    canGenerate=canGenerate && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical,i->surface,&caps)==VK_SUCCESS;
+    if(canGenerate){
+        auto wanted=std::max(i->minImageCount+1,caps.minImageCount+2);
+        config.minImageCount=caps.maxImageCount?std::min(wanted,caps.maxImageCount):wanted;
+        canGenerate=config.minImageCount>caps.minImageCount;
+    }
+    drainPresentation();
+    auto r=vkCreateSwapchainKHR(d,&config,a,out);
+    if(!r){
+        std::lock_guard guard(effects);
+        resetEffects();
+        gpu.outputExtent=config.imageExtent;
+        swapchain=*out;
+        surfaceMinImages=caps.minImageCount;
+        surface=config;surface.pNext=nullptr;surface.pQueueFamilyIndices=nullptr;
+        const bool hooked=installMenu();
+        const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
+        configureGraphics(fsrAvailable,canGenerate,rtAvailable,latency,cortaoAvailable);
+        std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
+                     antiLagAvailable ? "no matching input hook" : "unsupported or disabled");
+        updateOptions();
+        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d FSR=%d FG=%d images=%u mode=%u\n",
+                     config.imageExtent.width,config.imageExtent.height,rt.load(),fsr.load(),selected(Generation),config.minImageCount,config.presentMode);
+    }
+    return r;
+}
+void destroySwapchain(VkDevice d,VkSwapchainKHR s,const VkAllocationCallbacks* a){
+    {
+        std::lock_guard guard(effects);
+        if(s==swapchain){resetEffects();swapchain={};}
+    }
+    vkDestroySwapchainKHR(d,s,a);
+}
+VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
+    uint32_t family;
+    {
+        std::lock_guard guard(resources.mutex);
+        family=lookup(resources.queues,q);
+        resources.projection={};
+    }
+    std::lock_guard guard(effects);
+    if(antiLagAvailable)markPresentation();
+    if(!swapchain || info->swapchainCount!=1 || info->pSwapchains[0]!=swapchain){
+        drainPresentation();
+        return vkQueuePresentKHR(q,info);
+    }
+    if(rtAvailable)advanceCasterFrame();
+    updateOptions();
+    presenter=std::this_thread::get_id();
+    auto result=present(gpu,q,family,*info,surface,displayed && fg?output:Output{},surfaceMinImages,fg);
+    ++serial; // A skipped TAA pass must invalidate history on the next dispatch.
+    if(output.upscaled.image && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)){
+        auto& retirement=fences[slot];
+        slot=(slot+1)%fences.size();
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkResult status=retirement ? vkResetFences(gpu.device,1,&retirement)
+                                   : vkCreateFence(gpu.device,&fi,nullptr,&retirement);
+        if(status==VK_SUCCESS)status=presentationSubmit(q,0,nullptr,retirement);
+        if(status!=VK_SUCCESS){
+            // No submission will signal this fence. Never wait for it on the next TAA pass.
+            if(retirement)vkDestroyFence(gpu.device,retirement,nullptr);
+            retirement={};
+            if(info->pResults)*info->pResults=status;
+            result=status;
+        }
+    }
+    output={};ready=displayed=false;
+    outputConsumed.notify_one();
+    return result;
+}
+void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
+    if(d==gpu.device){
+        std::lock_guard guard(effects);
+        if(swapchain)resetEffects();
+        else destroyShadows();
+        swapchain={};
+        destroyCasters();
+        removeInputHook();
+        removeMenu();
+        gpu.device={};
+        std::lock_guard lock(resources.mutex);
+        resources.queues.clear();
+        resources.commandPools.clear();
+        resources.reported.clear();
+        resources.projection={};
+    }
+    vkDestroyDevice(d,a);
+}
+
+template<class Link,class Info>
+Link* chain(const Info* info,VkStructureType type,VkLayerFunction which){
+    auto item=(Link*)info->pNext;
+    while(item && (item->sType!=type || item->function!=which))item=(Link*)item->pNext;
+    return item;
+}
+bool game(){
+    char exe[4096];
+    auto n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
+    if(n<=0)return false;
+    exe[n]=0;
+    const char* name=std::strrchr(exe,'/');
+    return name && std::strcmp(name+1,"ShadowOfTheTombRaider")==0;
+}
+VkResult createInstance(const VkInstanceCreateInfo* i,const VkAllocationCallbacks* a,VkInstance* out){
+    auto link=chain<VkLayerInstanceCreateInfo>(i,VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO,VK_LAYER_LINK_INFO);
+    if(!link)return VK_ERROR_INITIALIZATION_FAILED;
+    nextInstance=link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    link->u.pLayerInfo=link->u.pLayerInfo->pNext;
+    auto create=reinterpret_cast<PFN_vkCreateInstance>(nextInstance(nullptr,"vkCreateInstance"));
+    auto config=*i;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    active=game();
+    if(active){
+        if(i->pApplicationInfo)app=*i->pApplicationInfo;
+        app.apiVersion=std::max(app.apiVersion,VK_API_VERSION_1_2);
+        config.pApplicationInfo=&app;
+    }
+    auto r=create(&config,a,out);
+    if(!r){
+        gpu.instance=*out;
+        // Volk asks for global commands with a null instance. This is a
+        // downstream layer, not the loader: Mesa indexes its instance table
+        // even for those lookups. The game instance already exists here.
+        gpu.instanceProc=[](VkInstance instance,const char* name){
+            return nextInstance(instance ? instance : gpu.instance,name);
+        };
+        volkInitializeCustom(gpu.instanceProc);
+        volkLoadInstanceOnly(*out);
+    }
+    return r;
+}
+VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAllocationCallbacks* a,VkDevice* out){
+    auto link=chain<VkLayerDeviceCreateInfo>(i,VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO,VK_LAYER_LINK_INFO);
+    auto data=chain<VkLayerDeviceCreateInfo>(i,VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO,VK_LOADER_DATA_CALLBACK);
+    if(!link)return VK_ERROR_INITIALIZATION_FAILED;
+    auto get=link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    auto create=reinterpret_cast<PFN_vkCreateDevice>(get(gpu.instance,"vkCreateDevice"));
+    nextDevice=link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    link->u.pLayerInfo=link->u.pLayerInfo->pNext;
+    if(!active)return create(ph,i,a,out);
+    uint32_t count{};
+    vkEnumerateDeviceExtensionProperties(ph,nullptr,&count,nullptr);
+    std::vector<VkExtensionProperties> available(count);
+    vkEnumerateDeviceExtensionProperties(ph,nullptr,&count,available.data());
+    std::vector<const char*> names(i->ppEnabledExtensionNames,i->ppEnabledExtensionNames+i->enabledExtensionCount);
+    auto add=[&](const char* name){
+        for(auto s:names)if(!std::strcmp(name,s))return true;
+        for(auto& ext:available)if(!std::strcmp(name,ext.extensionName)){
+            names.push_back(name);return true;
+        }
+        return false;
+    };
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ph,&props);
+    VkPhysicalDeviceDescriptorIndexingFeatures indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,&indexing};
+    VkPhysicalDeviceRayQueryFeaturesKHR ray{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,&xfb};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,&ray};
+    VkPhysicalDeviceBufferDeviceAddressFeatures address{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,&accel};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&address};
+    VkPhysicalDeviceAntiLagFeaturesAMD lag{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,&address};
+    if(enabled("SOTR_ANTILAG") && add(VK_AMD_ANTI_LAG_EXTENSION_NAME))features.pNext=&lag;
+    vkGetPhysicalDeviceFeatures2(ph,&features);
+    bool push=add(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    cortaoAvailable=push && props.apiVersion>=VK_API_VERSION_1_2 && i->pEnabledFeatures &&
+                     i->pEnabledFeatures->shaderStorageImageWriteWithoutFormat;
+    bool storage=i->pEnabledFeatures && i->pEnabledFeatures->shaderStorageImageReadWithoutFormat &&
+                 i->pEnabledFeatures->shaderStorageImageWriteWithoutFormat;
+    fsrAvailable=enabled("SOTR_FSR") && storage && props.apiVersion>=VK_API_VERSION_1_2 && props.limits.maxPushConstantsSize>=208;
+    fgAvailable=fsrAvailable && push && enabled("SOTR_FG") && data;
+    rtAvailable=enabled("SOTR_RT") && storage && push && props.apiVersion>=VK_API_VERSION_1_2 &&
+       xfb.transformFeedback && ray.rayQuery && accel.accelerationStructure && address.bufferDeviceAddress &&
+       add(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) && add(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+       add(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && add(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+       add(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    auto config=*i;
+    // Only set 0 is pushed. The sampler array in set 1 still counts toward stage limits.
+    VkPhysicalDevicePushDescriptorPropertiesKHR descriptors{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+    if(rtAvailable){
+        VkPhysicalDeviceProperties2 limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&descriptors};
+        vkGetPhysicalDeviceProperties2(ph,&limits);
+    }
+    const auto& limits=props.limits;
+    // Sun tracing pushes nine bindings, including four storage buffers.
+    gpu.cutouts=0;
+    if(rtAvailable && indexing.shaderSampledImageArrayNonUniformIndexing &&
+       descriptors.maxPushDescriptors>=9 && limits.maxPerStageDescriptorStorageBuffers>=4 &&
+       limits.maxDescriptorSetStorageBuffers>=4) {
+        gpu.cutouts=std::min({maxCutoutTextures,limits.maxPerStageDescriptorSamplers,
+            limits.maxDescriptorSetSamplers,limits.maxPerStageDescriptorSampledImages-1,
+            limits.maxDescriptorSetSampledImages-1,limits.maxPerStageResources-9});
+    }
+    if(rtAvailable){
+        xfb={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,const_cast<void*>(i->pNext),VK_TRUE};
+        if(gpu.cutouts){
+            indexing={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,xfb.pNext};
+            indexing.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;
+            xfb.pNext=&indexing;
+        }
+        accel={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,&ray,VK_TRUE};
+        address={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,&accel,VK_TRUE};
+        config.pNext=&address;
+    }
+    antiLagAvailable=lag.antiLag;
+    if(antiLagAvailable){
+        lag.pNext=const_cast<void*>(config.pNext);
+        config.pNext=&lag;
+    }
+    config.ppEnabledExtensionNames=names.data();
+    config.enabledExtensionCount=names.size();
+    auto r=create(ph,&config,a,out);
+    if(r==VK_SUCCESS){
+        gpu.physical=ph;gpu.device=*out;gpu.deviceProc=nextDevice;
+        gpu.setLoaderData=data?data->u.pfnSetDeviceLoaderData:nullptr;
+        vkGetDeviceProcAddr=nextDevice;
+        volkLoadDevice(*out);
+    }
+    return r;
+}
+
+PFN_vkVoidFunction deviceProc(VkDevice,const char*);
+PFN_vkVoidFunction instanceProc(VkInstance,const char*);
+#define PROC(name,fn) if(!std::strcmp(n,"vk" #name))return reinterpret_cast<PFN_vkVoidFunction>(fn)
+PFN_vkVoidFunction route(const char* n){
+    PROC(GetDeviceProcAddr,deviceProc);
+    if(!active)return nullptr;
+    if(auto p=presentationProc(n))return p;
+    PROC(DestroyDevice,destroyDevice);
+    PROC(GetDeviceQueue,getDeviceQueue);
+    PROC(CreateSwapchainKHR,createSwapchain);
+    PROC(DestroySwapchainKHR,destroySwapchain);
+    PROC(QueuePresentKHR,queuePresent);
+    PROC(AllocateCommandBuffers,allocateCommandBuffers);
+    PROC(FreeCommandBuffers,freeCommandBuffers);
+    PROC(DestroyCommandPool,destroyCommandPool);
+    PROC(BeginCommandBuffer,beginCommandBuffer);
+    PROC(EndCommandBuffer,endCommandBuffer);
+    PROC(CmdBeginQuery,cmdBeginQuery);
+    PROC(CmdEndQuery,cmdEndQuery);
+    PROC(CmdBeginRenderPass,cmdBeginRenderPass);
+    PROC(CmdEndRenderPass,cmdEndRenderPass);
+    PROC(CmdBindPipeline,cmdBindPipeline);
+    PROC(CmdBindDescriptorSets,cmdBindDescriptorSets);
+    PROC(CmdDraw,cmdDraw);
+    PROC(CmdDrawIndexed,cmdDrawIndexed);
+#define INDIRECT(name) if(vk##name)PROC(name,static_cast<PFN_vk##name>(indirectDraw<vk##name>))
+    INDIRECT(CmdDrawIndirect);
+    INDIRECT(CmdDrawIndexedIndirect);
+    INDIRECT(CmdDrawIndirectCount);
+    INDIRECT(CmdDrawIndirectCountKHR);
+    INDIRECT(CmdDrawIndexedIndirectCount);
+    INDIRECT(CmdDrawIndexedIndirectCountKHR);
+#undef INDIRECT
+    PROC(CmdDispatch,cmdDispatch);
+    PROC(CreateShaderModule,createShaderModule);
+    PROC(CreateComputePipelines,createComputePipelines);
+    PROC(CreateGraphicsPipelines,createGraphicsPipelines);
+    PROC(DestroyShaderModule,destroyShaderModule);
+    PROC(DestroyPipeline,destroyPipeline);
+    PROC(CreateDescriptorUpdateTemplate,createDescriptorUpdateTemplate);
+    PROC(CreateDescriptorUpdateTemplateKHR,createDescriptorUpdateTemplate);
+    PROC(DestroyDescriptorUpdateTemplate,destroyDescriptorUpdateTemplate);
+    PROC(DestroyDescriptorUpdateTemplateKHR,destroyDescriptorUpdateTemplate);
+    PROC(UpdateDescriptorSetWithTemplate,updateDescriptorSetWithTemplate);
+    PROC(UpdateDescriptorSetWithTemplateKHR,updateDescriptorSetWithTemplate);
+    PROC(AllocateDescriptorSets,allocateDescriptorSets);
+    PROC(ResetDescriptorPool,resetDescriptorPool);
+    PROC(DestroyDescriptorPool,destroyDescriptorPool);
+    PROC(CreateImage,createImage);
+    PROC(DestroyImage,destroyImage);
+    PROC(CreateImageView,createImageView);
+    PROC(DestroyImageView,destroyImageView);
+    PROC(CreateRenderPass,createRenderPass);
+    PROC(DestroyRenderPass,destroyRenderPass);
+    PROC(CreateFramebuffer,createFramebuffer);
+    PROC(DestroyFramebuffer,destroyFramebuffer);
+    PROC(CreateSampler,createSampler);
+    PROC(DestroySampler,destroySampler);
+    PROC(CreateBuffer,createBuffer);
+    PROC(BindBufferMemory,bindBufferMemory);
+    PROC(DestroyBuffer,destroyBuffer);
+    PROC(MapMemory,mapMemory);
+    PROC(UnmapMemory,unmapMemory);
+    return nullptr;
+}
+PFN_vkVoidFunction deviceProc(VkDevice d,const char* n){
+    auto p=nextDevice(d,n);
+    if(p)if(auto hook=route(n))return hook;
+    return p;
+}
+PFN_vkVoidFunction instanceProc(VkInstance i,const char* n){
+    PROC(GetInstanceProcAddr,instanceProc);
+    PROC(CreateInstance,createInstance);
+    PROC(CreateDevice,createDevice);
+    if(auto hook=route(n))return hook;
+    return nextInstance?nextInstance(i,n):nullptr;
+}
+#undef PROC
+}
+}
+extern "C" __attribute__((visibility("default"))) VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* info){
+    if(info->loaderLayerInterfaceVersion<2)return VK_ERROR_INITIALIZATION_FAILED;
+    info->loaderLayerInterfaceVersion=2;
+    info->pfnGetInstanceProcAddr=sotr::instanceProc;
+    info->pfnGetDeviceProcAddr=sotr::deviceProc;
+    info->pfnGetPhysicalDeviceProcAddr=nullptr;
+    return VK_SUCCESS;
+}

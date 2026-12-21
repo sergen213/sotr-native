@@ -1,0 +1,221 @@
+#include "render.hpp"
+#include "menu.hpp"
+#include "AntiLag.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <mutex>
+#include <unistd.h>
+#include <utility>
+
+namespace sotr {
+namespace {
+using Markers = ou::render::AntiLagMarkers;
+using Pump = void (*)();
+// Writable SDL_PumpEvents JUMP_SLOT of the build verified by installMenu().
+const auto pumpSlot = reinterpret_cast<Pump*>(0x4579708);
+std::atomic<Pump> original{};
+
+struct Driver {
+    VkDevice device{};
+    PFN_vkAntiLagUpdateAMD update{};
+
+    void operator()(Markers::Call call, uint64_t frame) const {
+        const bool off = call == Markers::Call::Off;
+        const VkAntiLagPresentationInfoAMD info{VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, nullptr,
+            call == Markers::Call::Input ? VK_ANTI_LAG_STAGE_INPUT_AMD : VK_ANTI_LAG_STAGE_PRESENT_AMD, frame};
+        const VkAntiLagDataAMD data{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, nullptr,
+            off ? VK_ANTI_LAG_MODE_OFF_AMD : VK_ANTI_LAG_MODE_ON_AMD, 0, off ? nullptr : &info};
+        update(device, &data);
+    }
+};
+
+std::mutex lock;
+std::condition_variable idle;
+Driver driver;
+Markers markers;
+// One sample for the render thread and one frame of simulation lookahead.
+// Each snapshot carries its own marked frame index for beforePresent().
+std::array<Markers, 2> ready;
+unsigned queued{}, unpaired{};
+bool pumping{}, issuing{};
+uint64_t epoch{};
+
+using Clock = std::chrono::steady_clock;
+const bool trace = [] {
+    const char* value = std::getenv("SOTR_TRACE");
+    return value && !std::strcmp(value, "1");
+}();
+struct Counts {
+    Clock::time_point start = Clock::now();
+    unsigned polls{}, inputs{}, full{}, busy{}, presents{}, paired{}, missed{}, maintenance{};
+    long inputUs{};
+    void* site{};
+    void* other{};
+};
+thread_local Counts counts;
+
+void report() {
+    using namespace std::chrono;
+    const auto elapsed = duration_cast<milliseconds>(Clock::now() - counts.start).count();
+    if (elapsed < 1000) return;
+    std::fprintf(stderr, "[SOTR] Anti-Lag tid=%d ms=%ld site=%p other=%p polls=%u inputs=%u input_us=%ld "
+                 "full=%u busy=%u presents=%u paired=%u missed=%u maintenance=%u\n",
+                 gettid(), long(elapsed), counts.site, counts.other, counts.polls, counts.inputs, counts.inputUs,
+                 counts.full, counts.busy, counts.presents, counts.paired, counts.missed, counts.maintenance);
+    counts = {};
+}
+
+void pump() {
+    const Pump next = original.load();
+    sampleDisplayRefresh();
+    if (trace) {
+        report();
+        ++counts.polls;
+        auto site = __builtin_return_address(0);
+        if (!counts.site) counts.site = site;
+        else if (site != counts.site) counts.other = site;
+    }
+    std::unique_lock guard(lock);
+    if (!driver.update || !selected(AntiLag) || pumping || queued == ready.size()) {
+        if (trace) {
+            counts.full += queued == ready.size();
+            counts.busy += pumping;
+        }
+        guard.unlock();
+        return next();
+    }
+
+    // Reserve the one producer before dropping the lock. Neither the driver
+    // sleep nor SDL (which can re-enter this hook) holds up a presentation.
+    const Driver send = driver;
+    const auto generation = epoch;
+    const bool first = !markers.on();
+    pumping = issuing = true;
+    guard.unlock();
+    const auto begin = trace ? Clock::now() : Clock::time_point{};
+    markers.beginInput(true, send);
+    if (trace) {
+        ++counts.inputs;
+        counts.inputUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
+    }
+    guard.lock();
+    issuing = false;
+    idle.notify_one();
+    guard.unlock();
+    if (first) std::fprintf(stderr, "[SOTR] AMD Anti-Lag 2 on\n");
+    next();
+
+    // A present during the sleep or pump belongs to an older sample. An
+    // SDL filter can even destroy the device; never publish across teardown.
+    guard.lock();
+    if (generation != epoch) return;
+    ready[queued++] = markers;
+    pumping = false;
+    unpaired = 0;
+}
+
+// A thread may already have fetched the GOT target when the Vulkan loader
+// unloads the layer. Keep the trampoline mapped, not the retiring VkDevice.
+bool keepHookMapped() {
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<void*>(&pump), &info)) return false;
+    void* handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NOW | RTLD_NODELETE);
+    if (!handle) return false;
+    dlclose(handle);
+    return true;
+}
+
+// layer.cpp's effects lock serializes install, presentation and removal.
+// Close admission first. Drain only the driver call, never the SDL callback.
+void stop(std::unique_lock<std::mutex>& guard, bool removing) {
+    const Driver retiring = std::exchange(driver, Driver{});
+    idle.wait(guard, [] { return !issuing; });
+    ++epoch;
+    pumping = false;
+    queued = unpaired = 0;
+    guard.unlock();
+    if (markers.on()) {
+        markers.beginInput(false, retiring);
+        std::fprintf(stderr, "[SOTR] AMD Anti-Lag 2 off\n");
+    }
+    if (!removing) {
+        guard.lock();
+        driver = retiring;
+    }
+}
+} // namespace
+
+bool installInputHook(const Device& gpu, bool antiLag) {
+    std::lock_guard guard(lock);
+    if (driver.device) return driver.device == gpu.device && driver.update;
+    auto fn = antiLag ? reinterpret_cast<PFN_vkAntiLagUpdateAMD>(gpu.deviceProc(gpu.device, "vkAntiLagUpdateAMD")) : nullptr;
+    auto next = reinterpret_cast<Pump>(dlsym(RTLD_DEFAULT, "SDL_PumpEvents"));
+    if (!next || next == pump) return false;
+    // Accept only the resolved symbol or its original PLT+6 lazy thunk.
+    // Calling that thunk would cause the loader to overwrite our hook.
+    auto expected = __atomic_load_n(pumpSlot, __ATOMIC_ACQUIRE);
+    if (expected != next && expected != reinterpret_cast<Pump>(0x420e06)) return false;
+    if (!keepHookMapped()) return false;
+    original = next;
+    if (!__atomic_compare_exchange_n(pumpSlot, &expected, &pump, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    driver = {gpu.device, fn};
+    return fn != nullptr;
+}
+
+void markPresentation() {
+    if (trace) {
+        report();
+        ++counts.presents;
+    }
+    std::unique_lock guard(lock);
+    if (!driver.update) return;
+    if (!selected(AntiLag)) {
+        if (issuing || markers.on()) stop(guard, false);
+        return;
+    }
+    if (queued) {
+        auto sample = ready[0];
+        if (--queued) ready[0] = ready[1];
+        guard.unlock();
+        if (trace) ++counts.paired;
+        sample.beforePresent(driver);
+        return;
+    }
+
+    // No input was sampled for this image. Don't sleep on the render thread
+    // to manufacture a pair. Only prolonged, pump-free menu/load loops need
+    // servicing for older Mesa's eight-slot, one-slot-per-present timing ring.
+    if (trace) ++counts.missed;
+    if (pumping || !markers.on() || ++unpaired < 3) return;
+    if (inGameplay()) {
+        // No simulation input for six possible downstream presents. Retire
+        // the pacer before its ring fills; the next real poll restarts it.
+        stop(guard, false);
+        return;
+    }
+    unpaired = 0;
+    pumping = true;
+    guard.unlock();
+    if (trace) ++counts.maintenance;
+    markers.beginInput(true, driver);
+    markers.beforePresent(driver);
+    guard.lock();
+    pumping = false;
+}
+
+void removeInputHook() {
+    std::unique_lock guard(lock);
+    if (!driver.device) return;
+    Pump expected = pump;
+    __atomic_compare_exchange_n(pumpSlot, &expected, original.load(), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    stop(guard, true);
+}
+} // namespace sotr

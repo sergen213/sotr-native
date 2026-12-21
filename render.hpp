@@ -1,0 +1,85 @@
+#pragma once
+#include <volk.h>
+#include <vulkan/vk_layer.h>
+#include <cstdint>
+
+namespace sotr {
+struct Device {
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    PFN_vkGetInstanceProcAddr instanceProc;
+    PFN_vkGetDeviceProcAddr deviceProc;
+    PFN_vkSetDeviceLoaderData setLoaderData;
+    uint32_t cutouts; // Combined image samplers available to each ray pass.
+    VkExtent2D outputExtent{};
+};
+struct Image {
+    VkImage image{};
+    VkImageView view{};
+    VkExtent2D size{};
+    VkFormat format{};
+    VkImageLayout layout{};
+};
+struct Camera {
+    float jitterX, jitterY, nearPlane, farPlane, verticalFov;
+    bool reversed;
+};
+struct TemporalFrame {
+    Image color, velocity, depth;
+    Camera camera;
+    VkExtent2D outputSize;
+    uint64_t serial;
+    bool generate;
+    bool directColor;
+};
+struct Output {
+    Image upscaled, generated;
+};
+Output temporal(const Device&, VkCommandBuffer, const TemporalFrame&);
+void destroyTemporal();
+
+constexpr uint32_t shadowCascades = 4;
+constexpr uint32_t maxCutoutTextures = 96;
+struct ShadowMaterials {
+    VkDescriptorBufferInfo vertices{}, draws{};
+    VkDescriptorImageInfo textures[maxCutoutTextures]{};
+    uint32_t textureLimit{}, textureCount{}, drawCount{}, offsets[shadowCascades]{};
+};
+struct ShadowFrame {
+    Image depth, mask;
+    VkImage atlas;
+    VkDescriptorBufferInfo constants[2];
+    VkCompareOp compare;
+    uint32_t maskLayer;
+    VkAccelerationStructureKHR scene;
+    uint32_t meshStep;
+    uint32_t tracedLayers, completeLayers;
+    const ShadowMaterials* materials;
+    VkDescriptorBufferInfo filter{}, history{};
+    VkCommandPool commandPool{};
+    uint64_t recording{};
+};
+void shadows(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
+void localShadows(const Device&, VkCommandBuffer, const ShadowFrame&, const VkDescriptorBufferInfo& records);
+void releaseShadowTextures(VkCommandPool, uint32_t count, const VkCommandBuffer*);
+void destroyShadows();
+
+constexpr bool canCopyGeneratedFrame(const VkSwapchainCreateInfoKHR& swap) {
+    return (swap.imageFormat == VK_FORMAT_B8G8R8A8_UNORM || swap.imageFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
+           (swap.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+}
+bool captureHud(const Device&, VkCommandBuffer, const Image& hud, const Image& lut, const Image& sceneOverlay,
+                VkBuffer finalConstants, VkDeviceSize finalOffset, const Output&, VkFormat swapFormat);
+VkResult present(const Device&, VkQueue, uint32_t family, const VkPresentInfoKHR&, const VkSwapchainCreateInfoKHR&,
+                 const Output&, uint32_t surfaceMinImages, bool fgRequested);
+PFN_vkVoidFunction presentationProc(const char*);
+VkResult presentationSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+void drainPresentation();
+void sampleDisplayRefresh();
+// Also sample display refresh without AMD hardware. Return marker availability.
+bool installInputHook(const Device&, bool antiLag);
+void markPresentation();
+void removeInputHook();
+void destroyPresentation();
+}

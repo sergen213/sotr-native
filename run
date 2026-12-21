@@ -1,0 +1,88 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+if [ ! -r "$here/../sotr-native.so" ]; then
+    echo 'Missing sotr-native.so. Build with cmake -S sotr-native -B sotr-native/build -DCMAKE_BUILD_TYPE=Release && cmake --build sotr-native/build -j4' >&2
+    exit 1
+fi
+game_libs="$here/../../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# Match only Steam's native Soldier + scout command. A function keeps the
+# original argv intact for every mismatch, including Proton and other games.
+steam_host() {
+    hud=
+    case ${1-} in mangohud|/*/mangohud) hud=$1; shift ;; esac
+    [ "$#" -ge 12 ] || return 0
+    case $1 in /*/steamrt64/steam-launch-wrapper) ;; *) return 0 ;; esac
+    [ "$2" = -- ] && [ "$3" = "${1%/*}/reaper" ] &&
+        [ "$4" = SteamLaunch ] && [ "$5" = AppId=750920 ] && [ "$6" = -- ] &&
+        [ "${SteamAppId:-750920}" = 750920 ] || return 0
+    case $7 in /*/SteamLinuxRuntime_soldier/_v2-entry-point) ;; *) return 0 ;; esac
+    [ "$8" = --verb=waitforexitandrun ] && [ "$9" = -- ] || return 0
+    case ${10} in /*/SteamLinuxRuntime/scout-on-soldier-entry-point-v2) ;; *) return 0 ;; esac
+    [ "${11}" = -- ] && [ "${12}" -ef "$here/../../ShadowOfTheTombRaider.sh" ] || return 0
+    wrapper=$1 reaper=$3
+    shift 12
+    # These switches belong to Feral's script, not the game executable.
+    case ${1-} in
+        --fresh-prefs|--system-asound|--clear-system-gl-caches|--log-to-file|\
+        --run-from-steam|--renderdoc|--version) return 0 ;;
+    esac
+
+    if [ ! -x "$here/../signalwrapper" ] || [ ! -x "$here/../ShadowOfTheTombRaider" ] ||
+       ! LD_PRELOAD= LD_LIBRARY_PATH="$game_libs" /lib64/ld-linux-x86-64.so.2 \
+           --list "$here/../ShadowOfTheTombRaider" >/dev/null; then
+        echo 'sotr-native: host dependencies unavailable; keeping Steam runtime.' >&2
+        return 0
+    fi
+    # Re-enter after reaper so only the game gets the Feral library path.
+    echo 'sotr-native: using host libraries (SOTR_STEAM_RUNTIME=1 for stock runtime).' >&2
+    exec ${hud:+"$hud"} "$wrapper" -- "$reaper" SteamLaunch AppId=750920 -- "$here/run" --direct "$@"
+}
+if [ "${SOTR_STEAM_RUNTIME:-0}" != 1 ]; then
+    steam_host "$@"
+fi
+
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-2G}"
+export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-2000000000}"
+# A second, explicit registration moves us below MangoHud: it would see
+# only real frames and its HUD would disappear on every generated frame.
+export SOTR_NATIVE=1
+# Older Mesa ships Anti-Lag as an opt-in implicit layer, newer RADV exposes it directly.
+export ENABLE_LAYER_MESA_ANTI_LAG="${ENABLE_LAYER_MESA_ANTI_LAG:-1}"
+if [ -n "${VK_IMPLICIT_LAYER_PATH:-}" ]; then
+    export VK_IMPLICIT_LAYER_PATH="$here:$VK_IMPLICIT_LAYER_PATH"
+else
+    export VK_ADD_IMPLICIT_LAYER_PATH="$here${VK_ADD_IMPLICIT_LAYER_PATH:+:$VK_ADD_IMPLICIT_LAYER_PATH}"
+fi
+# Feral's SDL has empty Wayland library names. Use its SDL2 dispatch override
+# only for an opted-in Wayland session, without replacing the game's libraries.
+if [ "${SOTR_WAYLAND:-0}" = 1 ] && [ "${SDL_VIDEODRIVER-wayland}" = wayland ] &&
+   [ "${SDL_VIDEO_DRIVER-wayland}" = wayland ]; then
+    case ${WAYLAND_DISPLAY:-wayland-0} in
+        /*) socket=$WAYLAND_DISPLAY ;;
+        *) socket=${XDG_RUNTIME_DIR:-}/${WAYLAND_DISPLAY:-wayland-0} ;;
+    esac
+    if [ -n "${WAYLAND_SOCKET:-}" ] || [ -S "$socket" ]; then
+        export SDL_VIDEODRIVER=wayland
+        export SDL_DYNAMIC_API="${SDL_DYNAMIC_API-libSDL2-2.0.so.0}"
+    else
+        echo 'sotr-native: no Wayland socket; leaving the video driver unchanged.' >&2
+    fi
+fi
+# Steam expands %command% into the original command and its arguments.
+case ${1-} in
+    --direct)
+        # Skip Feral's settings dialog; retain IDs supplied by Steam.
+        shift
+        cd "$here/.."
+        export SteamAppId="${SteamAppId:-750920}" SteamGameId="${SteamGameId:-750920}"
+        export LD_LIBRARY_PATH="$game_libs"
+        if [ "${1-}" != -nolauncher ]; then
+            set -- -nolauncher "$@"
+        fi
+        exec ./signalwrapper ./ShadowOfTheTombRaider "$@"
+        ;;
+    ''|-*) exec "$here/../../ShadowOfTheTombRaider.sh" "$@" ;;
+    *) exec "$@" ;;
+esac

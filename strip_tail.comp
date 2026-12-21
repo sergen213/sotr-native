@@ -1,0 +1,15 @@
+#version 460
+// Restart indices shorten an indexed strip. Transform feedback writes packed
+// triangles; invalidate only the unused part of its upper-bound reservation.
+layout(local_size_x = 64) in;
+layout(binding = 2, std430) writeonly buffer Stream { vec4 vertices[]; };
+layout(binding = 3, std430) readonly buffer Counters { uint bytes[]; };
+layout(push_constant) uniform Strip { uint counter, first, reserved; };
+void main() {
+    uint written = bytes[counter] / 48u;
+    for (uint i = written + gl_LocalInvocationIndex; i < reserved; i += 64u) {
+        uint v = 3u * (first + i);
+        vertices[v] = vec4(uintBitsToFloat(0x7fc00000u), 0, 0, 0);
+        vertices[v + 1] = vertices[v + 2] = vec4(0);
+    }
+}

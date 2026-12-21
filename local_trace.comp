@@ -1,0 +1,273 @@
+#version 460
+// Desktop Vulkan: hardware ray queries and formatless storage-image reads.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+// Only XFB queries bind the full sun camera. Grid queries have c[0..82].
+layout(binding = 0, std140) uniform Camera { vec4 c[94]; };
+layout(binding = 1, std140) uniform Light { vec4 light[5]; };
+layout(binding = 2) uniform texture2D cameraDepth;
+layout(binding = 3) uniform image2DArray mask;
+layout(binding = 4) uniform accelerationStructureEXT surfaces;
+layout(binding = 5, std430) readonly buffer Lights { float records[]; };
+layout(push_constant) uniform Capture {
+    int rays, spacing; // Zero spacing selects XFB.
+    uint layers, complete, drawCount;
+    uint offsets[4];
+};
+
+#ifdef CUTOUTS
+#extension GL_EXT_nonuniform_qualifier : require
+#include "cutouts.glsl"
+#else
+uint completeLayers() { return complete; }
+#endif
+
+#include "receiver.glsl"
+
+// Pick the nearer depth difference on each axis, never the chord across a silhouette.
+vec3 tangentAt(ivec2 p, ivec2 stepXY, float depth, vec3 view) {
+    float a = texelFetch(cameraDepth, p - stepXY, 0).r;
+    float b = texelFetch(cameraDepth, p + stepXY, 0).r;
+    return abs(a - depth) < abs(b - depth) ? view - reconstruct(p - stepXY, a)
+                                            : reconstruct(p + stepXY, b) - view;
+}
+
+// Map the ray into the same orthographic gl_Position space as the caster
+// stream. Keep the direction unnormalised there so t remains in view cm.
+mat3 toScene = mat3(1.0);
+uint cascade;
+bool completeRay = false;
+
+float projectionWeight = 1.0;
+uint available = 0u;
+vec3 viewOrigin;
+bool projectCasterRay(out vec3 origin, vec3 segment, float radius) {
+    int last = floatBitsToInt(c[93].y);
+    // Consume projections from finest to coarsest, complete captures first.
+    while (available != 0u) {
+        uint full = available & completeLayers();
+        cascade = uint(findLSB(full != 0u ? full : available));
+        available &= ~(1u << cascade);
+
+        int row = int(cascade) == last ? 55 : 51;
+        mat3 basis = mat3(c[row].xyz, c[row+1].xyz, c[row+2].xyz);
+        vec3 offset = c[row+3].xyz;
+        vec3 scale = vec3(2.0, -2.0, 1.0);
+        if (int(cascade) != last) {
+            int k = 48 - 2 * int(cascade);
+            offset = offset * c[k].xyz + c[k+1].xyz;
+            scale *= c[k].xyz;
+        }
+        for (int i = 0; i < 3; ++i) basis[i] *= scale;
+        vec3 p = basis * viewOrigin + offset * vec3(2.0, -2.0, 1.0)
+                 + vec3(-1.0, 1.0, 8.0 * float(cascade));
+        // Fit the entire disk before tracing. A single escaping tap must
+        // not switch a lit tile back to the native map at a hard edge.
+        vec3 q = p - vec3(0, 0, 8.0 * float(cascade) + 0.5);
+        mat3 rows = transpose(basis);
+        vec3 extent = radius * vec3(length(rows[0]), length(rows[1]), length(rows[2]));
+        vec3 edge = max(abs(q), abs(q + basis * segment) + extent) * vec3(1, 1, 2);
+        float margin = 1.0 - max(max(edge.x, edge.y), edge.z);
+        if (!(margin > 0.0)) continue;
+        // A recorded sun pass can have an inactive projection indoors.
+        if (!(abs(determinant(basis)) > 0.0)) continue;
+        projectionWeight = smoothstep(0.0, 0.08, margin);
+        completeRay = (full & (1u << cascade)) != 0u;
+        origin = p;
+        toScene = basis;
+        return true;
+    }
+    return false;
+}
+
+float mipFraction;
+float contact(vec3 origin, vec3 direction, float start, float stop) {
+    rayQueryEXT ray;
+    // The instance mask excludes other cascades and the sun receiver mesh.
+    // Opaque hits finish in hardware; only two-sided cutouts need an alpha test.
+    uint flags = spacing == 0 ? gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT
+                              : gl_RayFlagsCullNoOpaqueEXT;
+    uint instances = 0xffu;
+    if (spacing == 0) {
+        instances = 1u << cascade;
+#ifdef CUTOUTS
+        if (mipFraction < 1.0) instances |= 16u << cascade;
+#endif
+    }
+    rayQueryInitializeEXT(ray, surfaces, flags, instances, origin, start, direction, stop);
+    while (rayQueryProceedEXT(ray)) {
+#ifdef CUTOUTS
+        uint geometry = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false);
+        if (geometry == cascade + 4u &&
+                 covered(geometry, rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
+                         rayQueryGetIntersectionBarycentricsEXT(ray, false), mipFraction, 0.0))
+            rayQueryConfirmIntersectionEXT(ray);
+#endif
+    }
+    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) return 0.0;
+    if (spacing == 0) return 1.0;
+    float t = rayQueryGetIntersectionTEXT(ray, true);
+    return smoothstep(start, 2.0 * start, t) * (1.0 - smoothstep(0.7 * stop, stop, t));
+}
+
+// Keep the centre hit per invocation. A clear tile has no penumbra to
+// resolve; tracing 13 long secondary rays there stalls bright outdoor views.
+shared uint edge;
+ivec3 dst;
+uint base;
+vec3 origin, dir, axis;
+float start, stop, original, fade, confidence, occlusion, slope = 0.0;
+vec3 transverse;
+bool activeReceiver = false;
+
+void centerSample() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    dst = ivec3(pixel, floatBitsToInt(light[4].w));
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, floatBitsToUint(light[4].xy))) ||
+        dst.z < 0 || any(greaterThanEqual(dst, imageSize(mask))) || any(lessThan(pixel, ivec2(1))) ||
+        any(greaterThanEqual(pixel + 1, textureSize(cameraDepth, 0)))) return;
+
+    // Set 0 of 5461c27c0fd8a86: each dispatch references one 56-float light.
+    uint index = floatBitsToUint(light[0].w);
+    if (index >= uint(records.length()) / 56u) return;
+    base = index * 56u;
+    float depth = texelFetch(cameraDepth, pixel, 0).r;
+    if (!(depth > 0.0 && depth <= 1.0)) return;
+    vec3 view = reconstruct(pixel, depth);
+    mipFraction = (view.z - 2500.0) / 2500.0;
+    vec3 toLight = light[3].xyz - view;
+    float distanceToLight = length(toLight);
+    if (!(distanceToLight > 0.0 && distanceToLight < records[base + 8u])) return;
+    dir = toLight / distanceToLight;
+    axis = vec3(records[base + 4u], records[base + 5u], records[base + 6u]);
+    float cone = dot(mat3(c[79].xyz, c[80].xyz, c[81].xyz) * dir, axis);
+    if (!(cone * distanceToLight > records[base + 14u] &&
+          cone * records[base + 12u] + records[base + 13u] > 0.0)) return;
+
+    vec2 fadeParams = unpackHalf2x16(floatBitsToUint(records[base + 15u]));
+    vec3 biased = view + vec3(0.0, 0.0, light[0].x * light[3].w);
+    fade = clamp(length(biased) * fadeParams.y + fadeParams.x, 0.0, 1.0);
+    original = imageLoad(mask, dst).r;
+    if (spacing == 0 ? fade >= 1.0 : !(original > fade)) return;
+
+    vec3 dx = tangentAt(pixel, ivec2(1, 0), depth, view);
+    vec3 dy = tangentAt(pixel, ivec2(0, 1), depth, view);
+    vec2 pitch = c[17].xy * c[42].zw;
+    float footprint = max(abs(pitch.x), abs(pitch.y)) * view.z;
+    float cell;
+    if (spacing == 0) {
+        // Native cone and fade tests use integer coordinates. The triangles
+        // that wrote this depth, unlike the grid, rasterised at pixel centres.
+        view.xy += 0.5 * pitch * view.z;
+        dx.xy += 0.5 * pitch * dx.z;
+        dy.xy += 0.5 * pitch * dy.z;
+        toLight = light[3].xyz - view;
+        distanceToLight = length(toLight);
+        cell = 4.0 * footprint;
+        start = max(0.1, 0.25 * footprint);
+        stop = distanceToLight - start;
+        if (!(stop > start)) return;
+        dir = toLight / distanceToLight;
+    } else {
+        cell = float(spacing) * footprint;
+        start = max(0.2, cell * 0.75);
+        float reach = rays == 1 ? 60.0 : rays == 5 ? 120.0 : 200.0;
+        stop = min(reach, distanceToLight - start);
+        if (!(stop > 5.0 * start)) return;
+    }
+    // Ease back into the native mask instead of toggling the entire contact
+    // as a jittered depth sample crosses a silhouette or a grazing angle.
+    float slopeConfidence = 1.0 - smoothstep(0.75 * cell, cell, max(abs(dx.z), abs(dy.z)));
+    vec3 normal = normalize(cross(dx, dy));
+    if (dot(normal, view) > 0.0) normal = -normal;
+    confidence = slopeConfidence * smoothstep(0.05, 0.15, dot(normal, dir));
+    if (!(confidence > 0.0)) return;
+    origin = view + normal * (0.5 * start);
+    if (rays > 1) {
+        vec3 gradU = vec3(records[base + 20u], records[base + 24u], records[base + 28u]);
+        vec3 gradW = vec3(records[base + 23u], records[base + 27u], records[base + 31u]);
+        transverse = cross(axis, gradU);
+        float width = length(transverse);
+        if (width > 1e-8) {
+            float coneSlope = abs(light[0].y * c[59].z * dot(gradW, axis)) / width;
+            if (coneSlope * stop > 0.1 * start && coneSlope < 0.1) slope = coneSlope;
+        }
+    }
+    if (spacing == 0) {
+        int last = floatBitsToInt(c[93].y);
+        if (last < 0 || last > 3) return;
+        available = layers & ((1u << (last + 1)) - 1u);
+        viewOrigin = origin;
+        if (!projectCasterRay(origin, dir * stop, slope * stop)) return;
+    }
+    occlusion = contact(origin, toScene * dir, start, stop);
+    activeReceiver = true;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) edge = 0u;
+    barrier();
+    centerSample();
+    if (activeReceiver) {
+        // A uniformly blocked XFB tile needs just its centre hits. A native
+        // penumbra or mixed tile needs the rest of the light disk.
+        if (spacing == 0) {
+            uint coverage = occlusion > 0.0 ? 1u : 2u;
+            if (original > fade && original < 1.0) coverage = 3u;
+            atomicOr(edge, coverage);
+        } else if (occlusion > 0.0 || original < 1.0) {
+            atomicOr(edge, 3u);
+        }
+    }
+    // All lanes, including out-of-bounds and sky pixels, reach both barriers.
+    barrier();
+    if (!activeReceiver || ((edge & 1u) == 0u && !completeRay && projectionWeight == 1.0)) return;
+
+    // A hard winner switch moves a box across the receiver when the next
+    // caster LOD disagrees. Only trace another projection in the overlap.
+    float remaining = 1.0, deltaLight = 0.0;
+    for (;;) {
+        int samples = 1;
+        if (slope > 0.0 && edge == 3u) {
+            // Anchor the disk to the light's atlas axes, not the camera.
+            vec3 up = transpose(mat3(c[79].xyz, c[80].xyz, c[81].xyz)) * transverse;
+            vec3 u = normalize(cross(dir, up));
+            vec3 v = toScene * cross(dir, u);
+            u = toScene * u;
+            vec3 center = toScene * dir;
+            // Opposite rays integrate a symmetric disk, even when the centre
+            // misses a thin blocker. The old centre-miss shortcut cut off
+            // the lit half of every new penumbra on a fully lit native texel.
+            vec2 disk = vec2(0.92388, 0.38268);
+            mat2 rotation = rays == 5 ? mat2(0, 1, -1, 0) : mat2(-0.73737, 0.67549, -0.67549, -0.73737);
+            for (int i = 1; i < rays; i += 2) {
+                float radius = slope * (rays == 5 ? 0.75 : sqrt((float(i) + 0.5) / float(rays)));
+                vec3 delta = radius * (disk.x * u + disk.y * v);
+                float invLength = inversesqrt(1.0 + radius * radius);
+                vec3 a = (center + delta) * invLength;
+                vec3 b = (center - delta) * invLength;
+                occlusion += contact(origin, a, start, stop);
+                occlusion += contact(origin, b, start, stop);
+                samples += 2;
+                disk = rotation * disk;
+            }
+        }
+        float blocked = occlusion / float(samples);
+        float visibility = spacing == 0 ? mix(1.0, fade, blocked) : min(1.0, 1.0 - blocked + fade);
+        bool canLight = spacing == 0 && completeRay;
+#ifdef CUTOUTS
+        canLight = canLight && !unknownMask;
+        unknownMask = false;
+#endif
+        if (visibility < original || canLight)
+            deltaLight += remaining * projectionWeight * (visibility - original);
+        remaining *= 1.0 - projectionWeight;
+        if (remaining == 0.0 || available == 0u || !projectCasterRay(origin, dir * stop, slope * stop)) break;
+        occlusion = contact(origin, toScene * dir, start, stop);
+    }
+    if (deltaLight != 0.0) imageStore(mask, dst, vec4(original + confidence * deltaLight));
+}

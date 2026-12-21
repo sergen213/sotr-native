@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "cortao_common.glsl"
+#include "CORTAOPrepass.h"
+
+float cortao_loadDepth(ivec2 p) { return readDepth(p); }
+vec3 cortao_loadNormal(ivec2 p) { return viewNormal(p); }
+void cortao_writePackedData(ivec2 p, int mip, uint value) {
+    data[mipOffset[mip] + uint(p.y * (resolution().x >> mip) + p.x)] = value;
+    // The main pass skips sky pixels, so initialize their visibility here.
+    if (mip == 0 && value == 0u) imageStore(mask, p, vec4(1.0));
+}
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    CORTAOPrepassParameters params = CORTAOPrepassParameters(
+        packedResolution, c[18].x, c[18].y, seed, mipCount, 0u, 0u, 0u);
+    cortao_prepass(gl_GlobalInvocationID.xy, params);
+}

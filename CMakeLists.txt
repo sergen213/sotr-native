@@ -1,0 +1,144 @@
+cmake_minimum_required(VERSION 3.22)
+project(sotr_native LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+find_path(VOLK_DIR volk.c REQUIRED)
+find_program(GLSLANG glslangValidator REQUIRED)
+set(YAMI "${CMAKE_CURRENT_SOURCE_DIR}/../etiyami" CACHE PATH "ETI Yami source tree with the FidelityFX SDK")
+set(UNDERWORLD "${CMAKE_CURRENT_SOURCE_DIR}/../openunderworld" CACHE PATH "OpenUnderworld source for Anti-Lag and CORTAO")
+set(BLOBS "" CACHE FILEPATH "Optional pre-generated ffx_shader_blobs.cpp; leave empty to build from ETI Yami shaders")
+set(FFX "${YAMI}/third_party/fidelityfx-sdk")
+set(CORTAO "${UNDERWORLD}/third_party/cortao")
+set(CORTAO_TABLE "${CORTAO}/tables/occluder/24x24x16x16_R16_UINT.bin")
+if(NOT EXISTS "${FFX}/yami/ffx_compat.h")
+    message(FATAL_ERROR "FidelityFX SDK missing under ${YAMI}. Set -DYAMI=/path/to/etiyami.")
+endif()
+if(NOT EXISTS "${CORTAO_TABLE}" OR NOT EXISTS "${UNDERWORLD}/src/render/vk/AntiLag.hpp")
+    message(FATAL_ERROR "CORTAO or Anti-Lag missing under ${UNDERWORLD}. Set -DUNDERWORLD=/path/to/openunderworld.")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CORTAO_TABLE} ${CORTAO}/LICENSE)
+file(READ ${CORTAO_TABLE} table HEX)
+string(REGEX REPLACE "(..)" "0x\\1," table "${table}")
+file(READ ${CORTAO}/LICENSE notice)
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cortao_table.h CONTENT
+    "[[gnu::used]] constexpr char cortaoLicense[] = R\"MIT(${notice})MIT\";\nconstexpr unsigned char occluders[] = {${table}};\n")
+
+if(BLOBS)
+    if(NOT EXISTS "${BLOBS}")
+        message(FATAL_ERROR "No shader source at ${BLOBS}. Set -DBLOBS=/path/to/ffx_shader_blobs.cpp or use -UBLOBS to generate it.")
+    endif()
+else()
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    set(embed "${YAMI}/tools/embed_fsr_shaders.py")
+    if(NOT EXISTS "${embed}")
+        message(FATAL_ERROR "Missing ${embed}. Use a complete ETI Yami checkout or set -DBLOBS=/path/to/ffx_shader_blobs.cpp.")
+    endif()
+    set(gpu "${FFX}/include/FidelityFX/gpu")
+    file(GLOB_RECURSE gpu_headers CONFIGURE_DEPENDS "${gpu}/*.h")
+    set(spirv_dir "${CMAKE_CURRENT_BINARY_DIR}/ffx")
+    set(spirv_files)
+    function(ffx_shaders effect suffix)
+        file(GLOB passes CONFIGURE_DEPENDS "${FFX}/src/backends/vk/shaders/${effect}/ffx_${effect}_*.glsl")
+        foreach(source IN LISTS passes)
+            get_filename_component(stem "${source}" NAME_WE)
+            set(output "${spirv_dir}/${stem}${suffix}.spv")
+            add_custom_command(OUTPUT "${output}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${spirv_dir}"
+                COMMAND "${GLSLANG}" -V --target-env vulkan1.2 -S comp -Os
+                    -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0 ${ARGN}
+                    "-I${gpu}" "-I${gpu}/${effect}" -o "${output}" "${source}"
+                DEPENDS "${source}" ${gpu_headers} VERBATIM)
+            list(APPEND spirv_files "${output}")
+        endforeach()
+        set(spirv_files ${spirv_files} PARENT_SCOPE)
+    endfunction()
+
+    # Match ETI Yami's capability clamp and the permutation names checked by embed_fsr_shaders.py.
+    foreach(sharpen 0 1)
+        foreach(hdr 0 1)
+            ffx_shaders(fsr3upscaler ".h${hdr}s${sharpen}"
+                -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=${hdr}
+                -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=${sharpen}
+                -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0
+                -DFFX_FSR3UPSCALER_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
+                -DFFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1
+                -DFFX_FSR3UPSCALER_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
+                -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2
+                -DFFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE=0
+                -DFFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS=1
+                -DFFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS=0
+                -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=0)
+        endforeach()
+    endforeach()
+    ffx_shaders(frameinterpolation ""
+        -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0
+        -DFFX_FRAMEINTERPOLATION_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
+        -DFFX_FRAMEINTERPOLATION_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1
+        -DFFX_FRAMEINTERPOLATION_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
+        -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2
+        -DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1
+        -DFFX_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS=0
+        -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=0)
+    ffx_shaders(opticalflow "" -DFFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+    set(BLOBS "${spirv_dir}/ffx_shader_blobs.cpp")
+    add_custom_command(OUTPUT "${BLOBS}"
+        COMMAND "${Python3_EXECUTABLE}" "${embed}" --output "${BLOBS}" ${spirv_files}
+        DEPENDS "${embed}" ${spirv_files} VERBATIM)
+endif()
+add_library(ffx STATIC
+    ${FFX}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
+    ${FFX}/src/components/frameinterpolation/ffx_frameinterpolation.cpp
+    ${FFX}/src/components/opticalflow/ffx_opticalflow.cpp
+    ${FFX}/src/backends/vk/ffx_vk.cpp
+    ${FFX}/src/shared/ffx_assert.cpp ${FFX}/src/shared/ffx_message.cpp
+    ${FFX}/src/shared/ffx_breadcrumbs_list.cpp ${FFX}/src/shared/ffx_object_management.cpp
+    ${FFX}/yami/yami_ffx_vulkan.cpp ${BLOBS})
+target_include_directories(ffx SYSTEM PUBLIC ${FFX}/yami ${FFX}/include)
+target_include_directories(ffx PRIVATE ${FFX}/src/shared ${FFX}/src/backends/shared ${FFX}/src/components)
+target_compile_options(ffx PRIVATE -include${FFX}/yami/ffx_compat.h -w)
+target_compile_definitions(ffx PUBLIC VK_NO_PROTOTYPES)
+add_library(sotr MODULE layer.cpp menu.cpp settings.cpp temporal.cpp present.cpp shadows.cpp scene.cpp casters.cpp latency.cpp cortao.cpp ${VOLK_DIR}/volk.c)
+target_link_libraries(sotr PRIVATE ffx ${CMAKE_DL_LIBS})
+target_include_directories(sotr PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR} ${UNDERWORLD}/src/render/vk)
+target_compile_options(sotr PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_options(sotr PRIVATE -Wl,-z,defs -Wl,-Bsymbolic)
+set_target_properties(sotr PROPERTIES PREFIX "" OUTPUT_NAME sotr-native LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+function(shader source name)
+    set(header ${CMAKE_CURRENT_BINARY_DIR}/${name}.comp.h)
+    set(inputs ${source}.comp)
+    if(source MATCHES "^cortao_")
+        set(headers ${CORTAO}/src/shaders)
+        list(APPEND inputs cortao_common.glsl ${headers}/CORTAOBase.h ${headers}/CORTAOPrepass.h ${headers}/CORTAOMainPass.h)
+        list(APPEND ARGN -I${headers})
+    endif()
+    if(source MATCHES "^(local_trace|receiver_mesh)$")
+        list(APPEND inputs receiver.glsl)
+    endif()
+    if(source MATCHES "^(local_trace|shadow_trace)$")
+        list(APPEND inputs cutouts.glsl)
+    endif()
+    if(source MATCHES "^(shadow_trace|shadow_filter)$")
+        list(APPEND inputs shadow_samples.glsl)
+    endif()
+    add_custom_command(OUTPUT ${header}
+        COMMAND ${GLSLANG} -V --target-env vulkan1.2 ${ARGN} --vn ${name} -o ${header} ${CMAKE_CURRENT_SOURCE_DIR}/${source}.comp
+        DEPENDS ${inputs} VERBATIM)
+    target_sources(sotr PRIVATE ${header})
+endfunction()
+shader(prepare prepare_direct -DDIRECT_COLOR=1)
+shader(shadow_trace shadow_cutout -DCUTOUTS=1)
+shader(local_trace local_cutout -DCUTOUTS=1)
+file(GLOB shaders CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.comp")
+foreach(src IN LISTS shaders)
+    get_filename_component(stem ${src} NAME_WE)
+    shader(${stem} ${stem})
+endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_cadence tests/cadence.cpp)
+    add_test(NAME frame_cadence COMMAND test_cadence)
+endif()

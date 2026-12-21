@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D generated;
+layout(binding = 1) uniform sampler2D hud;
+layout(binding = 2) uniform sampler3D grade;
+layout(std140, binding = 3) uniform Display {
+    vec4 gamma;
+    vec4 scale;
+};
+layout(rgba8, binding = 4) uniform writeonly image2D outputFrame;
+layout(binding = 5) uniform sampler2D sceneOverlay;
+layout(push_constant) uniform Options { uint layered; uint bgra; };
+
+vec3 noise(vec2 uv) {
+    return fract(sin(dot(uv, vec2(34.483, 89.637))) * vec3(29156.4766, 38273.5625, 47843.7539));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputFrame);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+
+    // The display LUT addresses texel centers in fourth-root space. The HUD is premultiplied.
+    vec3 scene = texelFetch(generated, p, 0).rgb;
+    if (layered != 0u) {
+        vec4 extra = textureLod(sceneOverlay, uv, 0.0);
+        scene = scene * (1.0 - extra.a) + extra.rgb;
+    }
+    vec3 code = sqrt(sqrt(clamp(scene * scale.x * 0.001, 0.0, 1.0)));
+    vec3 graded = textureLod(grade, (code * 63.0 + 0.5) / 64.0, 0.0).rgb;
+    vec4 overlay = textureLod(hud, uv, 0.0);
+    vec3 color = graded * (1.0 - overlay.a) + overlay.rgb;
+    vec3 dither = (noise(uv + 0.5789) + noise(uv) - 0.5) / 255.0;
+    vec3 root = sqrt(color) + dither;
+    color = root * root;
+    if (gamma.x != 1.0) color = pow(color, vec3(gamma.x));
+
+    // The swapchain copy preserves bytes, so compose in the destination's channel order.
+    imageStore(outputFrame, p, vec4(bgra != 0u ? color.bgr : color, 1.0));
+}

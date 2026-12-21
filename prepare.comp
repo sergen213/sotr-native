@@ -1,0 +1,32 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform utexture2D gameVelocity;
+layout(binding = 1) writeonly uniform image2D motion;
+layout(binding = 2) uniform texture2D gameDepth;
+layout(binding = 3, r32f) writeonly uniform image2D depth;
+#ifndef DIRECT_COLOR
+layout(binding = 4) uniform texture2D gameColor;
+layout(binding = 5, rgba16f) writeonly uniform image2D color;
+#endif
+layout(push_constant) uniform Camera { uint reversed; } camera;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(depth)))) return;
+
+    // Each integer lane holds one half. FSR wants current -> previous in UVs.
+    uvec2 packed = texelFetch(gameVelocity, pixel, 0).xy;
+    vec2 uv = -unpackHalf2x16((packed.x & 0xffffu) | (packed.y << 16));
+    if (any(isnan(uv)) || any(isinf(uv))) uv = vec2(0.0);
+
+    float z = texelFetch(gameDepth, pixel, 0).x;
+    if (camera.reversed != 0u) z = 1.0 - z;
+#ifndef DIRECT_COLOR
+    // TAA compresses t0 by 1 + luma internally. Its resolve inverts that history, not this input.
+    imageStore(color, pixel, vec4(texelFetch(gameColor, pixel, 0).rgb, 1.0));
+#endif
+    imageStore(motion, pixel, vec4(uv, 0.0, 0.0));
+    imageStore(depth, pixel, vec4(z));
+}

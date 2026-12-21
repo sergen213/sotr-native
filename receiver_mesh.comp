@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, std140) uniform Camera { vec4 c[83]; };
+layout(binding = 1) uniform texture2D cameraDepth;
+// uint32 triangle indices followed by tightly packed float XYZ triplets.
+layout(binding = 2, std430) writeonly buffer Mesh { uint words[]; };
+layout(push_constant) uniform Grid { int spacing; int cascades; };
+#include "receiver.glsl"
+
+vec3 nearClip(vec3 view) {
+    vec3 uvz;
+    if (cascades == 1) {
+        uvz = mat3(c[55].xyz, c[56].xyz, c[57].xyz) * view + c[58].xyz;
+    } else {
+        vec3 base = mat3(c[51].xyz, c[52].xyz, c[53].xyz) * view + c[54].xyz;
+        uvz = base * c[48].xyz + c[49].xyz;
+    }
+    return vec3((uvz.xy * 2.0 - 1.0) * vec2(1, -1), uvz.z);
+}
+
+// Keep view depth in W for the diagonal and slope tests even in light space.
+vec4 surface(ivec2 pixel) {
+    float depth = texelFetch(cameraDepth, pixel, 0).r;
+    if (!(depth > 0.0 && depth <= 1.0)) return vec4(0);
+    vec3 view = reconstruct(pixel, depth);
+    if (cascades > 0) {
+        view.xy += 0.5 * c[42].zw * c[17].xy * view.z;
+        return vec4(nearClip(view), view.z);
+    }
+    return vec4(view, view.z);
+}
+
+void vertex(uint base, uint index, vec3 position) {
+    uint first = base + 3u * index;
+    uvec3 bits = floatBitsToUint(position);
+    words[first] = bits.x;
+    words[first + 1] = bits.y;
+    words[first + 2] = bits.z;
+}
+
+void triangle(uint first, uvec3 indices, vec4 a, vec4 b, vec4 d, float slopeLimit) {
+    vec3 z = abs(vec3(a.w, b.w, d.w));
+    float nearest = min(z.x, min(z.y, z.z));
+    float farthest = max(z.x, max(z.y, z.z));
+    // A depth jump much larger than a cell's projected footprint is a silhouette,
+    // not a wall. Mark rejects inactive (NaN first X) instead of inserting
+    // thousands of coincident degenerate primitives at the light origin.
+    bool valid = nearest > 0.0 && farthest - nearest <= max(1.0, nearest * slopeLimit);
+    if (valid && cascades > 0) {
+        vec3 lo = min(a.xyz, min(b.xyz, d.xyz)), hi = max(a.xyz, max(b.xyz, d.xyz));
+        valid = all(lessThan(lo, vec3(1))) && all(greaterThan(hi, vec3(-1, -1, 0)));
+    }
+    if (!valid) indices = uvec3(0);
+    words[first] = indices.x;
+    words[first + 1] = indices.y;
+    words[first + 2] = indices.z;
+}
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(cameraDepth, 0);
+    ivec2 lo = cell * spacing;
+    if (any(greaterThanEqual(lo, size - 1))) return;
+    ivec2 hi = min(lo + spacing, size - 1);
+    vec4 a = surface(lo);
+    vec4 b = surface(ivec2(hi.x, lo.y));
+    vec4 d = surface(hi);
+    vec4 e = surface(ivec2(lo.x, hi.y));
+    ivec2 cells = 1 + (size - 2) / spacing;
+    uint first = 6u * uint(cell.y * cells.x + cell.x);
+    uint base = 6u * uint(cells.x * cells.y);
+    uint row = uint(cells.x + 1);
+    uint corner = 1u + uint(cell.y) * row + uint(cell.x);
+    uvec4 indices = corner + uvec4(0, 1, row + 1, row);
+
+    // Own the top-left corner and close the right and bottom boundaries.
+    if (first == 0u) vertex(base, 0u, vec3(uintBitsToFloat(0x7fc00000u), 0, 0));
+    vertex(base, indices.x, a.xyz);
+    if (cell.x == cells.x - 1) vertex(base, indices.y, b.xyz);
+    if (cell.y == cells.y - 1) {
+        vertex(base, indices.w, e.xyz);
+        if (cell.x == cells.x - 1) vertex(base, indices.z, d.xyz);
+    }
+    float slopeLimit = 5.0 * float(spacing) / float(size.y);
+    // Split along the shallower diagonal to retain triangles beside a depth edge.
+    if (abs(a.w - d.w) <= abs(b.w - e.w)) {
+        triangle(first, indices.xyz, a, b, d, slopeLimit);
+        triangle(first + 3, indices.xzw, a, d, e, slopeLimit);
+    } else {
+        triangle(first, indices.xyw, a, b, e, slopeLimit);
+        triangle(first + 3, indices.yzw, b, d, e, slopeLimit);
+    }
+}
