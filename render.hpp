@@ -75,7 +75,8 @@ VkResult present(const Device&, VkQueue, uint32_t family, const VkPresentInfoKHR
                  const Output&, uint32_t surfaceMinImages, bool fgRequested);
 PFN_vkVoidFunction presentationProc(const char*);
 VkResult presentationSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
-void drainPresentation();
+VkResult drainPresentation();
+void forgetPresentationDevice(VkDevice);
 void sampleDisplayRefresh();
 // Also sample display refresh without AMD hardware. Return marker availability.
 bool installInputHook(const Device&, bool antiLag);

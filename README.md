@@ -20,6 +20,8 @@ Use the **native Linux** version from Steam, not Proton. On Steam Deck, switch t
 
 4. Start the game from Steam. See [in-game settings](#4-choose-your-settings).
 
+On a Wayland desktop the launcher selects native Wayland using the system SDL2 library. You don’t need a different launch option. X11 sessions keep the original video driver.
+
 The installer leaves `sotr-native.so`, the `sotr-native/` launcher folder, and a reusable `SOTR-Native-Installer-x86_64.AppImage` **inside the game’s `bin/` folder**. It doesn’t edit Steam settings, game binaries or saves. After reinstalling your OS, reconnect the game library in Steam, open the saved AppImage and copy the launch option again. Your personal graphics preferences live outside the game and may need to be reset.
 
 ### Automatic updates
@@ -117,6 +119,7 @@ On supported hardware, the initial settings request FSR and **High** ray-traced 
 ## Disable or troubleshoot
 
 - **Return to the stock game:** Restore your previous Steam launch options. If you changed FSR Quality, turn FSR off in the game first to restore the previous resolution modifier.
+- **Window or input problems on Wayland:** Use `SOTR_WAYLAND=0 ./bin/sotr-native/run %command%` to keep the game's original display backend.
 - **Startup problems or missing Feral launcher:** Prefix the launch option with `SOTR_STEAM_RUNTIME=1 ` to keep Steam’s runtime instead of using host libraries. To bypass just the layer, use `SOTR_DISABLE=1 ` instead.
 - **No new menus:** Check that Steam launches the Linux executable, that `sotr-native.so` sits in `bin/` (not `bin/sotr-native/`), and that `run` is executable. The menu hook checks the executable’s build ID and original functions; an update can prevent it from loading.
 - **An option is unavailable:** Support depends on the GPU, driver and presentation format. If you start Steam from a terminal, look for `[SOTR]` lines reporting the swapchain, Anti-Lag support and menu options.

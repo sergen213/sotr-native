@@ -15,6 +15,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace sotr {
@@ -53,6 +54,17 @@ void beginPair(Cadence &cadence) {
     waitUntil(cadence.generatedDeadline(Clock::now(), hz));
 }
 
+struct BatchProfile {
+    // Feral alternates two distinct layouts even for a stationary camera.
+    FrameBatch timing[2];
+    FrameBatch::Cuts cuts{};
+    VkQueryPool queries{};
+    std::array<VkCommandBuffer, FrameBatch::marks> marks{};
+    uint64_t measured{};
+    bool unread{};
+    float tickNs{};
+};
+
 struct Presentation {
     VkDevice device{};
     VkExtent2D size{};
@@ -81,8 +93,11 @@ struct Presentation {
     unsigned gap{};
     const char *reason{};
     Cadence cadence{};
+    BatchProfile profile{};
 } state;
 std::mutex guard;
+// The Feral worker submitting a scene need not be the one recording its HUD.
+std::atomic<VkCommandBuffer> composedBy{};
 
 bool success(VkResult result) {
     return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
@@ -202,8 +217,43 @@ VkImageMemoryBarrier transition(VkImage image, VkImageLayout oldLayout, VkImageL
             colorRange};
 }
 
+// Reuse small timestamp buffers on sampled frames only. Queue order and the
+// previous pair's completed copy protect their query slots without a CPU wait.
+void prepareProfile(const Device &d) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(d.physical, &props);
+    if (!props.limits.timestampComputeAndGraphics) return;
+    auto &profile = state.profile;
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = state.pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = profile.marks.size();
+    if (vkAllocateCommandBuffers(d.device, &alloc, profile.marks.data()) != VK_SUCCESS) return;
+    VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = alloc.commandBufferCount;
+    VkQueryPool queries{};
+    if (vkCreateQueryPool(d.device, &ci, nullptr, &queries) != VK_SUCCESS) return;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    for (unsigned i = 0; i < ci.queryCount; ++i) {
+        auto cmd = profile.marks[i];
+        if (d.setLoaderData(d.device, cmd) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+            vkDestroyQueryPool(d.device, queries, nullptr);
+            return;
+        }
+        if (!i) vkCmdResetQueryPool(cmd, queries, 0, ci.queryCount);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, i);
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            vkDestroyQueryPool(d.device, queries, nullptr);
+            return;
+        }
+    }
+    profile.queries = queries;
+    profile.tickNs = props.limits.timestampPeriod;
+}
+
 // Prepare every copy before acquiring anything: an allocation/recording error cannot strand a WSI image.
-VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family) {
+VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family, bool paced) {
     if (!d.setLoaderData) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t count{};
     VkResult result = vkGetSwapchainImagesKHR(d.device, chain, &count, nullptr);
@@ -256,6 +306,7 @@ VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family) {
         result = vkEndCommandBuffer(cmd);
         if (result != VK_SUCCESS) return result;
     }
+    if (paced) prepareProfile(d);
     state.chain = chain;
     return VK_SUCCESS;
 }
@@ -271,8 +322,21 @@ struct Pending {
     VkFence copied{};
     uint32_t extra{}, index{}, gameLimit{};
     VkResult result{};
-    bool busy{};
+    bool busy{}, generatedSent{};
+    Clock::time_point deadline{};
 } pending;
+
+// One independent scene can follow a pair. Keep its last command handles
+// until the real flip; the application's fence still retires the whole scene.
+struct SceneTail {
+    static constexpr unsigned limit = 256;
+    std::array<VkCommandBuffer, limit + FrameBatch::marks> buffers;
+    uint32_t first{}, count{};
+    // Writers hold both wsi and this lock. Fence polls must not wait on a flip.
+    std::mutex mutex;
+    VkFence fence{};
+    VkDevice failed{};
+} tail;
 VkSwapchainKHR gameChain{};
 uint32_t gameHeld{};
 std::condition_variable_any changed;
@@ -302,6 +366,8 @@ void presentReal(std::stop_token stop) {
                 if (index == pending.extra && success(result)) {
                     // The game can use the released acquisition slot during the real-frame delay.
                     ++pending.gameLimit;
+                    pending.generatedSent = true;
+                    pending.deadline = state.cadence.realDeadline(presented);
                     changed.notify_all();
                 }
                 return result;
@@ -309,12 +375,27 @@ void presentReal(std::stop_token stop) {
             beginPair(state.cadence);
             Clock::time_point generated;
             const auto first = show(pending.middle, pending.extra, generated);
-            if (success(first)) waitUntil(state.cadence.realDeadline(generated));
+            if (success(first)) waitUntil(pending.deadline);
             const auto second =
                 first == VK_ERROR_DEVICE_LOST ? first : show(pending.ready, pending.index, state.cadence.real);
             result = success(second) && first != VK_SUCCESS ? first : second;
         }
         lock.lock();
+        state.cadence.overlapped = tail.fence != VK_NULL_HANDLE;
+        if (tail.fence) {
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = tail.count;
+            submit.pCommandBuffers = tail.buffers.data() + tail.first;
+            std::lock_guard access(queueAccess);
+            const bool lost = result == VK_ERROR_DEVICE_LOST || vkQueueSubmit(pending.queue, 1, &submit, tail.fence) != VK_SUCCESS;
+            std::lock_guard update(tail.mutex);
+            if (lost) {
+                // Earlier commands are in flight. Don't retry or wait for an unsent fence.
+                tail.failed = pending.device;
+                result = VK_ERROR_DEVICE_LOST;
+            }
+            tail.fence = VK_NULL_HANDLE;
+        }
         pending.result = result;
         pending.busy = false;
         changed.notify_all();
@@ -343,6 +424,7 @@ template <class Acquire> VkResult acquireGame(VkSwapchainKHR chain, uint64_t tim
             timeout -= uint64_t(elapsed);
         }
     }
+    if (tail.failed) return VK_ERROR_DEVICE_LOST;
     if (pending.chain == chain && !success(pending.result)) return pending.result;
     // No worker can start on this chain until the game presents again. Let unrelated
     // queue operations and teardown on other chains proceed during an infinite wait.
@@ -373,15 +455,149 @@ VkResult acquireNext2(VkDevice device, const VkAcquireNextImageInfoKHR *info, ui
     });
 }
 
-template <auto &call, typename... Args> auto queueCall(Args... args) -> decltype(call(args...)) {
+VkResult fenceStatus(VkDevice device, VkFence fence) {
+    {
+        std::lock_guard lock(tail.mutex);
+        if (tail.failed == device) return VK_ERROR_DEVICE_LOST;
+        if (tail.fence == fence && pending.device == device) return VK_NOT_READY;
+    }
+    return vkGetFenceStatus(device, fence);
+}
+
+VkResult waitFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout) {
+    // A driver wait must not race the worker's submission of the same fence.
+    const bool finite = timeout && timeout != UINT64_MAX;
+    const auto start = finite ? Clock::now() : Clock::time_point{};
+    const auto remaining = [&] {
+        if (!finite) return timeout;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+        return timeout - std::min<uint64_t>(timeout, elapsed.count());
+    };
+    std::unique_lock lock(tail.mutex);
+    const auto fence = tail.fence;
+    if (fence && pending.device == device && std::find(fences, fences + count, fence) != fences + count) {
+        const bool any = !all && count > 1;
+        while (tail.fence == fence) {
+            // A wait-any can finish on another fence before the flip.
+            if (any) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (fences[i] == fence) continue;
+                    const auto status = vkGetFenceStatus(device, fences[i]);
+                    if (status != VK_NOT_READY) return status;
+                }
+            }
+            const auto left = remaining();
+            if (!left) return VK_TIMEOUT;
+            if (!any && left == UINT64_MAX) {
+                changed.wait(lock);
+            } else {
+                const auto slice = std::min<uint64_t>(left, any ? 200000 : 1000000000);
+                changed.wait_for(lock, std::chrono::nanoseconds(slice));
+            }
+        }
+    }
+    if (tail.failed == device) return VK_ERROR_DEVICE_LOST;
+    lock.unlock();
+    return vkWaitForFences(device, count, fences, all, remaining());
+}
+
+template <auto &call, typename... Args> auto queueCall(VkQueue queue, Args... args) -> decltype(call(queue, args...)) {
+    // Later queue operations must not overtake a scene that the game has
+    // already submitted. Other queues can still supply dependencies.
+    {
+        std::unique_lock lock(tail.mutex);
+        changed.wait(lock, [queue] { return !tail.fence || pending.queue != queue; });
+        if constexpr (std::is_same_v<decltype(call(queue, args...)), VkResult>)
+            if (tail.failed) return VK_ERROR_DEVICE_LOST;
+    }
     std::lock_guard lock(queueAccess);
-    return call(args...);
+    return call(queue, args...);
 }
 template <auto &call, typename Handle> VkResult waitIdle(Handle handle) {
     // The app owns its idle queue(s) exclusively; holding queueAccess here could
     // prevent a different queue from submitting work needed by this wait.
-    drainPresentation();
-    return call(handle);
+    const auto status = drainPresentation();
+    const auto idle = call(handle);
+    return status == VK_SUCCESS ? idle : status;
+}
+// Feral submits the next scene in one independent batch, often *before*
+// the worker presents the preceding midpoint. Submitting it intact puts
+// both flips (including overlay draws) behind another full frame of work.
+VkResult interleave(std::unique_lock<std::mutex> &lock, VkQueue queue, const VkSubmitInfo &scene, VkFence fence) {
+    auto &profile = state.profile;
+    const auto frame = state.deferred;
+    // At most one pair is outstanding. By two pairs later the sampled
+    // scene and the copy following it have both retired.
+    if (profile.unread && frame - profile.measured >= 2) {
+        FrameBatch::Times t;
+        if (vkGetQueryPoolResults(state.device, profile.queries, 0, t.size(), sizeof(t), t.data(),
+                                  sizeof(t[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            profile.timing[profile.measured % 2].measure(t, profile.cuts);
+        profile.unread = false;
+    }
+    const auto &timing = profile.timing[frame % 2];
+    auto cuts = timing.early;
+    if (pending.generatedSent) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(pending.deadline - Clock::now());
+        const auto budget = profile.queries && remaining.count() > 0 ? remaining.count() / double(profile.tickNs) : 0;
+        cuts = timing.late(uint64_t(budget));
+    }
+    const auto count = scene.commandBufferCount;
+    const auto boundary = [count](unsigned i) { return count * i / FrameBatch::samples; };
+    auto buffers = scene.pCommandBuffers;
+    auto first = boundary(cuts.generated), second = boundary(cuts.real), end = count;
+    // Odd sample period so both layouts get measured.
+    const bool sample = profile.queries && count <= SceneTail::limit && (!profile.measured || frame - profile.measured >= 5);
+    if (sample) {
+        auto &sampled = tail.buffers;
+        unsigned j = 0, in = 0, out = 0;
+        for (unsigned i = 0; i <= FrameBatch::samples; ++i) {
+            while (in < boundary(i)) sampled[out++] = buffers[in++];
+            sampled[out++] = profile.marks[j++];
+            if (i == cuts.generated) {
+                first = out;
+                sampled[out++] = profile.marks[j++];
+            }
+            if (i == cuts.real) {
+                second = out;
+                sampled[out++] = profile.marks[j++];
+            }
+        }
+        buffers = sampled.data();
+        end = out;
+    }
+    auto submit = [&](unsigned from, unsigned to, VkFence done) {
+        if (from == to) return VK_SUCCESS;
+        auto part = scene;
+        part.pCommandBuffers = buffers + from;
+        part.commandBufferCount = to - from;
+        std::lock_guard access(queueAccess);
+        return vkQueueSubmit(queue, 1, &part, done);
+    };
+    auto result = submit(0, first, VK_NULL_HANDLE);
+    if (result != VK_SUCCESS) return result;
+    changed.wait(lock, [] { return !pending.busy || pending.generatedSent; });
+    result = submit(first, second, VK_NULL_HANDLE);
+    if (result != VK_SUCCESS) return first ? VK_ERROR_DEVICE_LOST : result;
+    if (pending.busy && end - second <= tail.buffers.size()) {
+        // Let Feral prepare the next frame while the worker paces this one.
+        tail.count = end - second;
+        tail.first = sample ? second : 0;
+        if (!sample) std::copy_n(buffers + second, tail.count, tail.buffers.begin());
+        std::lock_guard update(tail.mutex);
+        tail.fence = fence;
+    } else {
+        changed.wait(lock, [] { return !pending.busy; });
+        result = submit(second, end, fence);
+    }
+    // An earlier piece is in flight: retrying the original batch is unsafe.
+    if (result != VK_SUCCESS && second) return VK_ERROR_DEVICE_LOST;
+    if (sample && result == VK_SUCCESS) {
+        profile.measured = frame;
+        profile.cuts = cuts;
+        profile.unread = true;
+    }
+    return result;
 }
 } // namespace
 
@@ -410,12 +626,30 @@ void sampleDisplayRefresh() {
         std::fprintf(stderr, "[sotr] FG display %d: %d Hz\n", index, hz);
 }
 
-void drainPresentation() {
+VkResult drainPresentation() {
     std::unique_lock lock(wsi);
     changed.wait(lock, [] { return !pending.busy; });
+    return tail.failed ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+
+void forgetPresentationDevice(VkDevice device) {
+    // A render-size change also destroys the swapchain resources, not the
+    // game's device or its outstanding fences.
+    std::scoped_lock lock(wsi, tail.mutex);
+    if (tail.failed == device) tail.failed = VK_NULL_HANDLE;
 }
 
 VkResult presentationSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    // Keep semaphore scopes, extension chains and all non-scene batches intact.
+    if (count == 1 && fence && !submits->pNext && !submits->waitSemaphoreCount &&
+        !submits->signalSemaphoreCount && submits->commandBufferCount >= 3) {
+        const auto hud = composedBy.load(std::memory_order_relaxed);
+        const auto end = submits->pCommandBuffers + submits->commandBufferCount;
+        if (hud && std::find(submits->pCommandBuffers, end, hud) != end) {
+            std::unique_lock lock(wsi);
+            if (pending.busy && pending.queue == queue && !tail.fence) return interleave(lock, queue, *submits, fence);
+        }
+    }
     return queueCall<vkQueueSubmit>(queue, count, submits, fence);
 }
 
@@ -424,6 +658,8 @@ PFN_vkVoidFunction presentationProc(const char *n) {
     if (!std::strcmp(n, "vk" #name)) return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_vk##name>(fn))
     HOOK(AcquireNextImageKHR, acquireNext);
     HOOK(AcquireNextImage2KHR, acquireNext2);
+    HOOK(GetFenceStatus, fenceStatus);
+    HOOK(WaitForFences, waitFences);
     HOOK(QueueWaitIdle, waitIdle<vkQueueWaitIdle>);
     HOOK(DeviceWaitIdle, waitIdle<vkDeviceWaitIdle>);
     HOOK(QueueSubmit, presentationSubmit);
@@ -490,6 +726,7 @@ bool captureHud(const Device &d, VkCommandBuffer cmd, const Image &hud, const Im
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                          0, nullptr, 1, &end);
     state.captured = generated.image;
+    composedBy.store(cmd, std::memory_order_relaxed);
     return true;
 }
 
@@ -498,12 +735,14 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
                  bool fgRequested) {
     std::lock_guard lock(guard);
     const bool captured = output.generated.image && state.captured == output.generated.image;
+    composedBy.store(VK_NULL_HANDLE, std::memory_order_relaxed);
     state.captured = VK_NULL_HANDLE;
     VkResult previous = VK_SUCCESS;
     uint32_t held = 1;
     {
         std::unique_lock access(wsi);
         changed.wait(access, [] { return !pending.busy; });
+        if (tail.failed == d.device) return VK_ERROR_DEVICE_LOST;
         if (pending.chain) {
             previous = pending.result;
             if (success(previous)) {
@@ -546,8 +785,11 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         gap("incompatible swapchain");
         return ordinary();
     }
+    // FIFO already queues the two images for successive refreshes.
+    const bool paced =
+        swap.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || swap.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
     if (!state.chain) {
-        VkResult result = prepareCopies(d, info.pSwapchains[0], family);
+        VkResult result = prepareCopies(d, info.pSwapchains[0], family, paced);
         if (result != VK_SUCCESS) {
             disable("preparing swapchain copies", result);
             return ordinary();
@@ -558,9 +800,6 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         if (info.pResults) *info.pResults = error;
         return error;
     };
-    // FIFO already queues the two images for successive refreshes.
-    const bool paced =
-        swap.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || swap.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
     const auto maxAcquired = surfaceMinImages && state.copies.size() >= surfaceMinImages
                                  ? uint32_t(state.copies.size()) - surfaceMinImages + 1
                                  : 0u;
@@ -697,6 +936,7 @@ void destroyPresentation() {
     if (state.generated || state.skipped || state.upstream || state.missingHud) report();
     if (VkDevice d = state.device) {
         vkDestroyCommandPool(d, state.pool, nullptr);
+        if (state.profile.queries) vkDestroyQueryPool(d, state.profile.queries, nullptr);
         for (auto s : state.ready)
             vkDestroySemaphore(d, s, nullptr);
         for (const auto &slot : state.slots) {
@@ -711,6 +951,7 @@ void destroyPresentation() {
         vkDestroyImage(d, state.composed, nullptr);
         vkFreeMemory(d, state.memory, nullptr);
     }
+    composedBy.store(VK_NULL_HANDLE, std::memory_order_relaxed);
     state = {};
 }
 } // namespace sotr

@@ -986,7 +986,7 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         config.minImageCount=caps.maxImageCount?std::min(wanted,caps.maxImageCount):wanted;
         canGenerate=config.minImageCount>caps.minImageCount;
     }
-    drainPresentation();
+    if(drainPresentation()!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
     auto r=vkCreateSwapchainKHR(d,&config,a,out);
     if(!r){
         std::lock_guard guard(effects);
@@ -1023,7 +1023,7 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     std::lock_guard guard(effects);
     if(antiLagAvailable)markPresentation();
     if(!swapchain || info->swapchainCount!=1 || info->pSwapchains[0]!=swapchain){
-        drainPresentation();
+        if(drainPresentation()!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
         return vkQueuePresentKHR(q,info);
     }
     if(rtAvailable)advanceCasterFrame();
@@ -1059,6 +1059,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         destroyCasters();
         removeInputHook();
         removeMenu();
+        forgetPresentationDevice(d);
         gpu.device={};
         std::lock_guard lock(resources.mutex);
         resources.queues.clear();

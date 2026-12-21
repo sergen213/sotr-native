@@ -44,6 +44,68 @@ int main() {
         return 1;
     }
 
+    sotr::Cadence capped;
+    auto midpoint = capped.generatedDeadline(Clock::time_point{1s}, 60);
+    if (capped.realDeadline(midpoint) - midpoint < 16666us) {
+        std::fputs("Overlapping GPU work bypassed the refresh ceiling\n", stderr);
+        return 1;
+    }
+    // A busy queue is not a substitute for time between calls to present.
+    // Keep both halves even through a drop from 48 to 40 real FPS.
+    sotr::Cadence loaded;
+    auto arrival = Clock::time_point{1s};
+    for (int i = 0; i < 180; ++i) {
+        const auto interval = i < 90 ? 10400us : 12500us;
+        arrival += 2 * interval;
+        loaded.overlapped = true;
+        const auto generated = loaded.generatedDeadline(arrival, 160);
+        const auto real = loaded.realDeadline(generated);
+        if (i % 90 > 45 && (std::chrono::abs(real - generated - interval) > 200us ||
+                            std::chrono::abs(generated - loaded.real - interval) > 200us)) {
+            std::fputs("Rendering the next scene distorted the presentation intervals\n", stderr);
+            return 1;
+        }
+        loaded.real = real;
+    }
+
+    // A nearly 10 ms lighting pass sits in a 22 ms render. Counting
+    // command buffers rather than GPU time puts both flips on the same side.
+    sotr::FrameBatch batch;
+    sotr::FrameBatch::Times ticks{};
+    for (unsigned i = 0, j = 0; i <= batch.samples; ++i) {
+        ticks[j++] = 50000 + i * 500 + (i > 14 ? 10000 : 0) + (i > 9 ? 3000 : 0) + (i > 20 ? 5000 : 0);
+        if (i == 9 || i == 20) {
+            ticks[j] = ticks[j - 1] + (i == 9 ? 3000 : 5000);
+            ++j;
+        }
+    }
+    batch.measure(ticks, {9, 20});
+    const auto middle = batch.cost[batch.early.real] - batch.cost[batch.early.generated];
+    if (batch.early.generated > 14 || batch.early.real <= 14 || batch.early.real >= batch.samples ||
+        middle < 10500 || middle > 11500 || batch.late(11000).real != 14 ||
+        batch.late(1000).real != 2 || batch.late(300).real) {
+        std::fputs("Scene or late submit missed the actual remaining GPU budget\n", stderr);
+        return 1;
+    }
+    ticks[9] = 0;
+    batch.measure(ticks, {9, 20});
+    if (batch.late(11000).real != 14) {
+        std::fputs("Invalid GPU timestamp replaced a valid schedule\n", stderr);
+        return 1;
+    }
+
+    // A sustained 20 FPS render must settle at a 25 ms half-period,
+    // not continually reset the timer as if coming out of a loading screen.
+    sotr::Cadence slow;
+    for (int i = 1; i <= 60; ++i) {
+        auto g = slow.generatedDeadline(Clock::time_point{50ms * i}, 160);
+        slow.real = slow.realDeadline(g);
+        if (i > 45 && std::chrono::abs(slow.real - g - 25ms) > 300us) {
+            std::fputs("Slow rendering repeatedly reset the frame clock\n", stderr);
+            return 1;
+        }
+    }
+
     now += 250ms;
     const auto resumed = cadence.generatedDeadline(now, 160);
     if (resumed != now || cadence.realDeadline(resumed) - resumed > 10ms) {
