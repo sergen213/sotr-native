@@ -111,6 +111,7 @@ struct ChoiceList {
 };
 static_assert(sizeof(ChoiceList) == 16 && offsetof(ChoiceList, items) == 8);
 using SetChoices = void (*)(void*, const LiteralList*, bool, unsigned);
+constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8"};
 constexpr Literal qualityNames[] = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Custom"};
 constexpr Literal shadowNames[] = {"Off", "Medium", "High", "Ultra"};
 // ResolutionModifier is an area fraction in thousandths, not a linear percentage.
@@ -130,7 +131,7 @@ struct TabRows {
 struct MenuData {
     Choice toggle[2] = {{textKey("PCGraphicsSettings_Off"), 0}, {textKey("PCGraphicsSettings_On"), 1}};
     Option options[rowCount] = {
-        {Upscaling, "AMD FSR 3.1.4", "Requires TAA. Use FSR Quality below to choose the internal rendering resolution."},
+        {Upscaling, "AMD FSR", "Requires TAA. Use FSR Quality below to choose the internal rendering resolution."},
         {Upscaling, "FSR QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
         {Generation, "FRAME GENERATION", "Generates an intermediate frame between rendered frames. Requires TAA and AMD FSR. Enabling this also turns on AMD FSR."},
         {AntiLag, "AMD ANTI-LAG 2", "Reduces input latency by pacing the CPU before the game reads input. Works with Frame Generation."},
@@ -141,7 +142,7 @@ struct MenuData {
     TabRows display, graphics;
     const Row* aoRow = nullptr;
     RenderScale scale;
-    unsigned custom = 0;
+    unsigned custom = 0, upscalerCount = 0;
 };
 // Native cells borrow row and hint pointers, even during shutdown after the layer unloads.
 // One process-lifetime block serves every visit; it contains no pointers into this module.
@@ -208,11 +209,6 @@ void syncModifier(void* container) {
     setDisabled(cell, selected(Upscaling) || editing->scaleLocked);
 }
 
-void showDisplay(void* container, bool visible) {
-    reinterpret_cast<void (*)(void*, bool)>(nativeShow)(container, visible);
-    if (visible && menu) syncModifier(container);
-}
-
 bool available(Feature f) {
     return supported(f) && (f != Generation || supported(Upscaling));
 }
@@ -220,14 +216,31 @@ bool available(Feature f) {
 void syncDisplay(void* container) {
     for (unsigned i = 0; i < displayCount; ++i) {
         const auto f = menu->options[i].feature;
-        const bool enabled = available(f) && selected(f) && (f != Generation || selected(Upscaling));
         if (i == qualityRow) {
             if (void* cell = findCell(container, rowIds[i]))
-                setDisabled(cell, !enabled || displaySettings(nxApp()).scaleLocked);
+                setDisabled(cell, !selected(Upscaling) || displaySettings(nxApp()).scaleLocked);
             setValue(container, rowIds[i], qualityIndex(menu->scale.quality));
+        } else if (f == Upscaling) {
+            const unsigned count = fsr4Supported() ? 3u : 2u;
+            if (menu->upscalerCount == count) {
+                setValue(container, rowIds[i], upscaler());
+            } else if (void* cell = findCell(container, rowIds[i])) {
+                // The renderer can withdraw INT8 while this panel is hidden.
+                const LiteralList names{count, 0, upscalerNames};
+                field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &names, !supported(f), upscaler());
+                menu->upscalerCount = count;
+            }
         } else {
-            setValue(container, rowIds[i], enabled);
+            setValue(container, rowIds[i], selected(f));
         }
+    }
+}
+
+void showDisplay(void* container, bool visible) {
+    reinterpret_cast<void (*)(void*, bool)>(nativeShow)(container, visible);
+    if (visible && menu) {
+        if (menu->display.added) syncDisplay(container);
+        syncModifier(container);
     }
 }
 
@@ -269,7 +282,7 @@ void changeDisplay(void* container, unsigned id, unsigned value) {
                     !displaySettings(nxApp()).scaleLocked) {
                     menu->scale.quality = value == presetCount ? menu->custom : modifiers[value];
                     applyScale(true);
-                    select(Upscaling, true, menu->scale);
+                    selectScale(menu->scale);
                 }
             } else if (available(f)) {
                 if (!wasOn && value && (f == Upscaling || f == Generation))
@@ -400,6 +413,7 @@ void init(void* container, const Panel* panel) {
     // The game's persisted modifier is authoritative while FSR is on. Keep
     // the last preset separately when off, including legacy non-preset scales.
     if (display) {
+        menu->upscalerCount = 0;
         menu->scale = savedScale();
         if (selected(Upscaling) || !menu->scale.quality)
             menu->scale.quality = displaySettings(nxApp()).modifier;

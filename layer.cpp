@@ -117,8 +117,9 @@ PFN_vkGetDeviceProcAddr nextDevice;
 VkSwapchainKHR swapchain;
 VkSwapchainCreateInfoKHR surface{};
 uint32_t surfaceMinImages{};
-bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, antiLagAvailable{}, cortaoAvailable{};
-std::atomic<bool> rt{}, fsr{}, fg{};
+bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, antiLagAvailable{}, cortaoAvailable{};
+std::atomic<bool> rt{}, fg{};
+std::atomic<unsigned> fsr{};
 // The game records into independent command buffers on worker threads. Only
 // identified passes enter the effects lock, never ordinary draws.
 thread_local std::unordered_map<VkCommandBuffer,Command> commands;
@@ -127,15 +128,17 @@ std::condition_variable outputConsumed;
 std::thread::id presenter;
 uint64_t serial{1}, scaled{}, composed{};
 VkExtent2D inputSize{};
+bool inputFsr4{};
 Output output{};
 bool ready{}, displayed{};
-// UnregisterResourcesVK retires D's views when recording D+3, not D+4.
+// UnregisterResourcesVK retires D's views when recording D+3. FSR 4 + FG
+// imports two views per dispatch into seven slots; keep the same three fences.
 // Advance only after a real SDK dispatch, not on skipped/menu presents.
 std::array<VkFence,3> fences{};
 unsigned slot{};
 void updateOptions() {
     rt=selected(SunShadows);
-    fsr=selected(Upscaling);
+    fsr=upscaler();
     // The game may composite front-end UI after the HUD draw we intercept.
     // Never interpolate a menu, loading screen, or the transition into one.
     fg=selected(Generation) && inGameplay();
@@ -251,18 +254,21 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         // Release effects while waiting. A duplicate pass or a submit that
         // depends on this recorder must still fall back to the game's own TAA.
         if(!outputConsumed.wait_for(guard,std::chrono::milliseconds(20),[&]{return serial!=previous;}) ||
-           swapchain!=chain || !fsr)return;
+           swapchain!=chain)return;
     }
+    const unsigned mode=fsr.load();
     f.outputSize=surface.imageExtent;
-    if(!swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return;
+    if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return;
     if(fences[slot] && vkWaitForFences(gpu.device,1,&fences[slot],VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return;
+    f.fsr4=mode==2;
     // Caster draws for this frame may already be recorded against the live scene.
-    if(!same(inputSize,f.color.size)){
+    if(!same(inputSize,f.color.size) || inputFsr4!=f.fsr4){
         if(inputSize.width)resetTemporal();
-        std::fprintf(stderr,"[SOTR] Render size %ux%u -> %ux%u (direct color %d)\n",
-                     f.color.size.width,f.color.size.height,f.outputSize.width,f.outputSize.height,f.directColor);
+        std::fprintf(stderr,"[SOTR] Render size %ux%u -> %ux%u (direct color %d, FSR %u)\n",
+                     f.color.size.width,f.color.size.height,f.outputSize.width,f.outputSize.height,f.directColor,mode);
     }
     inputSize=f.color.size;
+    inputFsr4=f.fsr4;
     f.serial=serial; f.generate=fg;
     output=temporal(gpu,cb,f);
     ready=output.upscaled.image!=VK_NULL_HANDLE;
@@ -997,11 +1003,14 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         surface=config;surface.pNext=nullptr;surface.pQueueFamilyIndices=nullptr;
         const bool hooked=installMenu();
         const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
-        configureGraphics(fsrAvailable,canGenerate,rtAvailable,latency,cortaoAvailable);
+        // Full INT8 has a nondeterministic border prepass on odd output sizes.
+        const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
+        configureGraphics(fsrAvailable,canGenerate,rtAvailable,latency,cortaoAvailable,fsr4Available && evenExtent);
+        std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",fsr4Supported() ? "available" : "unsupported or disabled");
         std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
                      antiLagAvailable ? "no matching input hook" : "unsupported or disabled");
         updateOptions();
-        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d FSR=%d FG=%d images=%u mode=%u\n",
+        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d FSR=%u FG=%d images=%u mode=%u\n",
                      config.imageExtent.width,config.imageExtent.height,rt.load(),fsr.load(),selected(Generation),config.minImageCount,config.presentMode);
     }
     return r;
@@ -1095,7 +1104,8 @@ VkResult createInstance(const VkInstanceCreateInfo* i,const VkAllocationCallback
     active=game();
     if(active){
         if(i->pApplicationInfo)app=*i->pApplicationInfo;
-        app.apiVersion=std::max(app.apiVersion,VK_API_VERSION_1_2);
+        const bool wantFsr4=enabled("SOTR_FSR") && enabled("SOTR_FSR4");
+        app.apiVersion=std::max(app.apiVersion,wantFsr4 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2);
         config.pApplicationInfo=&app;
     }
     auto r=create(&config,a,out);
@@ -1112,6 +1122,23 @@ VkResult createInstance(const VkInstanceCreateInfo* i,const VkAllocationCallback
     }
     return r;
 }
+template<class T>
+const T* requestedFeature(const VkDeviceCreateInfo& config,VkStructureType type){
+    for(auto p=static_cast<const VkBaseInStructure*>(config.pNext);p;p=p->pNext)
+        if(p->sType==type)return reinterpret_cast<const T*>(p);
+    return nullptr;
+}
+// Reuse caller-owned nodes without modifying them. For new nodes enable only
+// the required bits, not every feature returned by the physical device.
+template<class T,class... Fields>
+bool enableFeature(VkDeviceCreateInfo& config,T& feature,Fields... fields){
+    if(auto existing=requestedFeature<T>(config,feature.sType))return ((existing->*fields) && ...);
+    if(!((feature.*fields) && ...))return false;
+    feature={feature.sType,const_cast<void*>(config.pNext)};
+    ((feature.*fields=VK_TRUE),...);
+    config.pNext=&feature;
+    return true;
+}
 VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAllocationCallbacks* a,VkDevice* out){
     auto link=chain<VkLayerDeviceCreateInfo>(i,VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO,VK_LAYER_LINK_INFO);
     auto data=chain<VkLayerDeviceCreateInfo>(i,VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO,VK_LOADER_DATA_CALLBACK);
@@ -1126,16 +1153,27 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
     std::vector<VkExtensionProperties> available(count);
     vkEnumerateDeviceExtensionProperties(ph,nullptr,&count,available.data());
     std::vector<const char*> names(i->ppEnabledExtensionNames,i->ppEnabledExtensionNames+i->enabledExtensionCount);
+    auto advertised=[&](const char* name){
+        for(auto& ext:available)if(!std::strcmp(name,ext.extensionName))return true;
+        return false;
+    };
     auto add=[&](const char* name){
         for(auto s:names)if(!std::strcmp(name,s))return true;
-        for(auto& ext:available)if(!std::strcmp(name,ext.extensionName)){
-            names.push_back(name);return true;
-        }
-        return false;
+        if(!advertised(name))return false;
+        names.push_back(name);
+        return true;
     };
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ph,&props);
+    const bool wantFsr=enabled("SOTR_FSR") && props.apiVersion>=VK_API_VERSION_1_2 && props.limits.maxPushConstantsSize>=208;
+    const bool wantFsr4=wantFsr && enabled("SOTR_FSR4") && props.apiVersion>=VK_API_VERSION_1_3 &&
+                        advertised(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,&derivatives};
+    VkPhysicalDeviceSubgroupSizeControlFeatures subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,&dot};
+    VkPhysicalDeviceShaderFloat16Int8Features types{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,&subgroup};
     VkPhysicalDeviceDescriptorIndexingFeatures indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+    if(wantFsr4)indexing.pNext=&types;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,&indexing};
     VkPhysicalDeviceRayQueryFeaturesKHR ray{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,&xfb};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,&ray};
@@ -1144,51 +1182,70 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
     VkPhysicalDeviceAntiLagFeaturesAMD lag{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,&address};
     if(enabled("SOTR_ANTILAG") && add(VK_AMD_ANTI_LAG_EXTENSION_NAME))features.pNext=&lag;
     vkGetPhysicalDeviceFeatures2(ph,&features);
+    auto config=*i;
+    const auto* base=requestedFeature<VkPhysicalDeviceFeatures2>(*i,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    const auto* v12=requestedFeature<VkPhysicalDeviceVulkan12Features>(*i,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    const auto* v13=requestedFeature<VkPhysicalDeviceVulkan13Features>(*i,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    VkPhysicalDeviceFeatures core{};
+    if(base)core=base->features;
+    else if(i->pEnabledFeatures)core=*i->pEnabledFeatures;
+    if(!base && wantFsr && features.features.shaderStorageImageReadWithoutFormat && features.features.shaderStorageImageWriteWithoutFormat){
+        core.shaderStorageImageReadWithoutFormat=core.shaderStorageImageWriteWithoutFormat=VK_TRUE;
+        config.pEnabledFeatures=&core;
+    }
     bool push=add(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-    cortaoAvailable=push && props.apiVersion>=VK_API_VERSION_1_2 && i->pEnabledFeatures &&
-                     i->pEnabledFeatures->shaderStorageImageWriteWithoutFormat;
-    bool storage=i->pEnabledFeatures && i->pEnabledFeatures->shaderStorageImageReadWithoutFormat &&
-                 i->pEnabledFeatures->shaderStorageImageWriteWithoutFormat;
-    fsrAvailable=enabled("SOTR_FSR") && storage && props.apiVersion>=VK_API_VERSION_1_2 && props.limits.maxPushConstantsSize>=208;
+    cortaoAvailable=push && props.apiVersion>=VK_API_VERSION_1_2 && core.shaderStorageImageWriteWithoutFormat;
+    bool storage=core.shaderStorageImageReadWithoutFormat && core.shaderStorageImageWriteWithoutFormat;
+    fsrAvailable=wantFsr && storage;
     fgAvailable=fsrAvailable && push && enabled("SOTR_FG") && data;
+    // Promoted features must not appear alongside their Vulkan 1.2/1.3 parent.
+    auto requested=config;
     rtAvailable=enabled("SOTR_RT") && storage && push && props.apiVersion>=VK_API_VERSION_1_2 &&
-       xfb.transformFeedback && ray.rayQuery && accel.accelerationStructure && address.bufferDeviceAddress &&
+       enableFeature(requested,xfb,&VkPhysicalDeviceTransformFeedbackFeaturesEXT::transformFeedback) &&
+       enableFeature(requested,ray,&VkPhysicalDeviceRayQueryFeaturesKHR::rayQuery) &&
+       enableFeature(requested,accel,&VkPhysicalDeviceAccelerationStructureFeaturesKHR::accelerationStructure) &&
+       (v12 ? v12->bufferDeviceAddress : enableFeature(requested,address,&VkPhysicalDeviceBufferDeviceAddressFeatures::bufferDeviceAddress)) &&
        add(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) && add(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
        add(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && add(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
        add(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-    auto config=*i;
+    if(rtAvailable)config=requested;
     // Only set 0 is pushed. The sampler array in set 1 still counts toward stage limits.
     VkPhysicalDevicePushDescriptorPropertiesKHR descriptors{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
-    if(rtAvailable){
-        VkPhysicalDeviceProperties2 limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&descriptors};
+    VkPhysicalDeviceSubgroupSizeControlProperties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    if(rtAvailable || wantFsr4){
+        VkPhysicalDeviceProperties2 limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        if(rtAvailable)limits.pNext=&descriptors;
+        if(wantFsr4){sizes.pNext=limits.pNext;limits.pNext=&sizes;}
         vkGetPhysicalDeviceProperties2(ph,&limits);
     }
     const auto& limits=props.limits;
     // Sun tracing pushes nine bindings, including four storage buffers.
     gpu.cutouts=0;
-    if(rtAvailable && indexing.shaderSampledImageArrayNonUniformIndexing &&
-       descriptors.maxPushDescriptors>=9 && limits.maxPerStageDescriptorStorageBuffers>=4 &&
-       limits.maxDescriptorSetStorageBuffers>=4) {
+    if(rtAvailable && descriptors.maxPushDescriptors>=9 && limits.maxPerStageDescriptorStorageBuffers>=4 &&
+       limits.maxDescriptorSetStorageBuffers>=4 &&
+       (v12 ? v12->shaderSampledImageArrayNonUniformIndexing :
+              enableFeature(config,indexing,&VkPhysicalDeviceDescriptorIndexingFeatures::shaderSampledImageArrayNonUniformIndexing))){
         gpu.cutouts=std::min({maxCutoutTextures,limits.maxPerStageDescriptorSamplers,
             limits.maxDescriptorSetSamplers,limits.maxPerStageDescriptorSampledImages-1,
             limits.maxDescriptorSetSampledImages-1,limits.maxPerStageResources-9});
     }
-    if(rtAvailable){
-        xfb={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,const_cast<void*>(i->pNext),VK_TRUE};
-        if(gpu.cutouts){
-            indexing={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,xfb.pNext};
-            indexing.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;
-            xfb.pNext=&indexing;
-        }
-        accel={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,&ray,VK_TRUE};
-        address={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,&accel,VK_TRUE};
-        config.pNext=&address;
+    requested=config;
+    fsr4Available=wantFsr4 && fsrAvailable && features.features.shaderStorageImageExtendedFormats &&
+        (!base || core.shaderStorageImageExtendedFormats) &&
+        sizes.minSubgroupSize<=32 && sizes.maxSubgroupSize>=32 && (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+        (v12 ? v12->shaderFloat16 && v12->shaderInt8 :
+               enableFeature(requested,types,&VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16,
+                                             &VkPhysicalDeviceShaderFloat16Int8Features::shaderInt8)) &&
+        (v13 ? v13->subgroupSizeControl && v13->shaderIntegerDotProduct :
+               enableFeature(requested,subgroup,&VkPhysicalDeviceSubgroupSizeControlFeatures::subgroupSizeControl) &&
+               enableFeature(requested,dot,&VkPhysicalDeviceShaderIntegerDotProductFeatures::shaderIntegerDotProduct)) &&
+        enableFeature(requested,derivatives,&VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR::computeDerivativeGroupLinear) &&
+        add(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    if(fsr4Available){
+        core.shaderStorageImageExtendedFormats=VK_TRUE;
+        config=requested;
     }
-    antiLagAvailable=lag.antiLag;
-    if(antiLagAvailable){
-        lag.pNext=const_cast<void*>(config.pNext);
-        config.pNext=&lag;
-    }
+    antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
     config.ppEnabledExtensionNames=names.data();
     config.enabledExtensionCount=names.size();
     auto r=create(ph,&config,a,out);

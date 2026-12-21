@@ -1,6 +1,6 @@
 # sotr-native
 
-An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4, frame generation, AMD Anti-Lag 2, ray-traced shadows and CORTAO to the game’s own menus.
+An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4 and FSR 4.1.2 INT8 upscaling, frame generation, AMD Anti-Lag 2, ray-traced shadows and CORTAO to the game’s own menus.
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version.
 
@@ -40,8 +40,8 @@ Disable the toggle before removing the plugin to restore the previous launch opt
 ## 1. Prepare your system to build from source
 
 - Use x86-64 Linux with a Vulkan 1.2 or newer driver. In Steam → **Properties → Compatibility**, don’t force Proton.
-- Install Git, CMake 3.22+, Ninja, a C compiler, a C++20 compiler, Python 3.9+ and `glslangValidator`.
-- Install SDL2, SPIR-V and Vulkan development headers (including `vk_layer.h` and `VK_AMD_anti_lag`), plus [volk](https://github.com/zeux/volk) **with both `volk.c` and `volk.h`**.
+- Install Git, `patch`, CMake 3.22+, Ninja, a C compiler, a C++20 compiler, Python 3.9+ and `glslangValidator`.
+- Install SDL2, SPIR-V and Vulkan development headers (including `vk_layer.h`, `VK_AMD_anti_lag` and `VK_KHR_compute_shader_derivatives`), plus [volk](https://github.com/zeux/volk) **with both `volk.c` and `volk.h`**.
 
 ## 2. Build outside the game folder
 
@@ -60,13 +60,20 @@ git clone --filter=blob:none --no-checkout https://github.com/sergen213/openunde
 git -C openunderworld sparse-checkout set src/render/vk third_party/cortao
 git -C openunderworld checkout --detach e307d9e00ce3e2e0898a777eda6ec4938c8ddc3e
 
+git clone https://github.com/auz466/fsr4up-vk.git
+git -C fsr4up-vk checkout --detach bef010431d775de1d07e1145d387798ecf84c47b
+git clone --filter=blob:none --no-checkout --depth 1 --branch v2.4.0 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git FidelityFX-SDK-2.4.0
+git -C FidelityFX-SDK-2.4.0 checkout HEAD -- Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll
+
 cmake -S sotr-native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ```
 
 CMake builds only the required [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) components and generates `build/ffx/ffx_shader_blobs.cpp` using [ETI Yami](https://github.com/sergen213/etiyami). [OpenUnderworld](https://github.com/sergen213/openunderworld) supplies the Anti-Lag helper and Daniel Isheden’s [CORTAO](https://github.com/theagentd/CORTAO). You don’t need to build either game.
 
-For existing checkouts, add `-DYAMI=/absolute/path/to/etiyami` and `-DUNDERWORLD=/absolute/path/to/openunderworld` to the configure command. To reuse matching generated shaders instead of running Python, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
+FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) native provider. The build reads the [AMD SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0) Vulkan upscaler DLL as data, verifies its hash and embeds the Full INT8 shaders and model in `sotr-native.so`. No Windows DLL, Wine or Proton is needed at runtime.
+
+For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk` and `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
 ### Build the installer instead
 
@@ -108,13 +115,15 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 
 | In-game menu | What to expect |
 | --- | --- |
-| **Display**, below AMD FidelityFX CAS | Select **TAA** for FSR and frame generation. While **AMD FSR 3.1.4** is on, use **FSR Quality** instead of the resolution modifier. **Native AA** renders at full resolution. |
+| **Display**, below AMD FidelityFX CAS | Select **TAA**, then choose **Off**, **FSR 3.1.4** or **FSR 4.1.2 INT8**. Both upscalers use **FSR Quality** instead of the resolution modifier. **Native AA** renders at full resolution. |
 | **Display → Frame Generation** | Enabling it turns on FSR. Turning off FSR turns off frame generation. Menus and loading screens don’t use generated frames. |
 | **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
 | **Graphics → Ambient Occlusion** | Choose **CORTAO** for screen-space contact shading or **BTAO** for the original effect. Neither requires hardware ray tracing. |
 
-On supported hardware, the initial settings request FSR and **High** ray-traced shadows. Frame generation, Anti-Lag and CORTAO start off. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
+FSR 3.1.4 remains the default. FSR 4.1.2 INT8 needs Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
+
+On supported hardware, ray-traced shadows start at **High**. Frame generation, Anti-Lag and CORTAO start off. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
 
 ## Disable or troubleshoot
 

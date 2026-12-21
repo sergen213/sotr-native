@@ -32,6 +32,7 @@ struct TemporalFrame {
     uint64_t serial;
     bool generate;
     bool directColor;
+    bool fsr4;
 };
 struct Output {
     Image upscaled, generated;

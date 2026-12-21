@@ -1,4 +1,6 @@
 #include "render.hpp"
+#include "fsr4.hpp"
+#include "menu.hpp"
 #include "prepare.comp.h"
 #include "prepare_direct.comp.h"
 #include <bit>
@@ -59,6 +61,7 @@ struct Temporal {
                                      &previousDepth, &upscaled, &generated};
     std::unique_ptr<std::byte[]> upscaleScratch, generationScratch;
     std::unique_ptr<FfxFsr3UpscalerContext> scaler;
+    Fsr4 fsr4;
     std::unique_ptr<FfxOpticalflowContext> flow;
     std::unique_ptr<FfxFrameInterpolationContext> interpolation;
     FfxInterface generation{};
@@ -197,18 +200,26 @@ struct Temporal {
         return api;
     }
 
-    void createUpscaler(VkExtent2D render, VkExtent2D display) {
-        vkGetPhysicalDeviceMemoryProperties(device.physical, &memory);
-        createPrepareDescriptors();
-        createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, 0, true);
-        createTexture(depth, render, VK_FORMAT_R32_SFLOAT, 0, true);
+    void createIntermediates(VkExtent2D render) {
         // FSR clears the shared textures with vkCmdClearColorImage.
         createTexture(dilatedDepth, render, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, false);
         createTexture(dilatedMotion, render, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, false);
         createTexture(previousDepth, render, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, false);
+    }
+
+    void createUpscaler(VkExtent2D render, VkExtent2D display, bool useFsr4) {
+        vkGetPhysicalDeviceMemoryProperties(device.physical, &memory);
+        createPrepareDescriptors();
+        createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, 0, true);
+        createTexture(depth, render, VK_FORMAT_R32_SFLOAT, 0, true);
         // Match the native float resolve or the scaled RGBA8 target, never clamp before reconstruction.
         const auto outputFormat = same(render, display) ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
-        createTexture(upscaled, display, outputFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, false);
+        createTexture(upscaled, display, outputFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, useFsr4);
+        if (useFsr4) {
+            check(fsr4.create(device, render, display), "create FSR 4.1.2 upscaler");
+            return;
+        }
+        createIntermediates(render);
         FfxFsr3UpscalerContextDescription desc{};
         desc.backendInterface = backend(upscaleScratch, FFX_FSR3UPSCALER_CONTEXT_COUNT);
         desc.maxRenderSize = {render.width, render.height};
@@ -221,6 +232,8 @@ struct Temporal {
     }
 
     void createGeneration(VkExtent2D render, VkExtent2D display) {
+        // Only FSR 3 needs these for upscaling itself. Allocate before prepareInputs transitions new images.
+        if (fsr4) createIntermediates(render);
         const auto outputFormat = upscaled.image.format;
         // FI stores the inpainting weight in alpha; the native packed RGB history has no alpha.
         const auto generatedFormat = outputFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32
@@ -250,7 +263,7 @@ struct Temporal {
         check(generation.fpCreateResource(&generation, &outputs.opticalFlowSCD, sharedContext, &sceneChange), "scene change");
     }
 
-    FfxResource prepareInputs(VkCommandBuffer cmd, const TemporalFrame& frame) {
+    const Image& prepareInputs(VkCommandBuffer cmd, const TemporalFrame& frame) {
         // The SDK creates a full-image view and transitions every mip and layer, not just the bound view.
         const auto& source = frame.color;
         const bool direct = frame.directColor && (source.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
@@ -305,8 +318,11 @@ struct Temporal {
         const uint32_t reversed = frame.camera.reversed;
         vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(reversed), &reversed);
         vkCmdDispatch(cmd, (source.size.width + 7) / 8, (source.size.height + 7) / 8, 1);
-        if (!direct) return color.resource;
+        return direct ? source : color.image;
+    }
 
+    FfxResource fsr3Color(const Image& source) const {
+        if (source.image == color.image.image) return color.resource;
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         info.imageType = VK_IMAGE_TYPE_2D;
         info.format = source.format;
@@ -319,6 +335,27 @@ struct Temporal {
     }
 
     void interpolate(const FfxFsr3UpscalerDispatchDescription& up, uint64_t serial, bool reset) {
+        // FSR 4 does not export the dilated inputs and reconstructed depth that FSR 3 writes.
+        if (fsr4) {
+            FfxFrameInterpolationPrepareDescription prep{};
+            prep.commandList = up.commandList;
+            prep.renderSize = up.renderSize;
+            prep.jitterOffset = up.jitterOffset;
+            prep.motionVectorScale = up.motionVectorScale;
+            prep.frameTimeDelta = up.frameTimeDelta;
+            prep.cameraNear = up.cameraNear;
+            prep.cameraFar = up.cameraFar;
+            prep.viewSpaceToMetersFactor = up.viewSpaceToMetersFactor;
+            prep.cameraFovAngleVertical = up.cameraFovAngleVertical;
+            prep.depth = up.depth;
+            prep.motionVectors = up.motionVectors;
+            prep.frameID = serial;
+            prep.dilatedDepth = up.dilatedDepth;
+            prep.dilatedMotionVectors = up.dilatedMotionVectors;
+            prep.reconstructedPrevDepth = up.reconstructedPrevNearestDepth;
+            check(ffxFrameInterpolationPrepare(interpolation.get(), &prep), "prepare frame interpolation");
+        }
+
         FfxOpticalflowDispatchDescription of{};
         of.commandList = up.commandList;
         of.color = up.output;
@@ -369,14 +406,13 @@ struct Temporal {
         if (frame.generate && !interpolation) createGeneration(render, display);
         FfxFsr3UpscalerDispatchDescription up{};
         up.commandList = ffxGetCommandListVK(cmd);
-        up.color = prepareInputs(cmd, frame);
+        const auto& preparedColor = prepareInputs(cmd, frame);
         const auto now = Clock::now();
         const bool reset = !history || frame.serial != lastSerial + 1 || frame.camera.reversed != lastReversed;
         up.depth = depth.resource;
         up.motionVectors = motion.resource;
         // The SDK otherwise creates and retires an unused storage view per input per dispatch.
-        up.color.description.usage = up.depth.description.usage = up.motionVectors.description.usage =
-            FFX_RESOURCE_USAGE_READ_ONLY;
+        up.depth.description.usage = up.motionVectors.description.usage = FFX_RESOURCE_USAGE_READ_ONLY;
         up.dilatedDepth = dilatedDepth.resource;
         up.dilatedMotionVectors = dilatedMotion.resource;
         up.reconstructedPrevNearestDepth = previousDepth.resource;
@@ -393,7 +429,15 @@ struct Temporal {
         up.cameraFar = frame.camera.farPlane;
         up.cameraFovAngleVertical = frame.camera.verticalFov;
         up.viewSpaceToMetersFactor = 1.f;
-        check(ffxFsr3UpscalerContextDispatch(scaler.get(), &up), "dispatch FSR 3.1 upscaler");
+        if (fsr4) {
+            check(fsr4.dispatch(cmd, frame, preparedColor, depth.image, motion.image, upscaled.image, up.frameTimeDelta, reset),
+                  "dispatch FSR 4.1.2 upscaler");
+        } else {
+            up.color = fsr3Color(preparedColor);
+            up.color.description.usage = FFX_RESOURCE_USAGE_READ_ONLY;
+            check(ffxFsr3UpscalerContextDispatch(scaler.get(), &up), "dispatch FSR 3.1 upscaler");
+            if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
+        }
         // Re-enabling FG after a menu must seed both histories without presenting that first midpoint.
         const bool resetGeneration = reset || !lastGenerated;
         if (frame.generate) interpolate(up, frame.serial, resetGeneration);
@@ -430,19 +474,22 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
             active->device = device;
             if (!yami_ffx_load_vulkan(downstream, device.instance))
                 throw Failure{"load downstream Vulkan functions", VK_ERROR_INITIALIZATION_FAILED};
-            active->createUpscaler(render, frame.outputSize);
+            active->createUpscaler(render, frame.outputSize, frame.fsr4);
         }
-        // The host retires the previous context at idle on resize, never during command recording.
-        if (active->failed || !same(active->motion.image.size, render) || !same(active->upscaled.image.size, frame.outputSize))
+        // The host retires the previous context at idle on a resize or upscaler change.
+        if (active->failed || bool(active->fsr4) != frame.fsr4 ||
+            !same(active->motion.image.size, render) || !same(active->upscaled.image.size, frame.outputSize))
             return {};
         return active->dispatch(cmd, frame);
     } catch (const Failure& e) {
-        std::fprintf(stderr, "[sotr-native] %s failed (%d); disabling temporal processing until teardown\n", e.operation, e.code);
+        std::fprintf(stderr, "[sotr-native] %s failed (%d); %s\n", e.operation, e.code,
+                     frame.fsr4 ? "disabling FSR 4 for this session" : "disabling temporal processing until teardown");
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[sotr-native] out of memory initializing FidelityFX\n");
     }
     // A failed SDK dispatch may already be recorded. Keep its resources alive until device idle.
     if (active) active->failed = true;
+    if (frame.fsr4) disableFsr4();
     return {};
 }
 

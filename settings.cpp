@@ -7,12 +7,14 @@
 
 namespace sotr {
 namespace {
-// The shadow level occupies the two bits starting at SunShadows.
-constexpr unsigned bit(Feature f) { return 1u << (unsigned(f) + (f > SunShadows)); }
-constexpr unsigned shadowMask = 3u << SunShadows;
-static_assert((shadowMask & bit(AntiLag)) == 0);
-constexpr unsigned shadowLevel(unsigned flags) { return (flags & shadowMask) >> SunShadows; }
+// Pack the upscaler and shadow level into two bits each.
+constexpr unsigned bit(Feature f) { return 1u << (unsigned(f) + (f > Upscaling) + (f > SunShadows)); }
+constexpr unsigned fsrMask = 3u * bit(Upscaling), shadowMask = 3u * bit(SunShadows);
+constexpr unsigned fsr4Bit = 2u * bit(Upscaling);
+static_assert((fsrMask & bit(Generation)) == 0 && (shadowMask & bit(AntiLag)) == 0);
+constexpr unsigned shadowLevel(unsigned flags) { return (flags & shadowMask) / bit(SunShadows); }
 std::atomic<unsigned> available{};
+std::atomic<bool> fsr4Failed{};
 std::filesystem::path settingsFile() {
     if (auto* root = std::getenv("XDG_CONFIG_HOME"); root && *root == '/')
         return std::filesystem::path(root) / "sotr-native.conf";
@@ -35,21 +37,21 @@ Settings readSettings() {
         unsigned fsr, generation, shadows, level;
         RenderScale scale;
         int parsed = std::fscanf(in, "fsr=%u generation=%u shadows=%u quality=%u restore=%u shadow_quality=%u",
-                                 &fsr, &generation, &shadows, &scale.quality, &scale.restore, &level);
+                                &fsr, &generation, &shadows, &scale.quality, &scale.restore, &level);
         unsigned savedAntiLag, savedCortao;
         if (std::fscanf(in, " anti_lag=%u", &savedAntiLag) == 1) antiLag = savedAntiLag == 1;
         const bool cortao = std::fscanf(in, " cortao=%u", &savedCortao) == 1 && savedCortao == 1;
         std::fclose(in);
-        if (parsed >= 3 && fsr <= 1 && generation <= fsr && shadows <= 1) {
+         if (parsed >= 3 && fsr <= 2 && generation <= unsigned(fsr != 0) && shadows <= 1) {
             if (parsed < 5 || scale.quality < 200 || scale.quality > 1000 ||
                 scale.restore < 200 || scale.restore > 1000) scale = {};
             if (parsed < 6 || level < 1 || level > 3) level = 2;
             return {fsr * bit(Upscaling) | generation * bit(Generation) |
-                    ((shadows ? level : 0u) << SunShadows) | antiLag * bit(AntiLag) | cortao * bit(Cortao), scale};
+                    (shadows ? level : 0u) * bit(SunShadows) | antiLag * bit(AntiLag) | cortao * bit(Cortao), scale};
         }
     }
     // Pacing the extra present can reduce even the total frame rate.
-    return {bit(Upscaling) | (2u << SunShadows) | optIn("SOTR_FG") * bit(Generation) |
+     return {bit(Upscaling) | 2u * bit(SunShadows) | optIn("SOTR_FG") * bit(Generation) |
             antiLag * bit(AntiLag), {}};
 }
 Settings& requested() {
@@ -67,18 +69,36 @@ bool save(unsigned flags, RenderScale scale) {
     if (fd < 0) return false;
     const unsigned level = shadowLevel(flags);
     bool written = dprintf(fd, "fsr=%u\ngeneration=%u\nshadows=%u\nquality=%u\nrestore=%u\nshadow_quality=%u\nanti_lag=%u\ncortao=%u\n",
-                           unsigned(bool(flags & bit(Upscaling))), unsigned(bool(flags & bit(Generation))),
+                            flags & fsrMask, unsigned(bool(flags & bit(Generation))),
                            unsigned(level != 0), scale.quality, scale.restore, level, unsigned(bool(flags & bit(AntiLag))),
                            unsigned(bool(flags & bit(Cortao)))) > 0;
     if (close(fd) == 0 && written && rename(temporary.c_str(), path.c_str()) == 0) return true;
     unlink(temporary.c_str());
     return false;
 }
+void update(unsigned value, RenderScale scale) {
+    Settings& settings = requested();
+    if (settings.flags.exchange(value) == value && settings.scale.quality == scale.quality &&
+        settings.scale.restore == scale.restore) return;
+    settings.scale = scale;
+    if (!save(value, scale)) std::perror("[SOTR] Saving graphics options");
+    std::fprintf(stderr, "[SOTR] Graphics: FSR=%u FG=%d RT=%u Anti-Lag=%d CORTAO=%d\n",
+                  upscaler(), selected(Generation), shadowQuality(), selected(AntiLag), selected(Cortao));
+}
 }
 
-void configureGraphics(bool fsr, bool generation, bool shadows, bool antiLag, bool cortao) {
-    available = fsr * bit(Upscaling) | (fsr && generation) * bit(Generation) |
+void configureGraphics(bool fsr, bool generation, bool shadows, bool antiLag, bool cortao, bool fsr4) {
+    available = fsr * bit(Upscaling) | (fsr && fsr4) * fsr4Bit | (fsr && generation) * bit(Generation) |
                 shadows * bit(SunShadows) | antiLag * bit(AntiLag) | cortao * bit(Cortao);
+}
+bool fsr4Supported() {
+    return (available.load() & fsr4Bit) && !fsr4Failed.load();
+}
+void disableFsr4() { fsr4Failed = true; }
+unsigned upscaler() {
+    if (!supported(Upscaling)) return 0;
+    unsigned mode = requested().flags.load() & fsrMask;
+    return mode == 2 && !fsr4Supported() ? 1 : mode;
 }
 bool supported(Feature f) {
     return (available.load() & bit(f)) != 0;
@@ -87,24 +107,30 @@ unsigned shadowQuality() {
     return supported(SunShadows) ? shadowLevel(requested().flags.load()) : 0u;
 }
 bool selected(Feature f) {
+    if (f == Upscaling) return upscaler() != 0;
     if (f == SunShadows) return shadowQuality() != 0;
     return supported(f) && (requested().flags.load() & bit(f));
 }
 RenderScale savedScale() { return requested().scale; }
+void selectScale(RenderScale scale) {
+    // A quality edit must not persist the fallback mode in place of the user's choice.
+    update(requested().flags.load(), scale);
+}
 void select(Feature f, unsigned choice, RenderScale scale) {
     // Native AO and preset changes must also clear a preference saved on another device.
     if (!supported(f) && !(f == Cortao && choice == 0)) return;
-    if (choice > (f == SunShadows ? 3u : 1u)) return;
-    Settings& settings = requested();
-    unsigned mask = f == SunShadows ? shadowMask : bit(f);
-    unsigned value = (settings.flags.load() & ~mask) | (choice * bit(f));
-    if (f == Generation && choice) value |= bit(Upscaling);
+    unsigned mask = bit(f), limit = 1;
+    if (f == Upscaling) {
+        mask = fsrMask;
+        limit = fsr4Supported() ? 2 : 1;
+    } else if (f == SunShadows) {
+        mask = shadowMask;
+        limit = 3;
+    }
+    if (choice > limit) return;
+    unsigned value = (requested().flags.load() & ~mask) | (choice * bit(f));
+    if (f == Generation && choice && !(value & fsrMask)) value |= bit(Upscaling);
     if (f == Upscaling && !choice) value &= ~bit(Generation);
-    if (settings.flags.exchange(value) == value && settings.scale.quality == scale.quality &&
-        settings.scale.restore == scale.restore) return;
-    settings.scale = scale;
-    if (!save(value, scale)) std::perror("[SOTR] Saving graphics options");
-    std::fprintf(stderr, "[SOTR] Graphics: FSR=%d FG=%d RT=%u Anti-Lag=%d CORTAO=%d\n",
-                 selected(Upscaling), selected(Generation), shadowQuality(), selected(AntiLag), selected(Cortao));
+    update(value, scale);
 }
 } // namespace sotr
