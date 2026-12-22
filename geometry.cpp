@@ -65,6 +65,7 @@ constexpr uint64_t recheck = 600;
 // A tile that has not changed for this long is worth a structure that builds
 // three times slower and traces twice as fast.
 constexpr uint64_t steady = 30;
+constexpr uint64_t resting = 8; // Frames at one World before an object counts as static.
 
 struct KeyHash {
     size_t operator()(const MeshKey& key) const {
@@ -170,6 +171,8 @@ struct Meshes {
     std::unordered_map<MeshKey, CachedMesh, KeyHash> entries;
     std::unordered_set<MeshKey, KeyHash> rejected;
     std::unordered_map<uint64_t, Tile> tiles;
+    struct Rest { uint64_t first, last; };
+    std::unordered_map<uint64_t, Rest> rests;
     std::vector<Offer> offers;
     std::vector<Retired> retired;
     std::vector<Build> builds;
@@ -434,6 +437,12 @@ Placement place(const CachedMesh& mesh, const std::array<float, 16>& world) {
     }
     return {h, mesh.vertices, mesh.triangles, world, mesh.fromClip};
 }
+bool atRest(const Placement& p, uint64_t frame) {
+    auto& rest = meshes.rests[p.identity];
+    if (rest.last + 2 < frame) rest.first = frame;
+    rest.last = frame;
+    return rest.first + resting <= frame;
+}
 void offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
     if (!meshes.device || triangles > maxTriangles || draw.written >= frame || frame - draw.written < settled ||
         meshes.entries.contains(draw.key) || meshes.rejected.contains(draw.key)) return;
@@ -637,6 +646,8 @@ void measureMeshes(VkCommandBuffer cb) {
     meshes.stage = Meshes::Measuring;
 }
 void resetMeshes() {
+    if (const auto frame = casterFrame(); frame % 128 == 0)
+        std::erase_if(meshes.rests, [&](const auto& entry) { return entry.second.last + 8 < frame; });
     meshes.offers.clear();
     meshes.builds.clear();
     meshes.transforms.clear();

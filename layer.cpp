@@ -679,7 +679,7 @@ bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
             key.offsets[i]=info.offset;
             out.written=std::max(out.written,lastBufferWrite(info.buffer,info.offset,info.range));
         }
-        world=mappedUniform(bound({0,shader.world}),16*(8*instances+8));
+        world=mappedUniform(bound({0,shader.world}),16*(8*(instances-1)+12));
         view=mappedUniform(bound({0,shader.view}),64*16);
     }
     if(!world || !view)return false;
@@ -688,12 +688,8 @@ bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
     out.world.resize(instances);
     out.toClip.resize(instances);
     for(uint32_t i=0;i<instances;++i) {
-        // The game keeps last frame's World behind this one. A moving object
-        // would change a merged structure in every frame.
-        float object[4][4],previous[4][4];
+        float object[4][4];
         std::memcpy(object,world+16*(8*i+8),sizeof(object));
-        std::memcpy(previous,world+16*(8*i+12),sizeof(previous));
-        if(std::memcmp(object,previous,sizeof(object)))return false;
         std::memcpy(out.world[i].data(),object,sizeof(object));
         if(!objectToClip(out.view.light,out.view.camera,object,out.toClip[i]))return false;
     }

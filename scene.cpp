@@ -837,7 +837,16 @@ Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw) {
     auto& placed=scene.placed[pass->layer];
     if(placed.meshes.empty())placed.view=draw.view;
     else if(std::memcmp(&placed.view,&draw.view,sizeof(draw.view)))return Reuse::None;
-    for(const auto& world:draw.world)placed.meshes.push_back(place(*mesh,world));
+    const auto before=placed.meshes.size();
+    bool still=true;
+    for(const auto& world:draw.world) {
+        placed.meshes.push_back(place(*mesh,world));
+        still&=atRest(placed.meshes.back(),pass->frame);
+    }
+    if(!still) {
+        placed.meshes.resize(before);
+        return Reuse::None;
+    }
     scene.placedCount+=uint32_t(draw.world.size());
     pass->drew=true;
     ++scene.cachedDraws;

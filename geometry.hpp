@@ -61,6 +61,8 @@ struct Placement {
 };
 CachedMesh* findMesh(const RigidDraw&, uint64_t frame);
 Placement place(const CachedMesh&, const std::array<float, 16>& world);
+// A moving object would change a merged structure in every frame.
+bool atRest(const Placement&, uint64_t frame);
 // The draw's first instance was captured at this offset of the scene buffer.
 void offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
 bool wantsCheck(const CachedMesh&, uint64_t frame);
