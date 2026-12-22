@@ -204,7 +204,9 @@ void main() {
                 float t = neighbourhood[y][x];
                 if (t < 0.0) continue;
                 if ((hit.x > 0.0) != (t > 0.0)) extra = 2;
-                else if (abs(t - hit.x) * solarRadius > footprint) extra = max(extra, 1);
+                // Extra rays inside full shadow only refine its blur radius. The distance of
+                // the first accepted hit also depends on how the acceleration structure was built.
+                else if (adaptive == 0u && abs(t - hit.x) * solarRadius > footprint) extra = max(extra, 1);
             }
     }
     uint seed = uint(dst) * 1664525u;

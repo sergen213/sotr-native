@@ -11,6 +11,7 @@ layout(push_constant) uniform Capture {
     uint offsets[4];
     float lightZ;
     int stage, history;
+    uint adaptive; // Extra rays only where neighbours disagree about the light.
 };
 int indexAt(ivec2 pixel, ivec2 size) { return pixel.y * size.x + pixel.x; }
 float linearDepth(ivec2 pixel) {

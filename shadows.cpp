@@ -39,8 +39,9 @@ struct Capture {
     uint32_t layers, complete, drawCount, offsets[shadowCascades];
     float lightZ;
     int32_t stage, history;
+    uint32_t adaptive;
 };
-static_assert(sizeof(Capture) == 48);
+static_assert(sizeof(Capture) == 52);
 constexpr VkDescriptorType bindings[] = {
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -130,7 +131,7 @@ bool prepareLists(const Device& d, VkExtent2D size) {
         return true;
     });
     const auto pixels = uint64_t(size.width) * size.height;
-    if (lists.disabled || abOff()) return false;
+    if (lists.disabled) return false;
     if (lists.buffer && lists.pixels >= pixels) return true;
     if (lists.buffer) {
         // Earlier frames can still read the smaller buffer.
@@ -145,6 +146,7 @@ bool prepareLists(const Device& d, VkExtent2D size) {
 }
 Capture captureFor(const ShadowFrame& frame, int rays) {
     Capture result{rays, int32_t(frame.meshStep), frame.tracedLayers, frame.completeLayers};
+    result.adaptive = selected(AdaptiveRays) && !abOff();
     if (frame.materials) {
         result.drawCount = frame.materials->drawCount;
         std::copy_n(frame.materials->offsets, shadowCascades, result.offsets);

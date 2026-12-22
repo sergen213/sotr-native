@@ -134,6 +134,7 @@ void centerSample() {
         dir = toLight / distanceToLight;
     } else {
         cell = float(spacing) * footprint;
+        cascade = 0u;
         start = max(0.2, cell * 0.75);
         float reach = rays == 1 ? 60.0 : rays == 5 ? 120.0 : 200.0;
         stop = min(reach, distanceToLight - start);
@@ -216,6 +217,8 @@ void enqueue(uint slot, uint id, bool shares, uint quarter) {
     const uint projections = uint(bitCount(available));
     atomicMax(receiverArgs.x, slot / 64u + 1u);
     Receiver r;
+    // Neighbours can share the disk rays of overlapping projections as well.
+    const bool sharesAll = adaptive != 0u && shares;
     r.disk = shares ? vec4(viewOrigin, float(cascade + 1u)) : vec4(0);
     r.fade = fade;
     r.original = original;
@@ -224,11 +227,12 @@ void enqueue(uint slot, uint id, bool shares, uint quarter) {
     r.occlusion = occlusion;
     r.id = id;
     r.info = shares ? 1u : 0u;
+    r.info |= cascade << 10;
     if (slope > 0.0) r.info |= 2u;
 #ifdef CUTOUTS
     if (unknownMask) r.info |= 4u;
 #endif
-    r.first[0] = emit(false, shares ? quarter : 0u, shares ? 4u : 1u);
+    r.first[0] = emit(false, shares ? quarter : 0u, shares ? 4u : diskStep());
     float remaining = 1.0;
     uint count = 0u;
     for (;;) {
@@ -237,7 +241,8 @@ void enqueue(uint slot, uint id, bool shares, uint quarter) {
         ++count;
         remaining *= 1.0 - projectionWeight;
         if (remaining == 0.0 || available == 0u || !projectCasterRay(origin, dir * stop, slope * stop)) break;
-        r.first[count] = emit(true, 0u, 1u);
+        r.first[count] = emit(true, sharesAll ? quarter : 0u, sharesAll ? 4u : 1u);
+        r.info |= cascade << (10u + 2u * count);
     }
     r.info |= count << 8;
     receivers[slot] = r;
