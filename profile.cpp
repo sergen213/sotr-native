@@ -18,10 +18,11 @@
 #include <vector>
 
 namespace sotr {
-std::atomic<unsigned> profiling{};
+std::atomic<unsigned> profiling{}, abVariant{};
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t maxMarks = 1024, maxStatistics = 128, maxPending = 12;
+constexpr unsigned settleFrames = 6; // Recorded or in flight while the variant changed.
 constexpr const char* counterNames[] = {
     "command_buffers", "submits", "render_passes", "draws", "indirect_draws", "instances", "triangles", "dispatches",
     "barriers", "image_barriers", "transfers", "transfer_bytes", "pipeline_binds", "descriptor_binds", "descriptor_updates",
@@ -66,6 +67,7 @@ struct Frame {
     VkFence fence{};
     Clock::time_point presented;
     ProfileFrame info{};
+    unsigned variant{};
     Counters counters{};
     std::array<double, size_t(Stall::Count)> stalls{};
     double recordMs{};
@@ -103,6 +105,7 @@ struct Output {
     double recordMs{};
     Clock::time_point start{}, segment{}, lastPresent{};
     uint64_t lastTick{}, frame{}, dropped{};
+    unsigned variant{}, settle{}, sinceFlip{};
 } out;
 
 std::string hex(uint64_t value) {
@@ -187,7 +190,7 @@ bool open(const Device& gpu) {
     out.device = gpu.device;
     out.physical = gpu.physical;
     out.failed = false;
-    std::fprintf(out.frames, "seconds,frame,cpu_ms,gpu_ms,generated,record_ms");
+    std::fprintf(out.frames, "seconds,frame,variant,cpu_ms,gpu_ms,generated,record_ms");
     for (auto* name : stallNames) std::fprintf(out.frames, ",stall_%s_ms", name);
     for (auto* name : counterNames) std::fprintf(out.frames, ",%s", name);
     std::fprintf(out.frames, "\n");
@@ -205,6 +208,13 @@ double low(const std::vector<double>& sorted, double share) {
     for (size_t i = 0; i < n && i < sorted.size(); ++i) sum += sorted[sorted.size() - 1 - i];
     return sum > 0 ? 1000.0 * n / sum : 0;
 }
+void beginSegment(Clock::time_point now) {
+    out.rows.clear();
+    out.totals = {};
+    out.stalls = {};
+    out.recordMs = 0;
+    out.segment = now;
+}
 void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     auto* f = out.segments;
     const auto frames = out.rows.size();
@@ -221,8 +231,8 @@ void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     }
     std::ranges::sort(cpu);
     const auto scale = savedScale();
-    std::fprintf(f, "{\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"dropped\":%" PRIu64 ",\"render\":[%u,%u],\"output\":[%u,%u],",
-                 seconds(out.segment), seconds(now), frames, out.dropped, info.render.width, info.render.height,
+    std::fprintf(f, "{\"variant\":%u,\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"dropped\":%" PRIu64 ",\"render\":[%u,%u],\"output\":[%u,%u],",
+                 out.variant, seconds(out.segment), seconds(now), frames, out.dropped, info.render.width, info.render.height,
                  info.output.width, info.output.height);
     std::fprintf(f, "\"settings\":{\"fsr\":%u,\"generation\":%d,\"shadow_quality\":%u,\"adaptive_rays\":%d,\"cortao\":%d,\"anti_lag\":%d,\"quality\":%u},",
                  upscaler(), selected(Generation), shadowQuality(), selected(AdaptiveRays), selected(Cortao), selected(AntiLag), scale.quality);
@@ -264,16 +274,17 @@ void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     }
     std::fprintf(f, "]}\n");
     std::fflush(f);
-    out.rows.clear();
-    out.totals = {};
-    out.stalls = {};
-    out.recordMs = 0;
-    out.segment = now;
+    beginSegment(now);
 }
 
 // The frame's fence has signalled, so every query in it is final.
 void resolve(Frame& frame) {
     static const uint32_t sameSubmit = passId("gap: next command buffer"), newSubmit = passId("gap: new submit");
+    if (frame.variant != out.variant) {
+        writeSegment(out.lastPresent, frame.info);
+        out.variant = frame.variant;
+        out.settle = settleFrames;
+    }
     std::vector<uint64_t> ticks(maxMarks), counts;
     const auto frameStart = out.lastTick;
     size_t submit = 0;
@@ -320,8 +331,8 @@ void resolve(Frame& frame) {
     if (!counted) return;
     out.rows.push_back({cpuMs, gpuMs, frame.info.generated});
     out.recordMs += frame.recordMs;
-    std::fprintf(out.frames, "%.4f,%" PRIu64 ",%.3f,%.3f,%d,%.3f", std::chrono::duration<double>(frame.presented - out.start).count(),
-                 ++out.frame, cpuMs, gpuMs, frame.info.generated, frame.recordMs);
+    std::fprintf(out.frames, "%.4f,%" PRIu64 ",%u,%.3f,%.3f,%d,%.3f", std::chrono::duration<double>(frame.presented - out.start).count(),
+                 ++out.frame, frame.variant, cpuMs, gpuMs, frame.info.generated, frame.recordMs);
     for (size_t i = 0; i < frame.stalls.size(); ++i) {
         out.stalls[i] += frame.stalls[i];
         std::fprintf(out.frames, ",%.3f", frame.stalls[i]);
@@ -331,7 +342,12 @@ void resolve(Frame& frame) {
         std::fprintf(out.frames, ",%" PRIu64, frame.counters[i]);
     }
     std::fputc('\n', out.frames);
-    if (frame.presented - out.segment >= std::chrono::seconds(2)) writeSegment(frame.presented, frame.info);
+    if (out.settle) {
+        if (--out.settle) return;
+        std::lock_guard lock(mutex);
+        for (auto& p : passes) p = {std::move(p.name)};
+        beginSegment(frame.presented);
+    } else if (frame.presented - out.segment >= std::chrono::seconds(2)) writeSegment(frame.presented, frame.info);
 }
 void retire(bool all) {
     while (!out.pending.empty()) {
@@ -535,6 +551,15 @@ void profileFrame(const Device& gpu, VkQueue queue, const ProfileFrame& info) {
         }
         frame.presented = now;
         frame.info = info;
+        frame.variant = abVariant.load(std::memory_order_relaxed);
+        static const unsigned period = [] {
+            const char* value = std::getenv("SOTR_AB");
+            return value ? unsigned(std::strtoul(value, nullptr, 10)) : 0u;
+        }();
+        if (period && ++out.sinceFlip >= period) {
+            out.sinceFlip = 0;
+            abVariant.fetch_xor(1, std::memory_order_relaxed);
+        }
         for (size_t i = 0; i < frame.stalls.size(); ++i) frame.stalls[i] = stallNs[i].exchange(0) * 1e-6;
         for (size_t i = 0; i < frame.counters.size(); ++i) frame.counters[i] = loose[i].exchange(0);
         if (!out.fences.empty()) {

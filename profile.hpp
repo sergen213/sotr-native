@@ -8,6 +8,10 @@ namespace sotr {
 // 1: GPU time per pass and counters. 2: also every barrier. 3: also pipeline statistics.
 extern std::atomic<unsigned> profiling;
 inline unsigned profileLevel() { return profiling.load(std::memory_order_acquire); }
+// SOTR_AB=<frames> flips this between 0 and 1 while diagnostics run. A feature under test
+// turns itself off at 1, so both variants share one session, camera and GPU clock.
+extern std::atomic<unsigned> abVariant;
+inline bool abOff() { return abVariant.load(std::memory_order_relaxed) != 0; }
 
 enum class Counter : unsigned {
     CommandBuffers, Submits, RenderPasses, Draws, IndirectDraws, Instances, Triangles, Dispatches, Barriers, ImageBarriers,
