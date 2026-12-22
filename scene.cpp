@@ -112,8 +112,11 @@ struct Placed {
     std::vector<VkAccelerationStructureInstanceKHR> solids, cutouts;
     struct Source { CutoutMaterial data; VkDeviceSize vertices; };
     std::vector<Source> materials; // One per cutout.
+    std::vector<Placement> origins; // One per solid.
+    LightView view{};
+    bool sameView{};
     bool empty() const { return solids.empty() && cutouts.empty(); }
-    void clear() { solids.clear(); cutouts.clear(); materials.clear(); }
+    void clear() { solids.clear(); cutouts.clear(); materials.clear(); origins.clear(); }
 };
 // The farthest cascade is drawn every other frame and sampled with its older
 // matrix in between. Its last capture stays valid for exactly that long.
@@ -308,9 +311,10 @@ bool allocate(const Device& d,const VkPhysicalDeviceMemoryProperties& memory,uin
     scene.arenaBytes=cacheBytes;
     scene.cachedCutouts=scene.arenaOffset+cacheBytes-scene.streams[shadowCascades].offset<=limits.maxStorageBufferRange;
     scene.instanceOffset=scene.arenaOffset+cacheBytes;
-    scene.materialOffset=alignUp(scene.instanceOffset+instanceBytes,256);
+    const auto transforms=scene.instanceOffset+instanceBytes;
+    scene.materialOffset=alignUp(transforms+transformBytes,256);
     VkDeviceSize end=alignUp(scene.materialOffset+tableBytes+maxInstances*sizeof(CachedCutout),256);
-    MeshRegion region{{},0,scene.arenaOffset,cacheBytes,end,cacheBytes/8,end+cacheBytes/8,cacheBytes/8,scratchAlignment};
+    MeshRegion region{{},0,transforms,scene.arenaOffset,cacheBytes,end,cacheBytes/8,end+cacheBytes/8,cacheBytes/8,scratchAlignment};
     end=alignUp(region.scratch+region.scratchBytes,256);
     VkDeviceSize offsets[topSlot+1]{}, sizes[topSlot+1]{}, scratchBytes=0;
     for(uint32_t i=0;i<=topSlot;++i) {
@@ -875,16 +879,20 @@ void skipCaster(VkCommandBuffer cb) {
 }
 // Below this a mesh costs the rays more as an instance than it saves in the build.
 constexpr uint64_t minCached=8;
-bool drawCached(VkCommandBuffer cb,const RigidDraw& draw,const Cutout* cutout) {
-    if(!cacheMeshes || abOff())return false;
+Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw,const Cutout* cutout) {
+    if(!cacheMeshes || abOff())return Reuse::None;
     std::lock_guard lock(mutex);
-    if(cutout && !scene.cachedCutouts)return false;
+    if(cutout && !scene.cachedCutouts)return Reuse::None;
     auto pass=passFor(cb);
-    if(pass==scene.passes.end() || pass->frame!=casterFrame() || scene.sealed || scene.invalid)return false;
+    if(pass==scene.passes.end() || pass->frame!=casterFrame() || scene.sealed || scene.invalid)return Reuse::None;
     const auto* mesh=findMesh(draw,pass->frame);
-    if(!mesh || wantsCheck(*mesh,pass->frame) || draw.toClip.size()>maxInstances-scene.placedCount)return false;
+    if(!mesh || draw.toClip.size()>maxInstances-scene.placedCount)return Reuse::None;
     const auto layer=pass->layer;
     auto& placed=scene.placed[layer];
+    if(placed.empty()) {
+        placed.view=draw.view;
+        placed.sameView=true;
+    } else placed.sameView=placed.sameView && !std::memcmp(&placed.view,&draw.view,sizeof(draw.view));
     for(size_t i=0;i<draw.toClip.size();++i) {
         const float cutoff=!cutout?0:cutout->instanceCount?cutout->cutoffs[i]:cutout->cutoff;
         if(cutoff<0)continue; // Hidden half of a fading pair.
@@ -904,12 +912,15 @@ bool drawCached(VkCommandBuffer cb,const RigidDraw& draw,const Cutout* cutout) {
             material.cutoff=cutoff;
             placed.materials.push_back({material,mesh->vertices});
             placed.cutouts.push_back(instance);
-        } else placed.solids.push_back(instance);
+        } else {
+            placed.solids.push_back(instance);
+            placed.origins.push_back({placementIdentity(*mesh,draw.world[i]),mesh->id,draw.world[i]});
+        }
         ++scene.placedCount;
     }
     pass->drew=true;
     ++scene.cachedDraws;
-    return true;
+    return wantsCheck(*mesh,pass->frame)?Reuse::Checked:Reuse::Placed;
 }
 bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipeline& caster,uint64_t triangles,
                  uint32_t instances,uint32_t firstInstance,const Cutout* cutout,bool restart,const RigidDraw* source) {
@@ -1137,7 +1148,9 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     scene.missing=missing;
     auto& kept=scene.kept;
     if(holdFarCascade && !abOff() && resting && kept.usable && kept.layer==last && kept.frame+1==frame && scene.meshFrame+1<frame &&
-       !(scene.finished>>last&1)) {
+       !(scene.finished>>last&1) &&
+       kept.placed.solids.size()+kept.placed.cutouts.size()<=maxInstances-scene.placedCount) {
+        scene.placedCount+=uint32_t(kept.placed.solids.size()+kept.placed.cutouts.size());
         scene.reused=1u<<last;
         ++scene.reuses;
         shorter&=~scene.reused;
@@ -1173,6 +1186,10 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
             kept.placed=scene.placed[last];
             kept.usable=true;
         }
+    }
+    for(unsigned layer=0;layer<receiverSlot;++layer) {
+        auto& placed=scene.placed[layer];
+        if(placed.sameView)mergeInstances(layer,placed.view,frame,placed.origins,placed.solids);
     }
     sealMaterials(uint32_t(frame%slots));
     bool any=scene.used;

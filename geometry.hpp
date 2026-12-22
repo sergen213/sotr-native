@@ -1,6 +1,7 @@
 #pragma once
 #include "affine.hpp"
 #include "casters.hpp"
+#include <array>
 #include <vector>
 
 namespace sotr {
@@ -15,8 +16,14 @@ struct MeshKey {
     uint32_t zero{};
     bool operator==(const MeshKey&) const;
 };
+// One cascade's camera, as the game gives it to the vertex shader.
+struct LightView {
+    float light[4][4], camera[3];
+};
 struct RigidDraw {
     MeshKey key;
+    LightView view;
+    std::vector<std::array<float, 16>> world; // One per instance, like toClip.
     uint64_t written{}; // The last frame in which any of the source ranges changed.
     std::vector<Affine> toClip; // One per instance.
 };
@@ -30,18 +37,24 @@ uint64_t lastBufferWrite(VkBuffer, VkDeviceSize offset, VkDeviceSize size);
 struct MeshRegion {
     VkBuffer buffer{};
     VkDeviceAddress address{};
-    VkDeviceSize arena{}, arenaBytes{}, transient{}, transientBytes{}, scratch{}, scratchBytes{}, scratchAlignment{};
+    VkDeviceSize transforms{}, arena{}, arenaBytes{}, transient{}, transientBytes{}, scratch{}, scratchBytes{}, scratchAlignment{};
 };
 VkDeviceSize meshCacheBytes(VkDeviceSize heap, bool shared);
 void configureMeshes(VkDevice, VkPhysicalDevice, const MeshRegion&);
-struct CachedMesh {
+struct StoredStructure {
     VkAccelerationStructureKHR handle{};
     VkDeviceAddress reference{};
-    VkDeviceSize offset{}, bytes{}, vertices{}, vertexBytes{};
+    VkDeviceSize offset{}, bytes{};
+};
+struct CachedMesh : StoredStructure {
+    VkDeviceSize vertices{}, vertexBytes{};
+    uint64_t id{};
     uint64_t captured{}, ready{}, used{}, checked{};
     uint32_t triangles{};
     Affine fromClip{};
 };
+constexpr uint32_t mergedMeshes = 256; // Transforms in MeshRegion::transforms.
+constexpr VkDeviceSize transformBytes = mergedMeshes * sizeof(VkTransformMatrixKHR);
 CachedMesh* findMesh(const RigidDraw&, uint64_t frame);
 // The draw's first instance was captured at this offset of the scene buffer.
 void offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
@@ -52,6 +65,16 @@ void checkMesh(const MeshKey&, const CachedMesh&, const Affine& toFresh, VkDevic
 void copyMeshes(VkCommandBuffer, uint64_t frame);
 void buildMeshes(VkCommandBuffer);
 void measureMeshes(VkCommandBuffer);
+// Hundreds of overlapping instances slow the rays down. Solid instances that
+// keep appearing together in a cascade are merged into one structure, which
+// stands in for them only in frames that draw every one of them.
+struct Placement {
+    uint64_t identity, mesh; // The mesh at one bit-identical World.
+    std::array<float, 16> world;
+};
+uint64_t placementIdentity(const CachedMesh&, const std::array<float, 16>& world);
+void mergeInstances(uint32_t layer, const LightView&, uint64_t frame, const std::vector<Placement>&,
+                    std::vector<VkAccelerationStructureInstanceKHR>&);
 void dropOffers();
 void reportMeshes(uint64_t frame);
 void destroyMeshes();

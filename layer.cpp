@@ -693,13 +693,15 @@ bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
         view=mappedUniform(bound({0,shader.view}),64*16);
     }
     if(!world || !view)return false;
-    float light[4][4],camera[3],object[4][4];
-    std::memcpy(light,world,sizeof(light));
-    std::memcpy(camera,view+63*16,sizeof(camera));
+    std::memcpy(out.view.light,world,sizeof(out.view.light));
+    std::memcpy(out.view.camera,view+63*16,sizeof(out.view.camera));
+    out.world.resize(instances);
     out.toClip.resize(instances);
     for(uint32_t i=0;i<instances;++i) {
+        float object[4][4];
         std::memcpy(object,world+16*(8*i+8),sizeof(object));
-        if(!objectToClip(light,camera,object,out.toClip[i]))return false;
+        std::memcpy(out.world[i].data(),object,sizeof(object));
+        if(!objectToClip(out.view.light,out.view.camera,object,out.toClip[i]))return false;
     }
     return true;
 }
@@ -723,7 +725,7 @@ void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t f
         thread_local RigidDraw rigid;
         const bool cacheable=indexed && getRigid(cmd,count,instances,first,vertexOffset,textured(material),rigid);
         const auto* alpha=textured(material)?&cutout:nullptr;
-        if(cacheable && drawCached(cb,rigid,alpha)) {
+        if(cacheable && drawCached(cb,rigid,alpha)==Reuse::Placed) {
             if(cmd.capturing) {
                 cmd.stream.end(cb);
                 vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.graphicsPipe);
