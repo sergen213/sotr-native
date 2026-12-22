@@ -11,6 +11,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -21,6 +22,27 @@ using Pump = void (*)();
 // Writable SDL_PumpEvents JUMP_SLOT of the build verified by installMenu().
 const auto pumpSlot = reinterpret_cast<Pump*>(0x4579708);
 std::atomic<Pump> original{};
+
+// The game holds this recursive lock around SDL_PumpEvents, so the driver's
+// sleep holds it too. The simulation takes it to read the mouse while a menu or
+// prompt follows the pointer, often twice in a row.
+struct EventLock {
+    std::atomic<int> users; // Owner and waiters.
+    int64_t depth;
+};
+auto& eventLock = *reinterpret_cast<EventLock**>(0x6aa6fd8);
+const auto lockEvents = reinterpret_cast<bool (*)(EventLock*, double seconds)>(0x2592a40);
+const auto unlockEvents = reinterpret_cast<void (*)(EventLock*)>(0x25928a0);
+
+// The next pump follows within 40 us. Without a gap the second read can miss
+// it and wait out another sleep: a frame of 28 ms among 14 ms ones.
+void letSimulationRead() {
+    const auto events = eventLock;
+    if (!events || events->depth != 1) return;
+    unlockEvents(events);
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    lockEvents(events, -1);
+}
 
 struct Driver {
     VkDevice device{};
@@ -44,7 +66,7 @@ Markers markers;
 // Each snapshot carries its own marked frame index for beforePresent().
 std::array<Markers, 2> ready;
 unsigned queued{}, unpaired{};
-bool pumping{}, issuing{};
+bool pumping{}, issuing{}, contended{}; // Only the pumping thread uses the last one.
 uint64_t epoch{};
 
 using Clock = std::chrono::steady_clock;
@@ -99,8 +121,10 @@ void pump() {
     const bool first = !markers.on();
     pumping = issuing = true;
     guard.unlock();
+    if (contended) letSimulationRead();
     const auto begin = trace ? Clock::now() : Clock::time_point{};
     markers.beginInput(true, send);
+    contended = eventLock && eventLock->users.load(std::memory_order_relaxed) > 1;
     if (trace) {
         ++counts.inputs;
         counts.inputUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
