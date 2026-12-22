@@ -920,7 +920,7 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
     // Let them all store one copy, unless each needs its own alpha cutoff.
     if(!caster.direct || caster.instanced || (cutout && cutout->instanceCount))triangles*=instances;
     if(!triangles)return false;
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     auto pass=passFor(cb);
     if(pass==scene.passes.end() || pass->frame!=casterFrame() || scene.sealed || scene.invalid)return false;
     pass->drew=true;
@@ -983,8 +983,8 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
                 checkMesh(source->key,*mesh,compose(source->toClip.front(),mesh->fromClip),offset,pass->frame);
         } else if(perInstance>=minCached)offerMesh(*source,pass->frame,offset,uint32_t(perInstance));
     }
-    if(caster.direct)caster.push(cb,{scene.address+offset,uint32_t(perInstance),firstInstance});
-    else {
+    const CapturePush push{scene.address+offset,uint32_t(perInstance),firstInstance};
+    if(!caster.direct) {
         // Restart-free lists and strips have an exact post-assembly length. Keep
         // capturing consecutive draws until another worker reserves a gap, the
         // binding runs out, or the caller changes graphics pipeline.
@@ -1002,6 +1002,9 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
     stream.count+=uint32_t(triangles);
     scene.used+=uint32_t(triangles);
     ++scene.draws;
+    // Every worker queues for this lock. Record outside it.
+    lock.unlock();
+    if(caster.direct)caster.push(cb,push);
     if(profileLevel())profileCount(cb,Counter::CapturedDraws);
     return true;
 }
