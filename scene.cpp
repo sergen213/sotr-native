@@ -1238,7 +1238,9 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
                      s[0].count,s[4].count,s[1].count,s[5].count,s[2].count,s[6].count,s[receiverSlot].count,
                      scene.materials().textureCount,scene.materials().drawCount,requested,sun.tracedLayers,sun.completeLayers);
         if(scene.stripCount)std::fprintf(stderr,"[SOTR] bounded restart strips: %u\n",scene.stripCount);
-        std::fprintf(stderr,"[SOTR] cached: %u draws as %u instances, far cascade held in %lu frames\n",scene.cachedDraws,scene.placedCount,scene.reuses);
+        std::fprintf(stderr,"[SOTR] cached: %u draws as %u meshes, traced as %zu cutout and %zu solid instances; far cascade held in %lu frames\n",
+                     scene.cachedDraws,scene.placedCount,scene.cachedTable.size(),
+                     scene.placed[0].solids.size()+scene.placed[1].solids.size()+scene.placed[2].solids.size(),scene.reuses);
         reportMeshes(frame);
         scene.reportedOverflow|=overflow;
     }
