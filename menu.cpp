@@ -23,11 +23,11 @@ constexpr unsigned qualityRow = 1, modifierId = 0x3b, casId = 0x7e;
 constexpr unsigned presetId = 0x44, shadowQualityId = 0x47, aoId = 0x49;
 // Native Graphics removes HBAO+ (2) at 0x11e2ecd. Index 2 is UI-only here.
 constexpr unsigned btao = 1, cortaoIndex = 2;
-// Each tab has its own cell map. Display owns 0x7d, so use IDs from
-// the Graphics range in its map, never overwriting a stock Display row.
-constexpr unsigned rowIds[] = {0x44, 0x45, 0x46, 0x47, 0x80};
+// Each tab has its own cell map. Borrow IDs that only the other tab uses,
+// never overwriting a stock row: Graphics IDs on Display and the reverse.
+constexpr unsigned rowIds[] = {0x44, 0x45, 0x46, 0x47, 0x80, 0x7d, 0x7e};
 constexpr unsigned rowCount = sizeof(rowIds) / sizeof(*rowIds);
-constexpr unsigned displayCount = rowCount - 1, shadowRow = displayCount;
+constexpr unsigned displayCount = 4, shadowRow = displayCount;
 constexpr unsigned rowIndex(unsigned id) {
     for (unsigned i = 0; i < rowCount; ++i)
         if (rowIds[i] == id) return i;
@@ -135,7 +135,9 @@ struct MenuData {
         {Upscaling, "FSR QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
         {Generation, "FRAME GENERATION", "Generates an intermediate frame between rendered frames. Requires TAA and AMD FSR. Enabling this also turns on AMD FSR."},
         {AntiLag, "AMD ANTI-LAG 2", "Reduces input latency by pacing the CPU before the game reads input. Works with Frame Generation."},
-        {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."}
+        {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
+        {AdaptiveRays, "ADAPTIVE RAY TRACING", "Traces fewer rays where shadows were steady in the last frames, for a higher frame rate. Requires Ray-Traced Shadows."},
+        {Diagnostics, "PERFORMANCE DIAGNOSTICS", "Writes GPU and CPU timings to ~/.local/state/sotr-native while you play. Slightly lowers the frame rate."}
     };
     char unavailable[80] = "Not available on the current graphics device or display configuration.";
     char aoHint[192] = "Ambient Occlusion darkens corners and creases. Choose BTAO for the original effect or CORTAO for contact shading based on nearby surfaces. Neither requires ray tracing.";
@@ -304,22 +306,28 @@ void changeDisplay(void* container, unsigned id, unsigned value) {
     }
 }
 
-void syncShadowQuality(void* container) {
+void syncGraphics(void* container) {
     // The renderer still needs the native shadow maps for uncovered geometry.
     // Lock only the control, preserving its value for when RT is switched off.
     if (void* cell = findCell(container, shadowQualityId))
         setDisabled(cell, selected(SunShadows));
+    for (unsigned i = shadowRow; i < rowCount; ++i) {
+        const auto f = menu->options[i].feature;
+        setValue(container, rowIds[i], f == SunShadows ? shadowQuality() : selected(f));
+        if (f != AdaptiveRays) continue;
+        if (void* cell = findCell(container, rowIds[i])) setDisabled(cell, !selected(SunShadows));
+    }
 }
 
 void change(void* container, unsigned id, unsigned value) {
     if (menu && menu->graphics.added) {
         if (id == shadowQualityId && selected(SunShadows)) return;
-        if (id == rowIds[shadowRow]) {
+        const unsigned i = rowIndex(id);
+        if (i >= shadowRow && i < rowCount) {
             void* cell = findCell(container, id);
-            if (cell && field<const Row*>(cell, 0x248) == menu->graphics.added) {
-                select(SunShadows, value, savedScale());
-                setValue(container, id, shadowQuality());
-                syncShadowQuality(container);
+            if (cell && field<const Row*>(cell, 0x248) == &menu->graphics.added[i - shadowRow]) {
+                select(menu->options[i].feature, value, savedScale());
+                syncGraphics(container);
                 return;
             }
         }
@@ -339,7 +347,7 @@ void change(void* container, unsigned id, unsigned value) {
     reinterpret_cast<Change>(nativeChange)(container, id, enable ? btao : value);
     if (id == presetId || id == aoId) select(Cortao, enable, savedScale());
     if (ao && supported(Cortao)) showAoChoices(ao);
-    if (menu && menu->graphics.added) syncShadowQuality(container);
+    if (menu && menu->graphics.added) syncGraphics(container);
 }
 
 const Row* spinnerTemplate(const Panel& panel, bool display) {
@@ -350,7 +358,8 @@ const Row* spinnerTemplate(const Panel& panel, bool display) {
         if (group.count > idLimit || (group.count && !group.rows)) return nullptr;
         for (unsigned j = 0; j < group.count; ++j) {
             const Row& row = group.rows[j];
-            if (display ? rowIndex(row.id) < displayCount : row.id == rowIds[shadowRow]) {
+            const unsigned added = rowIndex(row.id);
+            if (display ? added < displayCount : added >= shadowRow && added < rowCount) {
                 std::fprintf(stderr, "[SOTR] Native option ID 0x%x already in use\n", row.id);
                 return nullptr;
             }
@@ -450,8 +459,8 @@ void init(void* container, const Panel* panel) {
                      created, qualityNames[qualityIndex(menu->scale.quality)].text, current.modifier, current.scaleLocked);
     } else {
         initAo(container);
-        syncShadowQuality(container);
-        std::fprintf(stderr, "[SOTR] Graphics: %u native option added\n", created);
+        syncGraphics(container);
+        std::fprintf(stderr, "[SOTR] Graphics: %u native options added\n", created);
     }
 }
 
