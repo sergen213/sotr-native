@@ -157,7 +157,7 @@ struct Scene {
     uint32_t placedCount{}, cachedDraws{}, topCount{}, pauses{};
     Kept kept;
     uint32_t history[shadowCascades]{}, reused{}; // One bit per frame: was this layer drawn?
-    uint64_t meshFrame{}, reuses{}, cachePause{};
+    uint64_t meshFrame{}, reuses{}, cachePause{}, historyFrame{};
     VkImage atlas{};
     uint64_t dropped{}, builds{}, overlaps{}, early{}, late{}, timeouts{};
     uint32_t skipped{}, unbound{}, excessDraws{};
@@ -1030,9 +1030,12 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     const auto available=scene.device && !scene.streams[2].capacity?2u:receiverSlot;
     const auto requested=(1u<<std::min(cascadeCount(quality),available))-1;
     const auto active=requested&((1u<<cascades)-1);
-    // An off frame of the alternating cascade, once four frames have shown the pattern.
+    // An off frame of the alternating cascade, once eight frames in a row have
+    // shown the pattern. A cut must not carry the last scene's rhythm along.
+    if(scene.historyFrame+1!=frame)std::fill_n(scene.history,shadowCascades,0u);
+    scene.historyFrame=frame;
     const auto last=uint32_t(std::bit_width(active))-1;
-    const bool resting=active && (scene.history[last]&15)==5 && !scene.cleared[last];
+    const bool resting=active && (scene.history[last]&255)==0x55 && !scene.cleared[last];
     const auto expected=active&~scene.unavailable&~(resting?1u<<last:0u);
     const auto closed=[expected]{
         return scene.invalid || (scene.passes.empty() && !(expected&~scene.finished));

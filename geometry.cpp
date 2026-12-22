@@ -180,7 +180,7 @@ struct Meshes {
     std::unordered_map<MeshKey, CachedMesh, KeyHash> entries;
     std::unordered_set<MeshKey, KeyHash> rejected;
     std::unordered_map<uint64_t, Tile> tiles;
-    struct Rest { uint64_t first, last; uint32_t needed; };
+    struct Rest { uint64_t first, last; uint32_t needed; bool member; };
     std::unordered_map<uint64_t, Rest> rests[shadowCascades];
     struct { uint64_t now, before; } drawn[shadowCascades]{}; // The layer's own last two frames.
     std::vector<Offer> offers;
@@ -552,27 +552,32 @@ bool place(const CachedMesh& mesh, const std::array<float, 16>& world, const Lig
         if (std::abs(at[k] + camera) - reach[k] > 4) return false; // As in the capture shader.
     }
     // Tiles are fixed in the world, so the moving camera does not reshuffle
-    // them. They are as wide as the cascade, and wider for larger meshes: one
-    // huge mesh would ruin the structure of the small ones around it.
-    const double size = std::max({reach[0], reach[1], 1.0});
+    // them. Four span the cascade: larger ones change more often while it moves,
+    // smaller ones overlap and slow the rays. Large meshes get wider tiles, as
+    // one of them would ruin the structure of the small ones around it.
+    const double size = std::max({4 * reach[0], 4 * reach[1], 1.0});
     const int level = std::min(15, int(std::ceil(std::log2(size))));
     uint64_t tile = uint64_t(layer + 1) << 4 | uint64_t(level);
     for (int k = 0; k < 2; ++k)
-        tile = tile << 28 | (uint64_t(int64_t(std::floor(std::ldexp(at[k], -level - 1)))) & 0xfffffff);
+        tile = tile << 28 | (uint64_t(int64_t(std::floor(std::ldexp(at[k], 1 - level)))) & 0xfffffff);
     out = {h, tile, mesh.vertices, mesh.triangles, world, mesh.fromClip};
     return true;
 }
 bool atRest(const Placement& p, uint32_t layer, uint64_t frame) {
     auto& drawn = meshes.drawn[layer];
     if (drawn.now != frame) drawn = {frame, drawn.now};
-    const auto [it, added] = meshes.rests[layer].try_emplace(p.identity, Meshes::Rest{frame, frame, shortestRest});
+    const auto [it, added] = meshes.rests[layer].try_emplace(p.identity, Meshes::Rest{frame, frame, shortestRest, false});
     auto& rest = it->second;
     if (rest.last < drawn.before) {
         rest.first = frame;
+        rest.member = false;
         rest.needed = std::min(2 * rest.needed, longestRest);
     }
     rest.last = frame;
-    return rest.first + rest.needed <= frame;
+    // A tile takes new members only now and then, all at once. The far cascade
+    // sees every other frame, hence the halved count.
+    if (!rest.member && rest.first + rest.needed <= frame) rest.member = (frame / 2 + p.tile) % 16 == 0;
+    return rest.member;
 }
 bool offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
     if (!meshes.device || !meshes.unbounded.empty() || triangles > maxTriangles || draw.written >= frame || frame - draw.written < settled ||
