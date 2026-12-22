@@ -1,6 +1,7 @@
 #include "casters.hpp"
 #include "cortao.hpp"
 #include "menu.hpp"
+#include "visibility.hpp"
 #include <atomic>
 #include <algorithm>
 #include <array>
@@ -1326,6 +1327,14 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         config=requested;
     }
     antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
+    VkPhysicalDeviceHostQueryResetFeatures queries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    queries.hostQueryReset=VK_TRUE;
+    const bool probe=visibilityWanted() && !base && (v12 ? v12->hostQueryReset :
+        enableFeature(config,queries,&VkPhysicalDeviceHostQueryResetFeatures::hostQueryReset));
+    if(probe){
+        core.occlusionQueryPrecise=core.pipelineStatisticsQuery=VK_TRUE;
+        config.pEnabledFeatures=&core;
+    }
     config.ppEnabledExtensionNames=names.data();
     config.enabledExtensionCount=names.size();
     auto r=create(ph,&config,a,out);
@@ -1334,6 +1343,7 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         gpu.setLoaderData=data?data->u.pfnSetDeviceLoaderData:nullptr;
         vkGetDeviceProcAddr=nextDevice;
         volkLoadDevice(*out);
+        if(probe)installVisibility(gpu);
     }
     return r;
 }
@@ -1408,6 +1418,7 @@ PFN_vkVoidFunction route(const char* n){
 PFN_vkVoidFunction deviceProc(VkDevice d,const char* n){
     auto p=nextDevice(d,n);
     if(p)if(auto hook=route(n))return hook;
+    if(p)if(auto hook=visibilityProc(n))return hook;
     return p;
 }
 PFN_vkVoidFunction instanceProc(VkInstance i,const char* n){
@@ -1418,6 +1429,24 @@ PFN_vkVoidFunction instanceProc(VkInstance i,const char* n){
     return nextInstance?nextInstance(i,n):nullptr;
 }
 #undef PROC
+}
+VkDescriptorBufferInfo boundBuffer(VkDescriptorSet set,unsigned binding,uint32_t count,const uint32_t* offsets){
+    BoundSet bound{set,{},count};
+    std::copy_n(offsets,count,bound.offsets);
+    const auto it=resources.sets.find(set);
+    if(!it)return {};
+    std::lock_guard guard(resources.mutex);
+    return buffer(bound,*it,binding);
+}
+Image boundImage(VkDescriptorSet set,unsigned binding){
+    const auto it=resources.sets.find(set);
+    if(!it)return {};
+    std::lock_guard guard(resources.mutex);
+    return image(*it,binding);
+}
+uint32_t dynamicOffsets(VkDescriptorSet set){
+    const auto it=resources.sets.find(set);
+    return it?it->dynamicCount:0;
 }
 }
 extern "C" __attribute__((visibility("default"))) VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* info){
