@@ -86,6 +86,7 @@ bool enabled(const char* key) {
 // frames that would otherwise fall back to its shadow map.
 const bool cacheMeshes=enabled("SOTR_SHADOW_CACHE"), holdFarCascade=enabled("SOTR_SHADOW_HOLD");
 bool cullingAllowed() { return !abOff(); }
+constexpr uint32_t minCulled=400'000;
 struct Stream {
     uint32_t capacity{}, count{};
     VkDeviceSize offset{};
@@ -726,6 +727,10 @@ void planCasters(const Device& d,VkDeviceSize offset,uint64_t frame) {
         scene.plan[i]={scene.streams[i].count,uint32_t(scene.streams[i].offset/stride),
                        i<shadowCascades?0:scene.materials().offsets[layer]};
     }
+    // The receiver tiles cost the same for any scene. Small ones build faster than that.
+    uint32_t triangles=0;
+    for(const auto& stream:scene.plan)triangles+=stream.count;
+    if(triangles<minCulled)return;
     // Whole cutout triangles from the capture's base to their copies.
     const auto cutouts=scene.culledOffset+scene.solidBytes;
     const auto phase=uint32_t((2*triangleBytes-(cutouts-base)%(2*triangleBytes))%(2*triangleBytes)/stride);

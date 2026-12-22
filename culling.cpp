@@ -9,8 +9,8 @@
 
 namespace sotr {
 namespace {
-constexpr uint32_t side = 128, spreads = 6, streams = 8, history = 6; // As in caster_cull.comp.
-constexpr VkDeviceSize tileBytes = 3 * side * side * sizeof(uint32_t), countOffset = 2 * tileBytes,
+constexpr uint32_t side = 128, blocks = side / 8, spreads = 6, streams = 8, history = 6; // As in caster_cull.comp.
+constexpr VkDeviceSize tileBytes = 3 * side * side * sizeof(uint32_t), countOffset = 2 * tileBytes + 3 * blocks * blocks * sizeof(uint32_t),
                        countBytes = streams * sizeof(uint32_t);
 struct Pass {
     int32_t stage;
@@ -210,6 +210,9 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
         barrier(cb, compute, compute, write, read | write);
         dispatch(side / 8, side / 8, 3);
     }
+    barrier(cb, compute, compute, write, read | write);
+    dispatch(blocks / 8, blocks / 8, 3);
+    ++pass.stage;
     barrier(cb, compute, compute, write, read | write);
     for (uint32_t i = 0; i < streams; ++i) {
         const auto& s = plan[i];
