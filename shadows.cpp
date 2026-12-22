@@ -449,7 +449,8 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     const bool reversed = frame.compare == VK_COMPARE_OP_GREATER || frame.compare == VK_COMPARE_OP_GREATER_OR_EQUAL;
     std::lock_guard guard(shadowMutex);
     auto& passes = frame.materials ? cutoutPass : sunPass;
-    const bool listed = !passes[1].disabled && prepareLists(dev, frame.mask.size);
+    // One ray per pixel leaves too little for the lists to pay off.
+    const bool listed = quality == 3 && !passes[1].disabled && prepareLists(dev, frame.mask.size);
     auto& pass = passes[listed];
     auto& state = passes[0];
     if (!bind(pass, dev.device, cmd, frame, listed)) {
@@ -498,7 +499,8 @@ void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& fra
                   const VkDescriptorBufferInfo& records) {
     std::lock_guard guard(shadowMutex);
     auto& passes = frame.materials ? spotCutoutPass : spotPass;
-    const bool listed = !passes[1].disabled && prepareLists(dev, frame.mask.size);
+    const auto quality = shadowQuality();
+    const bool listed = (quality == 3 || (quality == 2 && frame.meshStep)) && !passes[1].disabled && prepareLists(dev, frame.mask.size);
     auto& pass = passes[listed];
     if (!bind(pass, dev.device, cmd, frame, listed, &records)) return;
     // Both the native resolve and the ray pass access the same array in GENERAL.
@@ -506,7 +508,6 @@ void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& fra
                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &visibility, 0, nullptr, 0, nullptr);
-    const auto quality = shadowQuality();
     const auto params = captureFor(frame, quality == 3 ? 13 : quality == 2 ? 5 : 1);
     vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
     vkCmdDispatch(cmd, (frame.mask.size.width + 7) / 8, (frame.mask.size.height + 7) / 8, 1);
