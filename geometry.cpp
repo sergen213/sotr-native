@@ -137,7 +137,9 @@ struct Structure {
 struct Tile : Structure {
     uint32_t layer{};
     Contents built, now;
-    double anchor[3]{}; // Keeps the merged coordinates small.
+    // Built in the light clip space of that frame. Rays then run along an axis
+    // and cross far fewer boxes than in the axes of the world.
+    Affine toWorld{};
     uint64_t seen{}, changed{};
     bool optimized{};
     std::vector<uint32_t> members; // This frame's placements.
@@ -149,7 +151,7 @@ struct Build {
     std::vector<VkAccelerationStructureGeometryKHR> geometries;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
     VkDeviceSize work;
-    double anchor[3];
+    Affine toWorld;
 };
 struct Retired {
     uint64_t frame;
@@ -312,18 +314,16 @@ VkAccelerationStructureBuildGeometryInfoKHR describe(const Build& b, VkBuildAcce
 }
 VkDeviceSize scratchRoom() { return meshes.region.scratchBytes - (meshes.region.scratchAlignment - 1); }
 // Reference the tile's meshes, each with its own transform into the tile's space.
-uint32_t fill(Build& b, const std::vector<uint32_t>& members, const std::vector<Placement>& placements) {
+uint32_t fill(Build& b, const std::vector<uint32_t>& members, const std::vector<Placement>& placements, const Affine& light) {
     uint32_t triangles = 0;
     b.geometries.reserve(members.size());
     b.ranges.reserve(members.size());
-    const auto& origin = placements[members.front()].world;
-    for (int k = 0; k < 3; ++k) b.anchor[k] = origin[12 + k];
     for (auto index : members) {
         const auto& p = placements[index];
         Affine world;
         for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 4; ++j) world.m[i][j] = double(p.world[4 * j + i]) - (j == 3 ? b.anchor[i] : 0.0);
-        const auto placed = compose(world, p.fromClip);
+            for (int j = 0; j < 4; ++j) world.m[i][j] = p.world[4 * j + i];
+        const auto placed = compose(compose(light, world), p.fromClip);
         VkTransformMatrixKHR t;
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 4; ++j) t.matrix[i][j] = float(placed.m[i][j]);
@@ -355,12 +355,13 @@ VkAccelerationStructureBuildSizesInfoKHR sizesOf(const Build& b, VkBuildAccelera
     return need;
 }
 void rollBack(const Build& b) { meshes.transforms.resize(meshes.transforms.size() - b.ranges.size()); }
-void scheduleUpgrade(uint64_t id, const Tile& tile, uint64_t frame, const std::vector<Placement>& placements) {
+void scheduleUpgrade(uint64_t id, const Tile& tile, uint64_t frame, const std::vector<Placement>& placements,
+                     const Affine& light, const Affine& toWorld) {
     uint32_t triangles = 0;
     for (auto i : tile.members) triangles += placements[i].triangles;
     if (triangles > maxTriangles || meshes.transforms.size() + tile.members.size() > maxPlacements) return;
-    Build b{id, tile.now, {}, {}, {}, {}, {}};
-    fill(b, tile.members, placements);
+    Build b{id, tile.now, {}, {}, {}, {}, toWorld};
+    fill(b, tile.members, placements, light);
     const auto need = sizesOf(b, thorough);
     // The spare room belongs to tiles that have no structure at all.
     if (need.buildScratchSize > scratchRoom() || meshes.arena.free < meshes.region.arenaBytes / 4 ||
@@ -386,7 +387,7 @@ void finishUpgrade(VkCommandBuffer cb, uint64_t frame) {
         auto& tile = it->second;
         retire(tile, frame);
         static_cast<Structure&>(tile) = compact;
-        std::copy_n(meshes.upgrade.anchor, 3, tile.anchor);
+        tile.toWorld = meshes.upgrade.toWorld;
         tile.optimized = true;
         ++meshes.upgraded;
     }
@@ -478,8 +479,8 @@ bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const st
                  std::vector<VkAccelerationStructureInstanceKHR>& instances) {
     if (placements.empty()) return true;
     static constexpr float identity[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
-    Affine light;
-    if (!objectToClip(view.light, view.camera, identity, light)) return false;
+    Affine light, toWorld;
+    if (!objectToClip(view.light, view.camera, identity, light) || !invert(light, toWorld)) return false;
     // Tiles are fixed in the world, so the moving camera does not reshuffle
     // them. One is as wide as the cascade: overlapping structures slow every ray down.
     std::vector<uint64_t> touched;
@@ -511,8 +512,8 @@ bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const st
                 complete = false;
                 continue;
             }
-            Build b{id, tile.now, {}, {}, {}, {}, {}};
-            const auto triangles = fill(b, tile.members, placements);
+            Build b{id, tile.now, {}, {}, {}, {}, toWorld};
+            const auto triangles = fill(b, tile.members, placements, light);
             const auto need = sizesOf(b, quick);
             // Refill in place when it fits. Some slack absorbs small changes.
             if (tile.optimized || tile.bytes < need.accelerationStructureSize) {
@@ -530,14 +531,12 @@ bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const st
             b.work = need.buildScratchSize;
             tile.built = {}; // Until the build is recorded.
             tile.changed = frame;
-            std::copy_n(b.anchor, 3, tile.anchor);
+            tile.toWorld = toWorld;
             meshes.builds.push_back(std::move(b));
             meshes.rebuiltTriangles += triangles;
         } else if (meshes.stage == Meshes::Idle && !tile.optimized && tile.changed + steady < frame)
-            scheduleUpgrade(id, tile, frame, placements);
-        Affine toClip = light;
-        for (int i = 0; i < 3; ++i)
-            toClip.m[i][3] += light.m[i][0] * tile.anchor[0] + light.m[i][1] * tile.anchor[1] + light.m[i][2] * tile.anchor[2];
+            scheduleUpgrade(id, tile, frame, placements, light, toWorld);
+        auto toClip = compose(light, tile.toWorld);
         toClip.m[2][3] += 8.0 * layer;
         VkAccelerationStructureInstanceKHR instance{};
         for (int i = 0; i < 3; ++i)
