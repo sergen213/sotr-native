@@ -54,7 +54,7 @@ uint64_t lastBufferWrite(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size
 
 namespace {
 constexpr VkDeviceSize alignment = 256, triangleBytes = 48;
-constexpr uint32_t maxTriangles = 131'072, checkSlots = 64;
+constexpr uint32_t maxTriangles = 196'608, checkSlots = 64;
 constexpr uint32_t frameTriangles = 262'144; // Copied into the cache per frame.
 // Recording order is not submission order. A capture may only be trusted once
 // the last upload into its source is this many frames old.
@@ -463,13 +463,13 @@ bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const st
     Affine light;
     if (!objectToClip(view.light, view.camera, identity, light)) return false;
     // Tiles are fixed in the world, so the moving camera does not reshuffle
-    // them. Three span the cascade: overlapping structures slow every ray down.
+    // them. One is as wide as the cascade: overlapping structures slow every ray down.
     std::vector<uint64_t> touched;
     for (uint32_t i = 0; i < placements.size(); ++i) {
         const auto& w = placements[i].world;
         uint64_t id = layer + 1;
         for (int k = 0; k < 2; ++k) {
-            const double at = 1.5 * (light.m[k][0] * w[12] + light.m[k][1] * w[13] + light.m[k][2] * w[14]);
+            const double at = 0.5 * (light.m[k][0] * w[12] + light.m[k][1] * w[13] + light.m[k][2] * w[14]);
             id = id << 30 | (uint64_t(int64_t(std::floor(at))) & 0x3fffffff);
         }
         auto& tile = meshes.tiles[id];

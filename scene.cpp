@@ -1026,8 +1026,9 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
         stall.emplace(Stall::Casters);
         constexpr auto budget=std::chrono::milliseconds(6);
         // A worker starting just before the deadline still needs time to close.
+        // Slices arrive in few long passes; dropping a frame costs more than waiting.
         if(!castersClosed.wait_for(lock,budget,closed) && !scene.passes.empty())
-            castersClosed.wait_for(lock,budget,closed);
+            castersClosed.wait_for(lock,2*budget,closed);
         if(!closed())++scene.timeouts;
         else if(early && scene.used && !scene.invalid)++scene.early;
     }
