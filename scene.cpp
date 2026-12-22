@@ -841,7 +841,7 @@ Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw) {
     bool still=true;
     for(const auto& world:draw.world) {
         placed.meshes.push_back(place(*mesh,world));
-        still&=atRest(placed.meshes.back(),pass->frame);
+        still&=atRest(placed.meshes.back(),pass->layer,pass->frame);
     }
     if(!still) {
         placed.meshes.resize(before);
