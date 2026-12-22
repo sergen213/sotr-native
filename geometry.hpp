@@ -1,10 +1,9 @@
 #pragma once
+#include "affine.hpp"
 #include "casters.hpp"
 #include <vector>
 
 namespace sotr {
-// Rows map a column vector: out = m * (x, y, z, 1).
-struct Affine { double m[3][4]; };
 // Everything the shape of a rigid shadow draw depends on, except its placement.
 struct MeshKey {
     VkBuffer index{}, vertices[3]{}, scale{};
@@ -21,11 +20,6 @@ struct RigidDraw {
     uint64_t written{}; // The last frame in which any of the source ranges changed.
     std::vector<Affine> toClip; // One per instance.
 };
-// D3D-style row vectors, as in WorldBuffer: false unless light and world are affine.
-bool objectToClip(const float light[4][4], const float camera[3], const float world[4][4], Affine& out);
-bool invert(const Affine&, Affine& out);
-Affine compose(const Affine& outer, const Affine& inner);
-
 // Frames in which the game wrote into its vertex, index and constant pools.
 void rememberGeometryBuffer(VkBuffer, VkDeviceSize size);
 void forgetGeometryBuffer(VkBuffer);
@@ -53,8 +47,8 @@ CachedMesh* findMesh(const RigidDraw&, uint64_t frame);
 void offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
 bool wantsCheck(const CachedMesh&, uint64_t frame);
 void checkMesh(const MeshKey&, const CachedMesh&, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame);
-// Around the frame's own builds: copies and checks need the captured vertices,
-// the builds share their batch and the size queries follow the build barrier.
+// Around the frame's own builds: copies and checks need the untouched streams,
+// the new meshes build alongside, and their size queries follow the build barrier.
 void copyMeshes(VkCommandBuffer, uint64_t frame);
 void buildMeshes(VkCommandBuffer);
 void measureMeshes(VkCommandBuffer);

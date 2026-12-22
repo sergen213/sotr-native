@@ -898,12 +898,9 @@ bool drawCached(VkCommandBuffer cb,const RigidDraw& draw,const Cutout* cutout) {
         instance.accelerationStructureReference=mesh->reference;
         instance.instanceCustomIndex=cutout?shadowCascades+layer:layer;
         instance.mask=1u<<instance.instanceCustomIndex;
-        const auto& m=t.m;
-        const bool mirrored=m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1])-m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0])+
-                            m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0])<0;
         // Facing is decided in the mesh's own space.
         instance.flags=cutout?VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
-                             :mirrored?VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR:0;
+                             :mirrored(t)?VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR:0;
         if(cutout) {
             CutoutMaterial material=*cutout;
             material.cutoff=cutoff;

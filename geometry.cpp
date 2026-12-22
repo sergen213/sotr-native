@@ -1,7 +1,6 @@
 #include "geometry.hpp"
 #include "mesh_check.comp.h"
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -13,46 +12,6 @@
 namespace sotr {
 static_assert(sizeof(MeshKey) == 152); // Compared and hashed as bytes: no padding.
 bool MeshKey::operator==(const MeshKey& o) const { return !std::memcmp(this, &o, sizeof(*this)); }
-
-bool objectToClip(const float light[4][4], const float camera[3], const float world[4][4], Affine& out) {
-    for (int j = 0; j < 4; ++j)
-        if (light[j][3] != (j == 3) || world[j][3] != (j == 3)) return false;
-    for (int j = 0; j < 4; ++j) {
-        double p[3];
-        for (int k = 0; k < 3; ++k) p[k] = double(world[j][k]) - (j == 3 ? double(camera[k]) : 0.0);
-        for (int i = 0; i < 3; ++i) {
-            out.m[i][j] = p[0] * light[0][i] + p[1] * light[1][i] + p[2] * light[2][i] + (j == 3 ? double(light[3][i]) : 0.0);
-            if (!std::isfinite(out.m[i][j])) return false;
-        }
-    }
-    return true;
-}
-bool invert(const Affine& a, Affine& out) {
-    const auto& m = a.m;
-    auto minor = [&](int r0, int c0, int r1, int c1) { return m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]; };
-    const double c[3] = {minor(1, 1, 2, 2), -minor(1, 0, 2, 2), minor(1, 0, 2, 1)};
-    const double det = m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2];
-    double scale = 1;
-    for (int j = 0; j < 3; ++j) scale *= std::sqrt(m[0][j] * m[0][j] + m[1][j] * m[1][j] + m[2][j] * m[2][j]);
-    // A collapsed axis cannot be undone.
-    if (!(std::abs(det) > 1e-6 * scale) || !std::isfinite(1 / det)) return false;
-    const double adjugate[3][3] = {{c[0], -minor(0, 1, 2, 2), minor(0, 1, 1, 2)},
-                                   {c[1], minor(0, 0, 2, 2), -minor(0, 0, 1, 2)},
-                                   {c[2], -minor(0, 0, 2, 1), minor(0, 0, 1, 1)}};
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) out.m[i][j] = adjugate[i][j] / det;
-        out.m[i][3] = -(out.m[i][0] * m[0][3] + out.m[i][1] * m[1][3] + out.m[i][2] * m[2][3]);
-    }
-    return true;
-}
-
-Affine compose(const Affine& a, const Affine& b) {
-    Affine out;
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 4; ++j)
-            out.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j] + (j == 3 ? a.m[i][3] : 0.0);
-    return out;
-}
 
 namespace {
 constexpr VkDeviceSize page = 4096;
@@ -343,7 +302,6 @@ void startBatch(VkCommandBuffer cb, uint64_t frame) {
         data.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
         data.vertexStride = step;
         data.maxVertex = 3 * offer.triangles - 1;
-        data.vertexData.deviceAddress = meshes.region.address + offer.vertices;
         data.indexType = VK_INDEX_TYPE_NONE_KHR;
         item.info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         item.info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
@@ -370,6 +328,8 @@ void startBatch(VkCommandBuffer cb, uint64_t frame) {
         }
         item.info.dstAccelerationStructure = item.structure;
         item.info.scratchData.deviceAddress = scratchBase + scratch;
+        // Later passes of this frame may cull the stream in place.
+        item.geometry.geometry.triangles.vertexData.deviceAddress = meshes.region.address + vertices;
         storage += room;
         scratch += work;
         triangles += offer.triangles;
@@ -387,6 +347,10 @@ void startBatch(VkCommandBuffer cb, uint64_t frame) {
         meshes.batch.push_back(item);
     }
     meshes.pending = meshes.fresh = !meshes.batch.empty();
+    const VkMemoryBarrier copied{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    if (meshes.fresh)
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             0, 1, &copied, 0, nullptr, 0, nullptr);
 }
 } // namespace
 
