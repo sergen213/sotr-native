@@ -240,7 +240,7 @@ void place(Recording& r, Event& e) {
     e.vertices = uint64_t(pull.buffer) ^ pull.offset * 0x9e3779b97f4a7c15u;
     const bool wide = r.indexType == VK_INDEX_TYPE_UINT32;
     const uint64_t bytes = uint64_t(e.count) * (wide ? 4 : 2), start = uint64_t(e.first) * (wide ? 4 : 2);
-    if (!vertices || !indices || start + bytes > indexSize || !r.push[0] || r.push[0] > 64) return;
+    if (e.kind != DrawIndexed || !vertices || !indices || start + bytes > indexSize || !r.push[0] || r.push[0] > 64) return;
     auto id = 14695981039346656037ull;
     for (uint64_t v : {e.vertices, r.ib, r.ibOffset + start, uint64_t(e.count), uint64_t(uint32_t(e.vertexOffset)), uint64_t(r.push[0])})
         id = (id ^ v) * 1099511628211ull, id ^= id >> 29;
