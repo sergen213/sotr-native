@@ -155,6 +155,7 @@ std::array<VkFence,3> fences{};
 unsigned slot{};
 void updateOptions() {
     rt=selected(SunShadows);
+    if(rt && rtAvailable && gpu.device)prepareShadows(gpu);
     fsr=upscaler();
     // The game may composite front-end UI after the HUD draw we intercept.
     // Never interpolate a menu, loading screen, or the transition into one.

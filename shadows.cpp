@@ -20,10 +20,14 @@
 #include "local_gather_cutout.comp.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 
 #include <cstdio>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -54,7 +58,7 @@ struct ShadowPass {
     VkPipelineLayout layout{};
     VkPipeline pipeline{}, filter{};
     VkPipeline rays{}, gather{}; // Only with ray lists.
-    bool disabled{};
+    std::atomic<bool> ready{}, disabled{}; // Set by the compiler thread.
     uint64_t recorded{}, previous{};
     VkExtent2D size{};
     uint32_t quality{};
@@ -233,7 +237,8 @@ void release(ShadowPass& pass) {
         vkDestroyPipelineLayout(pass.device, pass.layout, nullptr);
         vkDestroyDescriptorSetLayout(pass.device, pass.set, nullptr);
     }
-    pass = {};
+    std::destroy_at(&pass);
+    std::construct_at(&pass);
 }
 
 VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t textureLimit, bool listed) {
@@ -295,21 +300,34 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
     return result == VK_SUCCESS ? compile(shadow_filter, pass.filter) : result;
 }
 
-bool prepare(ShadowPass& pass, VkDevice device, bool local, const ShadowFrame& frame, bool listed) {
-    if (pass.disabled) return false;
-    if (pass.device) return pass.device == device;
-    auto result = initialize(pass, device, local, frame.materials ? frame.materials->textureLimit : 0, listed);
-    if (result == VK_SUCCESS) return true;
-    release(pass);
-    pass.disabled = true;
-    std::fprintf(stderr, "[sotr] %s ray-query pipeline failed (%d); retaining native shadows\n",
-                 local ? "Spot" : "Sun", result);
-    return false;
+// A driver needs up to 50 ms for one of these. Never compile on the thread that
+// records a frame; the native masks stay until the pipelines are there.
+std::jthread compiler;
+void compile(VkDevice device, uint32_t textureLimit) {
+    compiler = std::jthread([=](std::stop_token stop) {
+        const auto start = std::chrono::steady_clock::now();
+        // What the current settings use first, then the fallbacks.
+        for (const bool listed : {true, false}) for (const bool cutouts : {true, false}) for (const bool local : {false, true}) {
+            if (stop.stop_requested()) return;
+            if (cutouts && !textureLimit) continue;
+            auto& pass = (local ? cutouts ? spotCutoutPass : spotPass : cutouts ? cutoutPass : sunPass)[listed];
+            const auto result = initialize(pass, device, local, cutouts ? textureLimit : 0, listed);
+            if (result == VK_SUCCESS) {
+                pass.ready.store(true, std::memory_order_release);
+                continue;
+            }
+            pass.disabled = true;
+            std::fprintf(stderr, "[sotr] %s ray-query pipeline failed (%d); %s\n", local ? "Spot" : "Sun", result,
+                         listed ? "tracing in place" : "retaining native shadows");
+        }
+        std::fprintf(stderr, "[sotr] Shadow ray pipelines compiled in %.0f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    });
 }
 
 bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFrame &frame, bool listed,
           const VkDescriptorBufferInfo* records = nullptr) {
-    if (!prepare(pass, device, records != nullptr, frame, listed)) return false;
+    if (!pass.ready.load(std::memory_order_acquire) || pass.device != device) return false;
     const VkDescriptorImageInfo depth{VK_NULL_HANDLE, frame.depth.view,
                                       records ? frame.depth.layout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo mask{VK_NULL_HANDLE, frame.mask.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -471,9 +489,6 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     if (++state.recorded == 1 || state.recorded % 600 == 0)
         std::fprintf(stderr, "[SOTR] sun shadow passes %lu, ray budget %d\n", state.recorded, capture.rays);
     if (state.recorded == 1) {
-        // Compile the matching spot shader with the sun pass, not mid-turn
-        // when the first local light comes into view.
-        prepare((frame.materials ? spotCutoutPass : spotPass)[listed], dev.device, true, frame, listed);
         std::fprintf(stderr, "[sotr] Sun ray queries: cascades 0x%x, %u alpha draws, mask %ux%u\n",
                      capture.layers, capture.drawCount, frame.mask.size.width, frame.mask.size.height);
     }
@@ -523,7 +538,12 @@ void releaseShadowTextures(VkCommandPool pool, uint32_t count, const VkCommandBu
     }
 }
 
+void prepareShadows(const Device& dev) {
+    if (!compiler.joinable()) compile(dev.device, dev.cutouts);
+}
+
 void destroyShadows() {
+    compiler = {}; // Stops after the pipeline in progress.
     std::lock_guard guard(shadowMutex);
     for (auto* passes : {sunPass, cutoutPass, spotPass, spotCutoutPass})
         for (int i = 0; i < 2; ++i) release(passes[i]);
