@@ -8,7 +8,7 @@ Measured on an RX 7900 XTX with RADV Mesa 26.3.2, 2575x1448 internal, 3840x2160 
 |---|---|---|
 | Hide camera draws behind the depth buffer | at most 0.02-0.49 ms, the exact part under 0.1 ms | not built |
 | Merge draws (multi-draw, instancing) | at most about 0.15 ms per geometry pass | not built |
-| Leave out shadow casters no visible surface can see | 2.8 ms less GPU time in the village | built, `culling.cpp` |
+| Leave out shadow casters no visible surface can see | 2.6 ms less GPU time standing in save 202, 2.8 ms in the market | built, `culling.cpp` |
 
 ## Camera draws
 
@@ -55,13 +55,27 @@ runs after the capture and before the acceleration structure build:
 
 1. Every depth pixel marks a 128x128 tile per cascade with its height along the light.
 2. Six passes widen these marks by the cone. A tile then holds the lowest height at which a caster still matters.
-3. Every captured triangle is tested against its tiles. Solid triangles that face away from the sun are dropped too,
-   because the rays pass through their backs. Survivors move to a dense copy, and the build reads that copy.
+3. Every captured triangle is tested against its tiles, with its edges and its height over each tile. Solid triangles
+   that face away from the sun are dropped too, because the rays pass through their backs.
+4. Survivors move to a dense copy, and the build reads that copy. Marking triangles inactive in place keeps half of
+   the build cost.
+
+Offline, on seven captured scenes and with a fixed number of rays per pixel, no pixel changes its visibility. The
+distance to the blocker changes for 0.4-18% of the pixels, because a ray stops at the first blocker it finds. Any other
+structure does the same.
+
+| GPU ms, culling off and on in one session | Structures | Sun rays | Culling | Whole frame |
+|---|---|---|---|---|
+| Save 202, standing | 3.2 / 1.2 | 2.6 / 1.5 | 0.5 | 14.1 / 11.5 |
+| Same, second run | 3.3 / 1.3 | 2.5 / 1.5 | 0.5 | 14.8 / 12.1 |
+| Market | 5.7 / 1.9 | 1.5 / 1.2 | 0.8 | 15.3 / 12.4 |
+| Village | 2.5 / 1.0 | 1.5 / 1.2 | 0.5 | 12.2 / 11.8 |
+| Cozumel, jungle, overlook | no change: lamps, no sun rays, or too few casters | | | |
 
 Rules that keep it exact:
-- Anything uncertain stays: large triangles, projections the test does not know, inactive ones.
+- Anything uncertain stays, for example projections the test does not know.
 - The build size must be known while recording. It is the largest survivor count of the last six frames plus 25% and
-  8192 triangles. If a frame needs more, the GPU marks the cascade incomplete and the game's own shadow map fills in.
+  16384 triangles. If a frame needs more, the GPU marks the cascade incomplete and the game's own shadow map fills in.
 - With an active lamp, and for 30 frames after, everything is built. Lamp rays come from other directions.
 - A cascade that will be held for the next frame is not culled.
 - Captures below 400,000 triangles are not culled. The test would cost more than it saves.
