@@ -6,6 +6,18 @@
 #include "local_trace.comp.h"
 #include "local_cutout.comp.h"
 #include "shadow_filter.comp.h"
+#include "shadow_trace_list.comp.h"
+#include "shadow_cutout_list.comp.h"
+#include "shadow_extra.comp.h"
+#include "shadow_extra_cutout.comp.h"
+#include "shadow_gather.comp.h"
+#include "shadow_gather_cutout.comp.h"
+#include "local_trace_list.comp.h"
+#include "local_cutout_list.comp.h"
+#include "local_disk.comp.h"
+#include "local_disk_cutout.comp.h"
+#include "local_gather.comp.h"
+#include "local_gather_cutout.comp.h"
 
 #include <algorithm>
 
@@ -14,6 +26,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace sotr {
 namespace {
@@ -29,19 +42,103 @@ constexpr VkDescriptorType bindings[] = {
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    // Ray lists: indirect arguments, then three kinds of records.
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 };
+constexpr uint32_t historySlot = 8, listSlot = 9, listParts = 4;
 struct ShadowPass {
     VkDevice device{};
     VkDescriptorSetLayout set{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{}, filter{};
+    VkPipeline rays{}, gather{}; // Only with ray lists.
     bool disabled{};
     uint64_t recorded{}, previous{};
     VkExtent2D size{};
     uint32_t quality{};
 };
-ShadowPass sunPass, cutoutPass, spotPass, spotCutoutPass;
+// Tracing in place, then with ray lists. The first entry also holds the history state.
+ShadowPass sunPass[2], cutoutPass[2], spotPass[2], spotCutoutPass[2];
+// A few long rays would hold up their whole wave and, one after another in the
+// same lane, the whole pass. The first dispatch of a light lists them instead.
+struct RayLists {
+    VkDevice device{};
+    VkBuffer buffer{};
+    VkDeviceMemory memory{};
+    VkDescriptorBufferInfo parts[listParts]{};
+    uint64_t pixels{}, retired{};
+    bool disabled{};
+};
+RayLists lists;
+std::vector<RayLists> oldLists;
+void release(RayLists& list) {
+    if (list.buffer) vkDestroyBuffer(list.device, list.buffer, nullptr);
+    if (list.memory) vkFreeMemory(list.device, list.memory, nullptr);
+    list = {};
+}
+bool allocateLists(const Device& d, uint64_t pixels) {
+    VkPhysicalDevicePushDescriptorPropertiesKHR push{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &push};
+    vkGetPhysicalDeviceProperties2(d.physical, &props);
+    const auto& limits = props.properties.limits;
+    if (push.maxPushDescriptors < std::size(bindings) || limits.maxPerStageDescriptorStorageBuffers < 7 ||
+        limits.maxDescriptorSetStorageBuffers < 7) return false;
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(d.physical, &memory);
+    VkDeviceSize heap = 0;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+        if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            heap = std::max(heap, memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size);
+    // Bytes per pixel that fit every captured scene. Tiles beyond the end trace in place.
+    constexpr VkDeviceSize share[listParts]{4, 15, 8, 5};
+    const VkDeviceSize scale = std::min<VkDeviceSize>(256, 256 * (heap / 128) / (28 * pixels));
+    VkDeviceSize offsets[listParts + 1]{};
+    for (uint32_t i = 0; i < listParts; ++i) {
+        const auto bytes = i ? pixels * share[i] * scale / 256 : 64 + pixels * share[i];
+        offsets[i + 1] = offsets[i] + (bytes + 255) / 256 * 256;
+    }
+    if (offsets[listParts] > limits.maxStorageBufferRange) return false;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = offsets[listParts];
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    lists.device = d.device;
+    if (vkCreateBuffer(d.device, &info, nullptr, &lists.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements need;
+    vkGetBufferMemoryRequirements(d.device, lists.buffer, &need);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, need.size};
+    for (uint32_t i = 0; i < memory.memoryTypeCount && !lists.memory; ++i) {
+        alloc.memoryTypeIndex = i;
+        if ((need.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            vkAllocateMemory(d.device, &alloc, nullptr, &lists.memory) != VK_SUCCESS) lists.memory = {};
+    }
+    if (!lists.memory || vkBindBufferMemory(d.device, lists.buffer, lists.memory, 0) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < listParts; ++i) lists.parts[i] = {lists.buffer, offsets[i], offsets[i + 1] - offsets[i]};
+    lists.pixels = pixels;
+    std::fprintf(stderr, "[sotr] Ray lists: %.1f MiB\n", double(need.size) / (1024 * 1024));
+    return true;
+}
+bool prepareLists(const Device& d, VkExtent2D size) {
+    std::erase_if(oldLists, [](RayLists& old) {
+        if (casterFrame() < old.retired + 16) return false;
+        release(old);
+        return true;
+    });
+    const auto pixels = uint64_t(size.width) * size.height;
+    if (lists.disabled || abOff()) return false;
+    if (lists.buffer && lists.pixels >= pixels) return true;
+    if (lists.buffer) {
+        // Earlier frames can still read the smaller buffer.
+        lists.retired = casterFrame();
+        oldLists.push_back(std::exchange(lists, {}));
+    }
+    if (allocateLists(d, pixels)) return true;
+    release(lists);
+    lists.disabled = true;
+    std::fprintf(stderr, "[sotr] No ray lists; tracing every shadow ray in place\n");
+    return false;
+}
 Capture captureFor(const ShadowFrame& frame, int rays) {
     Capture result{rays, int32_t(frame.meshStep), frame.tracedLayers, frame.completeLayers};
     if (frame.materials) {
@@ -131,13 +228,15 @@ void release(ShadowPass& pass) {
     if (pass.device) {
         vkDestroyPipeline(pass.device, pass.pipeline, nullptr);
         vkDestroyPipeline(pass.device, pass.filter, nullptr);
+        vkDestroyPipeline(pass.device, pass.rays, nullptr);
+        vkDestroyPipeline(pass.device, pass.gather, nullptr);
         vkDestroyPipelineLayout(pass.device, pass.layout, nullptr);
         vkDestroyDescriptorSetLayout(pass.device, pass.set, nullptr);
     }
     pass = {};
 }
 
-VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t textureLimit) {
+VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t textureLimit, bool listed) {
     if (!vkCmdPushDescriptorSetKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
     pass.device = device;
     VkDescriptorSetLayoutBinding slots[std::size(bindings)]{};
@@ -150,7 +249,8 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
         if (result != VK_SUCCESS) return result;
     }
     set.bindingCount = cutouts ? 8 : 6;
-    if (!local) slots[set.bindingCount++] = slots[8];
+    if (!local) slots[set.bindingCount++] = slots[historySlot];
+    if (listed) for (uint32_t i = 0; i < listParts; ++i) slots[set.bindingCount++] = slots[listSlot + i];
     set.pBindings = slots;
     auto result = vkCreateDescriptorSetLayout(device, &set, nullptr, &pass.set);
     if (result != VK_SUCCESS) return result;
@@ -181,15 +281,24 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
         vkDestroyShaderModule(device, ci.stage.module, nullptr);
         return status;
     };
-    if (local) return cutouts ? compile(local_cutout, pass.pipeline) : compile(local_trace, pass.pipeline);
-    result = cutouts ? compile(shadow_cutout, pass.pipeline) : compile(shadow_trace, pass.pipeline);
+    auto choose = [&](const auto& textured, const auto& solid, VkPipeline& pipeline) {
+        return cutouts ? compile(textured, pipeline) : compile(solid, pipeline);
+    };
+    if (listed) {
+        result = local ? choose(local_disk_cutout, local_disk, pass.rays) : choose(shadow_extra_cutout, shadow_extra, pass.rays);
+        if (result == VK_SUCCESS)
+            result = local ? choose(local_gather_cutout, local_gather, pass.gather) : choose(shadow_gather_cutout, shadow_gather, pass.gather);
+        if (result != VK_SUCCESS) return result;
+    }
+    if (local) return listed ? choose(local_cutout_list, local_trace_list, pass.pipeline) : choose(local_cutout, local_trace, pass.pipeline);
+    result = listed ? choose(shadow_cutout_list, shadow_trace_list, pass.pipeline) : choose(shadow_cutout, shadow_trace, pass.pipeline);
     return result == VK_SUCCESS ? compile(shadow_filter, pass.filter) : result;
 }
 
-bool prepare(ShadowPass& pass, VkDevice device, bool local, const ShadowFrame& frame) {
+bool prepare(ShadowPass& pass, VkDevice device, bool local, const ShadowFrame& frame, bool listed) {
     if (pass.disabled) return false;
     if (pass.device) return pass.device == device;
-    auto result = initialize(pass, device, local, frame.materials ? frame.materials->textureLimit : 0);
+    auto result = initialize(pass, device, local, frame.materials ? frame.materials->textureLimit : 0, listed);
     if (result == VK_SUCCESS) return true;
     release(pass);
     pass.disabled = true;
@@ -198,9 +307,9 @@ bool prepare(ShadowPass& pass, VkDevice device, bool local, const ShadowFrame& f
     return false;
 }
 
-bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFrame &frame,
+bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFrame &frame, bool listed,
           const VkDescriptorBufferInfo* records = nullptr) {
-    if (!prepare(pass, device, records != nullptr, frame)) return false;
+    if (!prepare(pass, device, records != nullptr, frame, listed)) return false;
     const VkDescriptorImageInfo depth{VK_NULL_HANDLE, frame.depth.view,
                                       records ? frame.depth.layout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo mask{VK_NULL_HANDLE, frame.mask.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -229,13 +338,50 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
     }
     uint32_t count = frame.materials ? 8 : 6;
     if (!records) {
-        writes[count].dstBinding = 8;
+        writes[count].dstBinding = historySlot;
         writes[count++].pBufferInfo = &frame.history;
+    }
+    // The sun has two kinds of records. Its rays use the space of the last two parts.
+    VkDescriptorBufferInfo sunRays = lists.parts[2];
+    sunRays.range += lists.parts[3].range;
+    if (listed) {
+        for (uint32_t i = 0; i < listParts; ++i) {
+            writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[count].dstBinding = listSlot + i;
+            writes[count++].pBufferInfo = i == 2 && !records ? &sunRays : &lists.parts[i];
+        }
+        // An earlier light may still read its arguments and records.
+        constexpr uint32_t arguments[12]{0, 1, 1, 0, 0, 1, 1, 0};
+        VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &order, 0, nullptr, 0, nullptr);
+        vkCmdUpdateBuffer(cmd, lists.buffer, 0, sizeof(arguments), arguments);
+        order.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        order.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &order, 0, nullptr, 0, nullptr);
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, count, writes);
     if (table) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 1, 1, &table, 0, nullptr);
     return true;
+}
+
+// Descriptors and push constants of the first dispatch stay bound: all three share a layout.
+void traceLists(VkCommandBuffer cmd, const ShadowPass& pass, const char* raysName, const char* gatherName) {
+    VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &order, 0, nullptr, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.rays);
+    vkCmdDispatchIndirect(cmd, lists.buffer, 0);
+    if (profileLevel()) profileEffect(cmd, raysName);
+    order.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &order, 0, nullptr, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.gather);
+    vkCmdDispatchIndirect(cmd, lists.buffer, 4 * sizeof(uint32_t));
+    if (profileLevel()) profileEffect(cmd, gatherName);
 }
 
 void transition(VkCommandBuffer cmd, const ShadowFrame &frame, bool restore) {
@@ -284,8 +430,11 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     }
     const bool reversed = frame.compare == VK_COMPARE_OP_GREATER || frame.compare == VK_COMPARE_OP_GREATER_OR_EQUAL;
     std::lock_guard guard(shadowMutex);
-    auto& pass = frame.materials ? cutoutPass : sunPass;
-    if (!bind(pass, dev.device, cmd, frame)) {
+    auto& passes = frame.materials ? cutoutPass : sunPass;
+    const bool listed = !passes[1].disabled && prepareLists(dev, frame.mask.size);
+    auto& pass = passes[listed];
+    auto& state = passes[0];
+    if (!bind(pass, dev.device, cmd, frame, listed)) {
         transition(cmd, frame, true);
         return;
     }
@@ -293,13 +442,13 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     capture.lightZ = reversed ? 1.0f : -1.0f;
     const auto size = frame.mask.size;
     if (uint64_t(size.width) * size.height <= (frame.history.range - 80) / 8) {
-        const bool continuous = pass.previous + 1 == serial && pass.quality == quality &&
-                                pass.size.width == size.width && pass.size.height == size.height;
+        const bool continuous = state.previous + 1 == serial && state.quality == quality &&
+                                state.size.width == size.width && state.size.height == size.height;
         capture.history = continuous ? 2 : 1;
     }
-    pass.previous = serial;
-    pass.size = size;
-    pass.quality = quality;
+    state.previous = serial;
+    state.size = size;
+    state.quality = quality;
     static constexpr const char* passNames[] = {"companion: sun rays", "companion: shadow filter reduce",
         "companion: shadow filter blur", "companion: shadow filter resolve", "companion: shadow filter history"};
     // Commit only after all workgroups have finished reading the previous frame.
@@ -316,14 +465,15 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
         vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(capture), &capture);
         vkCmdDispatch(cmd, (frame.mask.size.width + group - 1) / group, (frame.mask.size.height + group - 1) / group, 1);
         if (profileLevel()) profileEffect(cmd, passNames[capture.stage]);
+        if (listed && !capture.stage) traceLists(cmd, pass, "companion: sun extra rays", "companion: sun gather");
     }
     transition(cmd, frame, true);
-    if (++pass.recorded == 1 || pass.recorded % 600 == 0)
-        std::fprintf(stderr, "[SOTR] sun shadow passes %lu, ray budget %d\n", pass.recorded, capture.rays);
-    if (pass.recorded == 1) {
+    if (++state.recorded == 1 || state.recorded % 600 == 0)
+        std::fprintf(stderr, "[SOTR] sun shadow passes %lu, ray budget %d\n", state.recorded, capture.rays);
+    if (state.recorded == 1) {
         // Compile the matching spot shader with the sun pass, not mid-turn
         // when the first local light comes into view.
-        prepare(frame.materials ? spotCutoutPass : spotPass, dev.device, true, frame);
+        prepare((frame.materials ? spotCutoutPass : spotPass)[listed], dev.device, true, frame, listed);
         std::fprintf(stderr, "[sotr] Sun ray queries: cascades 0x%x, %u alpha draws, mask %ux%u\n",
                      capture.layers, capture.drawCount, frame.mask.size.width, frame.mask.size.height);
     }
@@ -332,8 +482,10 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
 void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& frame,
                   const VkDescriptorBufferInfo& records) {
     std::lock_guard guard(shadowMutex);
-    auto& pass = frame.materials ? spotCutoutPass : spotPass;
-    if (!bind(pass, dev.device, cmd, frame, &records)) return;
+    auto& passes = frame.materials ? spotCutoutPass : spotPass;
+    const bool listed = !passes[1].disabled && prepareLists(dev, frame.mask.size);
+    auto& pass = passes[listed];
+    if (!bind(pass, dev.device, cmd, frame, listed, &records)) return;
     // Both the native resolve and the ray pass access the same array in GENERAL.
     const VkMemoryBarrier visibility{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
@@ -344,6 +496,7 @@ void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& fra
     vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
     vkCmdDispatch(cmd, (frame.mask.size.width + 7) / 8, (frame.mask.size.height + 7) / 8, 1);
     if (profileLevel()) profileEffect(cmd, "companion: local light rays");
+    if (listed) traceLists(cmd, pass, "companion: local disk rays", "companion: local gather");
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 1, &visibility, 0, nullptr, 0, nullptr);
     if (++pass.recorded == 1 || pass.recorded % 2400 == 0)
@@ -372,10 +525,11 @@ void releaseShadowTextures(VkCommandPool pool, uint32_t count, const VkCommandBu
 
 void destroyShadows() {
     std::lock_guard guard(shadowMutex);
-    release(sunPass);
-    release(cutoutPass);
-    release(spotPass);
-    release(spotCutoutPass);
+    for (auto* passes : {sunPass, cutoutPass, spotPass, spotCutoutPass})
+        for (int i = 0; i < 2; ++i) release(passes[i]);
+    for (auto& old : oldLists) release(old);
+    oldLists.clear();
+    release(lists);
     if (textures.device) {
         vkDestroyDescriptorPool(textures.device, textures.pool, nullptr);
         vkDestroyDescriptorSetLayout(textures.device, textures.layout, nullptr);

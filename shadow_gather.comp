@@ -1,0 +1,55 @@
+#version 460
+// Finish the pixels whose rays went through the list, exactly as resolveDisc does in place.
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "shadow_samples.glsl"
+#define LISTS 1
+#include "shadow_rays.glsl"
+const float solarRadius = radians(0.69813168);
+Pixel p;
+float native;
+vec2 resolveDisc(int index, vec2 hit, bool unknown, uint first, int count, inout bool uncertain) {
+    float hits = hit.y;
+    float distanceSum = hit.x * hit.y;
+    int extra = int(p.info & 3u);
+    for (int i = 0; i < count; ++i) {
+        if (first == ~0u) break;
+        vec2 tap = list[first + uint(i)].direction.xy;
+        unknown = unknown || list[first + uint(i)].unknown != 0u;
+        distanceSum += tap.x * tap.y;
+        hits += tap.y;
+    }
+    float visibility = 1.0 - hits / float(1 + extra);
+    bool missing = unknown || (completeLayers() & (1u << ((p.info >> (8 + 2 * index)) & 3u))) == 0u;
+    if (missing) visibility = min(visibility, native);
+    uncertain = uncertain || missing;
+    return vec2(visibility, min(32.0, solarRadius * distanceSum / (max(hits, 1.0) * p.footprint)));
+}
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= pixelArgs.w) return;
+    p = pixels[slot];
+    int width = imageSize(mask).x, extra = int(p.info & 3u);
+    native = imageLoad(mask, ivec2(int(p.id) % width, int(p.id) / width)).r;
+    bool uncertain = false;
+    vec2 result = resolveDisc(0, vec2(p.hit[0], p.hit[1]), (p.info & 4u) != 0u, p.first[0], extra, uncertain);
+    float coverage = p.coverage;
+    for (int i = 1; i < int((p.info >> 4) & 7u); ++i) {
+        float outer = p.outer[i - 1];
+        uint first = p.first[i];
+        vec2 hit = vec2(0);
+        bool unknown = false;
+        if (first != ~0u) {
+            hit = list[first].direction.xy;
+            unknown = list[first].unknown != 0u;
+            ++first;
+        }
+        coverage += outer;
+        result = mix(result, resolveDisc(i, hit, unknown, first, extra, uncertain), outer / coverage);
+    }
+    float confidence = p.confidence * (uncertain ? -coverage : coverage);
+    data[p.id] = uvec2(packHalf2x16(result), p.normal | packSnorm4x8(vec4(0, 0, 0, confidence)));
+}
