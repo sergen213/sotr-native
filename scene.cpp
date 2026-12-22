@@ -77,7 +77,13 @@ constexpr uint32_t firstCached=8, maxInstances=8192;
 struct CachedCutout { uint32_t material, vertex; };
 constexpr VkDeviceSize tableBytes=indexBytes+maxDraws*(sizeof(CutoutDraw)+materialBytes);
 constexpr VkDeviceSize instanceBytes=(firstCached+maxInstances)*sizeof(VkAccelerationStructureInstanceKHR);
-const bool cacheMeshes=[]{ auto v=std::getenv("SOTR_SHADOW_CACHE"); return !v || std::strcmp(v,"0"); }();
+bool enabled(const char* key) {
+    auto v=std::getenv(key);
+    return !v || std::strcmp(v,"0");
+}
+// Placed meshes match a fresh capture. Holding the far cascade does change
+// frames that would otherwise fall back to its shadow map.
+const bool cacheMeshes=enabled("SOTR_SHADOW_CACHE"), holdFarCascade=enabled("SOTR_SHADOW_HOLD");
 struct Stream {
     uint32_t capacity{}, count{};
     VkDeviceSize offset{};
@@ -160,7 +166,7 @@ struct Scene {
     uint32_t placedCount{}, cachedDraws{}, topCount{};
     Kept kept;
     uint32_t history[shadowCascades]{}, reused{}; // One bit per frame: was this layer drawn?
-    uint64_t meshFrame{};
+    uint64_t meshFrame{}, reuses{};
     VkImage atlas{};
     uint64_t dropped{}, builds{}, overlaps{}, early{}, late{}, timeouts{};
     uint32_t skipped{}, unbound{}, excessDraws{};
@@ -226,7 +232,9 @@ struct Build {
                                                          uint32_t gridMaxVertex=0) {
         VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
         info.type=slot==topSlot?VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR:VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        info.flags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+        // A few thousand overlapping meshes need a good top level, and one is cheap.
+        info.flags=slot==topSlot?VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+                                :VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
         info.mode=VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         info.geometryCount=1;
         info.pGeometries=&geometry;
@@ -870,8 +878,9 @@ void skipCaster(VkCommandBuffer cb) {
 // Below this a mesh costs the rays more as an instance than it saves in the build.
 constexpr uint64_t minCached=8;
 bool drawCached(VkCommandBuffer cb,const RigidDraw& draw,const Cutout* cutout) {
-    if(!cacheMeshes || abOff() || (cutout && !scene.cachedCutouts))return false;
+    if(!cacheMeshes || abOff())return false;
     std::lock_guard lock(mutex);
+    if(cutout && !scene.cachedCutouts)return false;
     auto pass=passFor(cb);
     if(pass==scene.passes.end() || pass->frame!=casterFrame() || scene.sealed || scene.invalid)return false;
     const auto* mesh=findMesh(draw,pass->frame);
@@ -1129,9 +1138,10 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     scene.unavailable=scene.missing&missing;
     scene.missing=missing;
     auto& kept=scene.kept;
-    if(resting && kept.usable && kept.layer==last && kept.frame+1==frame && scene.meshFrame+1<frame &&
+    if(holdFarCascade && !abOff() && resting && kept.usable && kept.layer==last && kept.frame+1==frame && scene.meshFrame+1<frame &&
        !(scene.finished>>last&1)) {
         scene.reused=1u<<last;
+        ++scene.reuses;
         shorter&=~scene.reused;
         scene.streams[last].count=kept.solids;
         scene.streams[shadowCascades+last].count=kept.cutouts;
@@ -1212,7 +1222,7 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
                      s[0].count,s[4].count,s[1].count,s[5].count,s[2].count,s[6].count,s[receiverSlot].count,
                      scene.materials().textureCount,scene.materials().drawCount,requested,sun.tracedLayers,sun.completeLayers);
         if(scene.stripCount)std::fprintf(stderr,"[SOTR] bounded restart strips: %u\n",scene.stripCount);
-        std::fprintf(stderr,"[SOTR] cached: %u draws as %u instances, layers reused 0x%x\n",scene.cachedDraws,scene.placedCount,scene.reused);
+        std::fprintf(stderr,"[SOTR] cached: %u draws as %u instances, far cascade held in %lu frames\n",scene.cachedDraws,scene.placedCount,scene.reuses);
         reportMeshes(frame);
         scene.reportedOverflow|=overflow;
     }
