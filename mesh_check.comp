@@ -9,15 +9,14 @@ layout(push_constant) uniform Check {
     vec4 row[3];
     Vertices cached, fresh;
     Failures failures;
-    uint vertices, step, serial;
+    uint vertices, serial;
 };
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= vertices) return;
-    vec4 a = vec4(cached.v[i * step].xyz, 1), b = fresh.v[i * step];
+    vec4 a = vec4(cached.v[i].xyz, 1), b = fresh.v[i];
     vec3 moved = vec3(dot(row[0], a), dot(row[1], a), dot(row[2], a));
     // Inverted so that a NaN also fails.
     bool same = all(lessThanEqual(abs(moved - b.xyz), 3e-4 * max(vec3(1), abs(b.xyz))));
-    if (step == 2u) same = same && cached.v[2u * i + 1u] == fresh.v[2u * i + 1u];
     if (!same) failures.serial[serial % 64u] = serial;
 }

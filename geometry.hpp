@@ -7,13 +7,11 @@
 namespace sotr {
 // Everything the shape of a rigid shadow draw depends on, except its placement.
 struct MeshKey {
-    VkBuffer index{}, vertices[3]{}, scale{};
-    VkDeviceSize indexOffset{}, offsets[3]{}, scaleOffset{};
-    float scales[8]{}; // Texture coordinate scales while they live in mapped memory.
+    VkBuffer index{}, vertices[3]{};
+    VkDeviceSize indexOffset{}, offsets[3]{};
     uint64_t shader{};
-    uint32_t indexType{}, first{}, count{}, strides[2]{}, cutout{};
+    uint32_t indexType{}, first{}, count{}, strides[2]{};
     int32_t vertexOffset{};
-    uint32_t zero{};
     bool operator==(const MeshKey&) const;
 };
 // One cascade's camera, as the game gives it to the vertex shader.
@@ -34,48 +32,48 @@ void noteBufferWrite(VkBuffer, VkDeviceSize offset, VkDeviceSize size);
 uint64_t lastBufferWrite(VkBuffer, VkDeviceSize offset, VkDeviceSize size);
 
 // All functions below run under the caster scene's lock.
+//
+// The first capture of a solid rigid mesh keeps a copy of its triangles. From
+// then on its draws are not captured: each cascade traces a few structures that
+// merge the copies of all its meshes. A structure is rebuilt when the set of
+// meshes in its tile of the light's plane changes and is reused otherwise.
 struct MeshRegion {
     VkBuffer buffer{};
     VkDeviceAddress address{};
-    VkDeviceSize transforms{}, arena{}, arenaBytes{}, transient{}, transientBytes{}, scratch{}, scratchBytes{}, scratchAlignment{};
+    VkDeviceSize transforms{}, arena{}, arenaBytes{}, scratch{}, scratchBytes{}, scratchAlignment{};
 };
+constexpr uint32_t maxPlacements = 8192, maxTiles = 64; // Per frame and per cascade.
+constexpr VkDeviceSize transformBytes = maxPlacements * sizeof(VkTransformMatrixKHR);
 VkDeviceSize meshCacheBytes(VkDeviceSize heap, bool shared);
 void configureMeshes(VkDevice, VkPhysicalDevice, const MeshRegion&);
-struct StoredStructure {
-    VkAccelerationStructureKHR handle{};
-    VkDeviceAddress reference{};
-    VkDeviceSize offset{}, bytes{};
-};
-struct CachedMesh : StoredStructure {
+struct CachedMesh {
     VkDeviceSize vertices{}, vertexBytes{};
-    uint64_t id{};
-    uint64_t captured{}, ready{}, used{}, checked{};
+    uint64_t id{}, captured{}, used{}, checked{};
     uint32_t triangles{};
-    Affine fromClip{};
+    Affine fromClip{}; // From the light clip space of the capture to the object.
 };
-constexpr uint32_t mergedMeshes = 256; // Transforms in MeshRegion::transforms.
-constexpr VkDeviceSize transformBytes = mergedMeshes * sizeof(VkTransformMatrixKHR);
+struct Placement {
+    uint64_t identity; // The mesh at one bit-identical World.
+    VkDeviceSize vertices;
+    uint32_t triangles;
+    std::array<float, 16> world;
+    Affine fromClip;
+};
 CachedMesh* findMesh(const RigidDraw&, uint64_t frame);
+Placement place(const CachedMesh&, const std::array<float, 16>& world);
 // The draw's first instance was captured at this offset of the scene buffer.
 void offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
 bool wantsCheck(const CachedMesh&, uint64_t frame);
-void checkMesh(const MeshKey&, const CachedMesh&, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame);
+void checkMesh(const MeshKey&, CachedMesh&, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame);
+// Appends the instances of one cascade. False if they cannot hold every mesh.
+bool mergeMeshes(uint32_t layer, const LightView&, uint64_t frame, const std::vector<Placement>&,
+                 std::vector<VkAccelerationStructureInstanceKHR>&);
 // Around the frame's own builds: copies and checks need the untouched streams,
-// the new meshes build alongside, and their size queries follow the build barrier.
+// the merged structures build alongside, and size queries follow the build barrier.
 void copyMeshes(VkCommandBuffer, uint64_t frame);
 void buildMeshes(VkCommandBuffer);
 void measureMeshes(VkCommandBuffer);
-// Hundreds of overlapping instances slow the rays down. Solid instances that
-// keep appearing together in a cascade are merged into one structure, which
-// stands in for them only in frames that draw every one of them.
-struct Placement {
-    uint64_t identity, mesh; // The mesh at one bit-identical World.
-    std::array<float, 16> world;
-};
-uint64_t placementIdentity(const CachedMesh&, const std::array<float, 16>& world);
-void mergeInstances(uint32_t layer, const LightView&, uint64_t frame, const std::vector<Placement>&,
-                    std::vector<VkAccelerationStructureInstanceKHR>&);
-void dropOffers();
+void resetMeshes(); // Forget what the previous frame scheduled but never recorded.
 void reportMeshes(uint64_t frame);
 void destroyMeshes();
 } // namespace sotr

@@ -22,36 +22,23 @@ vec4 sampleMask(uint tex, vec2 uv, float mipFraction, float lodBias) {
     return textureLod(diffuse[nonuniformEXT(tex)], uv, lod);
 }
 bool unknownMask = false;
-// Instances from here on are cached meshes. A pair in the tail of the params
-// table holds each one's material and first vertex.
-const uint firstCached = 8u;
-bool covered(uint geometry, uint instance, uint primitive, vec2 bary, float mipFraction, float lodBias) {
+bool covered(uint geometry, uint primitive, vec2 bary, float mipFraction, float lodBias) {
     // The ray's instance mask excludes cutouts past the DXR mip ramp,
     // where the substituted alpha (0.5) falls below the 0.53 threshold.
-    uint lo, i;
-    if (instance >= firstCached) {
-        uint k = instance - firstCached;
-        vec4 pairs = params[4096u + (k >> 1)];
-        uvec2 cached = floatBitsToUint((k & 1u) == 0u ? pairs.xy : pairs.zw);
-        lo = cached.x;
-        i = cached.y + primitive * 6 + 1;
-    } else {
-        primitive += offsets[geometry - 4u];
-        uint range = ranges[primitive >> 11];
-        uint hi = range >> 16;
-        lo = range & 0xffffu;
-        while (lo < hi) {
-            uint mid = (lo + hi) >> 1;
-            if (primitive < material[mid].end) hi = mid;
-            else lo = mid + 1;
-        }
-        if (lo == drawCount) return false;
-        i = primitive * 6 + 1;
+    primitive += offsets[geometry - 4u];
+    uint range = ranges[primitive >> 11];
+    uint lo = range & 0xffffu, hi = range >> 16;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (primitive < material[mid].end) hi = mid;
+        else lo = mid + 1;
     }
+    if (lo == drawCount) return false;
     Material m = material[lo];
     // A texture outside the descriptor budget leaves the cascade incomplete.
     uint tex = m.tex & 0xffffu;
     if (tex >= textureLimit || m.cutoff < 0.0) return false;
+    uint i = primitive * 6 + 1;
     vec4 uv = vertices[i] * (1.0 - bary.x - bary.y) +
               vertices[i+2] * bary.x + vertices[i+4] * bary.y;
     vec4 a = params[4*lo], b = params[4*lo+1];

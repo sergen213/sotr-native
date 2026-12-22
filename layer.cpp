@@ -643,7 +643,7 @@ void cmdFillBuffer(VkCommandBuffer cb,VkBuffer target,VkDeviceSize offset,VkDevi
 }
 // Identify a rigid draw by its sources and place it. Geometry that the CPU
 // writes through a mapping can change unseen, so it never qualifies.
-bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t first,int32_t vertexOffset,bool textured,RigidDraw& out){
+bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t first,int32_t vertexOffset,RigidDraw& out){
     const auto& shader=cmd.caster.rigid;
     if(!shader || !cmd.indexBuffer || (cmd.indexType!=VK_INDEX_TYPE_UINT16 && cmd.indexType!=VK_INDEX_TYPE_UINT32))return false;
     auto& key=out.key;
@@ -655,7 +655,6 @@ bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
     key.first=first;
     key.count=count;
     key.vertexOffset=vertexOffset;
-    key.cutout=textured;
     std::copy_n(cmd.strides,2,key.strides);
     const VkDeviceSize width=cmd.indexType==VK_INDEX_TYPE_UINT16?2:4;
     out.written=lastBufferWrite(key.index,key.indexOffset+first*width,count*width);
@@ -679,16 +678,6 @@ bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
             key.vertices[i]=info.buffer;
             key.offsets[i]=info.offset;
             out.written=std::max(out.written,lastBufferWrite(info.buffer,info.offset,info.range));
-        }
-        if(textured && shader.scale.set!=RigidShader::none) {
-            const auto info=bound(shader.scale);
-            if(const auto data=mappedUniform(info,sizeof(key.scales)))std::memcpy(key.scales,data,sizeof(key.scales));
-            else {
-                if(!info.buffer || mapped(info.buffer))return false;
-                key.scale=info.buffer;
-                key.scaleOffset=info.offset;
-                out.written=std::max(out.written,lastBufferWrite(info.buffer,info.offset,sizeof(key.scales)));
-            }
         }
         world=mappedUniform(bound({0,shader.world}),16*(8*(instances-1)+12));
         view=mappedUniform(bound({0,shader.view}),64*16);
@@ -724,9 +713,10 @@ void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t f
         cmd.stream.end(cb);
     } else {
         thread_local RigidDraw rigid;
-        const bool cacheable=indexed && getRigid(cmd,count,instances,first,vertexOffset,textured(material),rigid);
+        // Cutouts stay in one structure per cascade, which the rays cross faster.
         const auto* alpha=textured(material)?&cutout:nullptr;
-        if(cacheable && drawCached(cb,rigid,alpha)==Reuse::Placed) {
+        const bool cacheable=indexed && !alpha && getRigid(cmd,count,instances,first,vertexOffset,rigid);
+        if(cacheable && drawCached(cb,rigid)==Reuse::Placed) {
             if(cmd.capturing) {
                 cmd.stream.end(cb);
                 vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.graphicsPipe);

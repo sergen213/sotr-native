@@ -478,10 +478,9 @@ RigidShader rigidShader(Words code) {
             const RigidShader::Slot slot{sets[inst[2]], bindings[inst[2]]};
             if (name == "cb_vs0" && !slot.set) result.world = slot.binding;
             else if (name == "cb_vs2" && !slot.set) result.view = slot.binding;
-            else if (name == "cb_vs3") result.scale = slot;
             else if (name.size() == 10 && name.starts_with("vertex") && name.ends_with("_vs") && name[6] >= '0' && name[6] <= '2')
                 result.vertices[name[6] - '0'] = slot;
-            else return {};
+            else if (name != "cb_vs3") return {}; // Texture coordinate scales.
             blocks[inst[2]] = name == "cb_vs0" ? 0 : name == "cb_vs2" ? 2 : 3;
         } else if (const auto block = inst.size() > 3 && (op == SpvOpAccessChain || op == SpvOpInBoundsAccessChain || op == SpvOpLoad)
                        ? blocks.find(inst[3]) : blocks.end(); block != blocks.end()) {

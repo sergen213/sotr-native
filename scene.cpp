@@ -71,12 +71,7 @@ static_assert(maxDraws<=65536);
 static_assert(uint32_t(CasterMaterial::MaskedAlpha)==6);
 static_assert(uint32_t(CasterMaterial::LayeredTerrain)==9);
 constexpr VkDeviceSize materialBytes=64;
-// Cached meshes follow a fixed block for the streams, whose instance indices
-// the cutout shader tells apart. Each cached cutout has a material and a first vertex.
-constexpr uint32_t firstCached=8, maxInstances=8192;
-struct CachedCutout { uint32_t material, vertex; };
 constexpr VkDeviceSize tableBytes=indexBytes+maxDraws*(sizeof(CutoutDraw)+materialBytes);
-constexpr VkDeviceSize instanceBytes=(firstCached+maxInstances)*sizeof(VkAccelerationStructureInstanceKHR);
 bool enabled(const char* key) {
     auto v=std::getenv(key);
     return !v || std::strcmp(v,"0");
@@ -91,6 +86,7 @@ struct Stream {
 // The distant cascade stays raster. Its solid ID identifies the sun grid;
 // its unused cutout slot holds a mutually exclusive standalone spot mesh.
 constexpr uint32_t receiverSlot=shadowCascades-1, meshSlot=geometryCount-1, topSlot=geometryCount;
+constexpr uint32_t maxInstances=meshSlot+receiverSlot*maxTiles;
 struct Structure {
     VkAccelerationStructureKHR handle{};
     VkDeviceAddress scratch{};
@@ -107,16 +103,10 @@ constexpr VkDescriptorType meshBindings[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
 constexpr uint32_t maxStrips=64;
 constexpr VkDeviceSize counterBytes=maxStrips*sizeof(uint32_t);
-// A layer's cached meshes, already placed in its light clip space.
+// The cached solids that this frame draws into a layer.
 struct Placed {
-    std::vector<VkAccelerationStructureInstanceKHR> solids, cutouts;
-    struct Source { CutoutMaterial data; VkDeviceSize vertices; };
-    std::vector<Source> materials; // One per cutout.
-    std::vector<Placement> origins; // One per solid.
+    std::vector<Placement> meshes;
     LightView view{};
-    bool sameView{};
-    bool empty() const { return solids.empty() && cutouts.empty(); }
-    void clear() { solids.clear(); cutouts.clear(); materials.clear(); origins.clear(); }
 };
 // The farthest cascade is drawn every other frame and sampled with its older
 // matrix in between. Its last capture stays valid for exactly that long.
@@ -161,15 +151,13 @@ struct Scene {
     std::vector<VkDescriptorBufferInfo> uniforms;
     std::vector<VkBufferCopy> copies;
     uint32_t incomplete{};
-    VkDeviceSize materialOffset{}, instanceOffset{}, arenaOffset{}, arenaBytes{};
-    bool cachedCutouts{}; // The cutout binding reaches the mesh arena.
+    VkDeviceSize materialOffset{}, instanceOffset{};
     Placed placed[shadowCascades];
-    std::vector<CachedCutout> cachedTable;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
-    uint32_t placedCount{}, cachedDraws{}, topCount{};
+    uint32_t placedCount{}, cachedDraws{}, topCount{}, pauses{};
     Kept kept;
     uint32_t history[shadowCascades]{}, reused{}; // One bit per frame: was this layer drawn?
-    uint64_t meshFrame{}, reuses{};
+    uint64_t meshFrame{}, reuses{}, cachePause{};
     VkImage atlas{};
     uint64_t dropped{}, builds{}, overlaps{}, early{}, late{}, timeouts{};
     uint32_t skipped{}, unbound{}, excessDraws{};
@@ -306,19 +294,19 @@ bool allocate(const Device& d,const VkPhysicalDeviceMemoryProperties& memory,uin
     scene.slotBytes+=counterBytes;
     const uint32_t meshLimit=shared?scene.streams[receiverSlot].capacity:1'500'000u;
     scene.capacity=std::min({meshLimit,capacity,uint32_t(limits.maxStorageBufferRange/triangleBytes)});
-    // Behind the streams, so that one binding addresses fresh and cached cutouts.
-    scene.arenaOffset=alignUp(slots*scene.slotBytes,256);
-    scene.arenaBytes=cacheBytes;
-    scene.cachedCutouts=scene.arenaOffset+cacheBytes-scene.streams[shadowCascades].offset<=limits.maxStorageBufferRange;
-    scene.instanceOffset=scene.arenaOffset+cacheBytes;
-    const auto transforms=scene.instanceOffset+instanceBytes;
-    scene.materialOffset=alignUp(transforms+transformBytes,256);
-    VkDeviceSize end=alignUp(scene.materialOffset+tableBytes+maxInstances*sizeof(CachedCutout),256);
-    MeshRegion region{{},0,transforms,scene.arenaOffset,cacheBytes,end,cacheBytes/8,end+cacheBytes/8,cacheBytes/8,scratchAlignment};
-    end=alignUp(region.scratch+region.scratchBytes,256);
+    scene.instanceOffset=alignUp(slots*scene.slotBytes,256);
+    scene.materialOffset=alignUp(scene.instanceOffset+maxInstances*sizeof(VkAccelerationStructureInstanceKHR),256);
+    MeshRegion region;
+    region.transforms=alignUp(scene.materialOffset+tableBytes,256);
+    region.arena=alignUp(region.transforms+transformBytes,256);
+    region.arenaBytes=cacheBytes;
+    region.scratch=region.arena+cacheBytes;
+    region.scratchBytes=cacheBytes/6;
+    region.scratchAlignment=scratchAlignment;
+    VkDeviceSize end=cacheBytes?alignUp(region.scratch+region.scratchBytes,256):region.transforms;
     VkDeviceSize offsets[topSlot+1]{}, sizes[topSlot+1]{}, scratchBytes=0;
     for(uint32_t i=0;i<=topSlot;++i) {
-        const auto count=i==topSlot?firstCached+maxInstances:i==meshSlot?scene.capacity:scene.streams[i].capacity;
+        const auto count=i==topSlot?maxInstances:i==meshSlot?scene.capacity:scene.streams[i].capacity;
         if(!count)continue;
         Build build;
         const auto info=build.describe(i,0,count,gridVertexLimit(count));
@@ -423,7 +411,7 @@ bool initialize(const Device& d) {
     VkFormatProperties format;
     vkGetPhysicalDeviceFormatProperties(d.physical,VK_FORMAT_R32G32B32_SFLOAT,&format);
     if(!(format.bufferFeatures&VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR) ||
-       as.maxInstanceCount<firstCached+maxInstances || !as.minAccelerationStructureScratchOffsetAlignment ||
+       as.maxInstanceCount<maxInstances || !as.minAccelerationStructureScratchOffsetAlignment ||
        xfb.maxTransformFeedbackBufferDataStride<2*stride || xfb.maxTransformFeedbackBufferDataSize<2*stride ||
        xfb.maxTransformFeedbackStreamDataSize<2*stride)return false;
     VkDeviceSize localHeap=0;
@@ -526,11 +514,10 @@ VkResult createMeshPipeline() {
 
 // Resolve shared descriptor and draw limits only after all workers close.
 // A distant worker finishing first must not take a single slot from a nearer one.
-void sealMaterials(uint32_t slot) {
+void sealMaterials() {
     auto& m=scene.materials();
     scene.cutouts.clear();
     scene.uniforms.clear();
-    scene.cachedTable.clear();
     const auto base=scene.streams[shadowCascades].offset;
     auto bindTexture=[&](const VkDescriptorImageInfo& image) {
         for(uint32_t i=0;i<m.textureCount;++i)
@@ -538,18 +525,6 @@ void sealMaterials(uint32_t slot) {
         if(m.textureCount==m.textureLimit)return maxCutoutTextures;
         m.textures[m.textureCount]=image;
         return m.textureCount++;
-    };
-    auto bindMaterial=[&](const CutoutMaterial& data) {
-        const auto before=m.textureCount;
-        uint32_t texture=bindTexture(data.image);
-        if(data.mask.imageView && texture!=maxCutoutTextures) {
-            const auto mask=bindTexture(data.mask);
-            if(mask==maxCutoutTextures) {
-                m.textureCount=before;
-                texture=maxCutoutTextures;
-            } else texture|=mask<<16;
-        }
-        return texture;
     };
     for(uint32_t layer=0;layer<shadowCascades;++layer) {
         auto& stream=scene.streams[shadowCascades+layer];
@@ -561,7 +536,15 @@ void sealMaterials(uint32_t slot) {
                 scene.excessDraws+=draw.draws;
                 continue;
             }
-            const auto texture=bindMaterial(draw.data);
+            const auto before=m.textureCount;
+            uint32_t texture=bindTexture(draw.data.image);
+            if(draw.data.mask.imageView && texture!=maxCutoutTextures) {
+                const auto mask=bindTexture(draw.data.mask);
+                if(mask==maxCutoutTextures) {
+                    m.textureCount=before;
+                    texture=maxCutoutTextures;
+                } else texture|=mask<<16;
+            }
             const auto end=m.offsets[layer]+draw.end;
             if(texture==maxCutoutTextures) {
                 // Preserve the primitive indices of later draws that reuse a
@@ -584,32 +567,6 @@ void sealMaterials(uint32_t slot) {
         const auto count=scene.cutouts.size()==first?0u:scene.cutouts.back().end-m.offsets[layer];
         scene.used-=stream.count-count;
         stream.count=count;
-        // Cached cutouts share the material table through entries that own no
-        // stream primitives, which the range search therefore steps over.
-        auto& placed=scene.placed[layer];
-        const auto end=scene.cutouts.empty()?0u:scene.cutouts.back().end;
-        const auto base=(slot*scene.slotBytes+scene.streams[shadowCascades].offset);
-        const CutoutMaterial* last{};
-        size_t kept=0;
-        for(size_t i=0;i<placed.cutouts.size();++i) {
-            const auto& source=placed.materials[i];
-            if(!last || !sameMaterial(*last,source.data)) {
-                const auto before=m.textureCount;
-                const auto texture=bindMaterial(source.data);
-                if(texture==maxCutoutTextures || scene.cutouts.size()==maxDraws) {
-                    m.textureCount=before;
-                    scene.incomplete|=1u<<layer;
-                    ++(texture==maxCutoutTextures?scene.unbound:scene.excessDraws);
-                    continue;
-                }
-                scene.cutouts.push_back({end,texture,source.data.material,source.data.cutoff});
-                scene.uniforms.push_back(source.data.constants);
-                last=&source.data;
-            }
-            scene.cachedTable.push_back({uint32_t(scene.cutouts.size()-1),uint32_t((source.vertices-base)/stride)});
-            placed.cutouts[kept++]=placed.cutouts[i];
-        }
-        placed.cutouts.resize(kept);
     }
     m.drawCount=uint32_t(scene.cutouts.size());
 }
@@ -700,32 +657,21 @@ void buildGeometry(VkCommandBuffer cb,VkDeviceSize offset,ShadowFrame& target,ui
         const auto& instance=scene.structures[meshSlot].instance;
         vkCmdUpdateBuffer(cb,scene.buffer,instanceOffset,sizeof(instance),&instance);
     } else {
-        // Empty slots keep a null reference, which makes them inactive.
         auto& instances=scene.instances;
-        instances.assign(firstCached,{});
         for(uint32_t i=0;i<meshSlot;++i)
-            if(scene.streams[i].count)instances[i]=scene.structures[i].instance;
-        for(const auto& placed:scene.placed)instances.insert(instances.end(),placed.cutouts.begin(),placed.cutouts.end());
-        for(const auto& placed:scene.placed)instances.insert(instances.end(),placed.solids.begin(),placed.solids.end());
+            if(scene.streams[i].count)instances.push_back(scene.structures[i].instance);
         scene.topCount=uint32_t(instances.size());
-        constexpr size_t chunk=65536/sizeof(instances[0]);
-        for(size_t i=0;i<instances.size();i+=chunk)
-            vkCmdUpdateBuffer(cb,scene.buffer,instanceOffset+i*sizeof(instances[0]),
-                              std::min(chunk,instances.size()-i)*sizeof(instances[0]),&instances[i]);
-        if(!scene.cachedTable.empty())
-            vkCmdUpdateBuffer(cb,scene.buffer,scene.materialOffset+tableBytes,
-                              scene.cachedTable.size()*sizeof(CachedCutout),scene.cachedTable.data());
+        vkCmdUpdateBuffer(cb,scene.buffer,instanceOffset,instances.size()*sizeof(instances[0]),instances.data());
         auto& materials=scene.materials();
         if(materials.drawCount) {
             uint32_t ranges[blockCount];
-            const auto last=scene.cutouts.back().end;
-            const uint32_t blocks=last?1+((last-1)>>blockShift):0;
+            const uint32_t blocks=1+((scene.cutouts.back().end-1)>>blockShift);
             for(uint32_t block=0,lo=0,hi=0;block<blocks;++block) {
                 while(scene.cutouts[lo].end<=(block<<blockShift))++lo;
                 while(hi+1<materials.drawCount && scene.cutouts[hi].end<((block+1)<<blockShift))++hi;
                 ranges[block]=lo|(hi<<16);
             }
-            if(blocks)vkCmdUpdateBuffer(cb,scene.buffer,scene.materialOffset,blocks*sizeof(uint32_t),ranges);
+            vkCmdUpdateBuffer(cb,scene.buffer,scene.materialOffset,blocks*sizeof(uint32_t),ranges);
             const auto draws=scene.materialOffset+indexBytes;
             vkCmdUpdateBuffer(cb,scene.buffer,draws,materials.drawCount*sizeof(CutoutDraw),scene.cutouts.data());
             // Scatter the game's device-local rows behind the sorted draw index.
@@ -751,10 +697,9 @@ void buildGeometry(VkCommandBuffer cb,VkDeviceSize offset,ShadowFrame& target,ui
                 pos+=materialBytes;
             }
             flush();
-            materials.draws={scene.buffer,scene.materialOffset,tableBytes+maxInstances*sizeof(CachedCutout)};
+            materials.draws={scene.buffer,scene.materialOffset,pos-scene.materialOffset};
             const auto base=scene.streams[shadowCascades].offset;
-            materials.vertices={scene.buffer,offset+base,scene.cachedCutouts
-                ?scene.arenaOffset+scene.arenaBytes-offset-base:scene.slotBytes-counterBytes-base};
+            materials.vertices={scene.buffer,offset+base,scene.slotBytes-counterBytes-base};
             std::fill(materials.textures+materials.textureCount,materials.textures+materials.textureLimit,materials.textures[0]);
             target.materials=&materials;
         }
@@ -794,9 +739,10 @@ static void nextCapture() {
     scene.incomplete=0;
     for(auto& stream:scene.streams)stream.count=0;
     for(auto& pending:scene.pending)pending.clear();
-    for(auto& placed:scene.placed)placed.clear();
+    for(auto& placed:scene.placed)placed.meshes.clear();
+    scene.instances.clear();
     scene.placedCount=scene.cachedDraws=scene.reused=0;
-    dropOffers();
+    resetMeshes();
     scene.materials().drawCount=scene.materials().textureCount=0;
     scene.dropped=0;
     scene.atlas={};
@@ -878,47 +824,21 @@ void skipCaster(VkCommandBuffer cb) {
         scene.incomplete|=1u<<pass->layer;
     }
 }
-// Below this a mesh costs the rays more as an instance than it saves in the build.
+// Every mesh is a geometry of its own to the build. Tiny ones stay in the stream.
 constexpr uint64_t minCached=8;
-Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw,const Cutout* cutout) {
+Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw) {
     if(!cacheMeshes || abOff())return Reuse::None;
     std::lock_guard lock(mutex);
-    if(cutout && !scene.cachedCutouts)return Reuse::None;
     auto pass=passFor(cb);
-    if(pass==scene.passes.end() || pass->frame!=casterFrame() || scene.sealed || scene.invalid)return Reuse::None;
+    if(pass==scene.passes.end() || pass->frame!=casterFrame() || scene.sealed || scene.invalid ||
+       pass->frame<scene.cachePause)return Reuse::None;
     const auto* mesh=findMesh(draw,pass->frame);
-    if(!mesh || draw.toClip.size()>maxInstances-scene.placedCount)return Reuse::None;
-    const auto layer=pass->layer;
-    auto& placed=scene.placed[layer];
-    if(placed.empty()) {
-        placed.view=draw.view;
-        placed.sameView=true;
-    } else placed.sameView=placed.sameView && !std::memcmp(&placed.view,&draw.view,sizeof(draw.view));
-    for(size_t i=0;i<draw.toClip.size();++i) {
-        const float cutoff=!cutout?0:cutout->instanceCount?cutout->cutoffs[i]:cutout->cutoff;
-        if(cutoff<0)continue; // Hidden half of a fading pair.
-        const auto t=compose(draw.toClip[i],mesh->fromClip);
-        VkAccelerationStructureInstanceKHR instance{};
-        for(int r=0;r<3;++r)
-            for(int c=0;c<4;++c)instance.transform.matrix[r][c]=float(t.m[r][c]);
-        instance.transform.matrix[2][3]=float(t.m[2][3]+8.0*layer);
-        instance.accelerationStructureReference=mesh->reference;
-        instance.instanceCustomIndex=cutout?shadowCascades+layer:layer;
-        instance.mask=1u<<instance.instanceCustomIndex;
-        // Facing is decided in the mesh's own space.
-        instance.flags=cutout?VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
-                             :mirrored(t)?VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR:0;
-        if(cutout) {
-            CutoutMaterial material=*cutout;
-            material.cutoff=cutoff;
-            placed.materials.push_back({material,mesh->vertices});
-            placed.cutouts.push_back(instance);
-        } else {
-            placed.solids.push_back(instance);
-            placed.origins.push_back({placementIdentity(*mesh,draw.world[i]),mesh->id,draw.world[i]});
-        }
-        ++scene.placedCount;
-    }
+    if(!mesh || draw.world.size()>maxPlacements-scene.placedCount)return Reuse::None;
+    auto& placed=scene.placed[pass->layer];
+    if(placed.meshes.empty())placed.view=draw.view;
+    else if(std::memcmp(&placed.view,&draw.view,sizeof(draw.view)))return Reuse::None;
+    for(const auto& world:draw.world)placed.meshes.push_back(place(*mesh,world));
+    scene.placedCount+=uint32_t(draw.world.size());
     pass->drew=true;
     ++scene.cachedDraws;
     return wantsCheck(*mesh,pass->frame)?Reuse::Checked:Reuse::Placed;
@@ -988,7 +908,7 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
     }
     const VkDeviceSize offset=pass->frame%slots*scene.slotBytes+stream.offset+stream.count*size;
     if(source && cacheMeshes) {
-        if(const auto* mesh=findMesh(*source,pass->frame)) {
+        if(auto* mesh=findMesh(*source,pass->frame)) {
             if(mesh->triangles==perInstance && wantsCheck(*mesh,pass->frame))
                 checkMesh(source->key,*mesh,compose(source->toClip.front(),mesh->fromClip),offset,pass->frame);
         } else if(perInstance>=minCached)offerMesh(*source,pass->frame,offset,uint32_t(perInstance));
@@ -1149,9 +1069,8 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     scene.missing=missing;
     auto& kept=scene.kept;
     if(holdFarCascade && !abOff() && resting && kept.usable && kept.layer==last && kept.frame+1==frame && scene.meshFrame+1<frame &&
-       !(scene.finished>>last&1) &&
-       kept.placed.solids.size()+kept.placed.cutouts.size()<=maxInstances-scene.placedCount) {
-        scene.placedCount+=uint32_t(kept.placed.solids.size()+kept.placed.cutouts.size());
+       !(scene.finished>>last&1) && kept.placed.meshes.size()<=maxPlacements-scene.placedCount) {
+        scene.placedCount+=uint32_t(kept.placed.meshes.size());
         scene.reused=1u<<last;
         ++scene.reuses;
         shorter&=~scene.reused;
@@ -1174,7 +1093,7 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
         scene.used-=solid.count+cutout.count;
         solid.count=cutout.count=0;
         scene.pending[layer].clear();
-        scene.placed[layer].clear();
+        scene.placed[layer].meshes.clear();
     }
     // The material pass below may drop or merge draws. Keep what was captured.
     if(active && !scene.reused) {
@@ -1189,18 +1108,20 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
         }
     }
     for(unsigned layer=0;layer<receiverSlot;++layer) {
-        auto& placed=scene.placed[layer];
-        if(placed.sameView)mergeInstances(layer,placed.view,frame,placed.origins,placed.solids);
+        const auto& placed=scene.placed[layer];
+        if(mergeMeshes(layer,placed.view,frame,placed.meshes,scene.instances))continue;
+        // Out of room. Capture everything again until old meshes have retired.
+        scene.incomplete|=1u<<layer;
+        scene.cachePause=frame+600;
+        ++scene.pauses;
     }
-    sealMaterials(uint32_t(frame%slots));
-    bool any=scene.used;
-    for(const auto& placed:scene.placed)any|=!placed.empty();
-    if(!any)return false;
+    sealMaterials();
+    if(!scene.used && scene.instances.empty())return false;
     kept.incomplete=active && scene.incomplete>>last&1;
     if(scene.meshCommand==cb)scene.meshCommand={};
     sun.tracedLayers=0;
     for(unsigned layer=0;layer<shadowCascades;++layer) {
-        if(scene.streams[layer].count || scene.streams[shadowCascades+layer].count || !scene.placed[layer].empty())
+        if(scene.streams[layer].count || scene.streams[shadowCascades+layer].count || !scene.placed[layer].meshes.empty())
             sun.tracedLayers|=1u<<layer;
     }
     // Only textured passes bind the GPU completion flags. A load without
@@ -1238,9 +1159,8 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
                      s[0].count,s[4].count,s[1].count,s[5].count,s[2].count,s[6].count,s[receiverSlot].count,
                      scene.materials().textureCount,scene.materials().drawCount,requested,sun.tracedLayers,sun.completeLayers);
         if(scene.stripCount)std::fprintf(stderr,"[SOTR] bounded restart strips: %u\n",scene.stripCount);
-        std::fprintf(stderr,"[SOTR] cached: %u draws as %u meshes, traced as %zu cutout and %zu solid instances; far cascade held in %lu frames\n",
-                     scene.cachedDraws,scene.placedCount,scene.cachedTable.size(),
-                     scene.placed[0].solids.size()+scene.placed[1].solids.size()+scene.placed[2].solids.size(),scene.reuses);
+        std::fprintf(stderr,"[SOTR] cached: %u draws as %u meshes in %zu structures, %u pauses; far cascade held in %lu frames\n",
+                     scene.cachedDraws,scene.placedCount,scene.instances.size(),scene.pauses,scene.reuses);
         reportMeshes(frame);
         scene.reportedOverflow|=overflow;
     }

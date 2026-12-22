@@ -35,7 +35,7 @@ struct CapturePush {
 struct RigidShader {
     static constexpr uint32_t none = ~0u;
     struct Slot { uint32_t set = none, binding{}; };
-    Slot vertices[3], scale; // Pulled vertex streams, texture coordinate scales.
+    Slot vertices[3]; // Pulled vertex streams.
     uint32_t world = none, view = none; // Set 0: WorldBuffer and SceneBuffer.
     uint64_t hash{};
     explicit operator bool() const { return world != none; }
@@ -82,7 +82,7 @@ bool beginStream(VkCommandBuffer, FeedbackStream&, const CasterPipeline&, uint64
 // Whether cached meshes represent every instance of the draw. Some also ask for
 // a capture to compare with; tracing that copy as well changes nothing.
 enum class Reuse { None, Placed, Checked };
-Reuse drawCached(VkCommandBuffer, const RigidDraw&, const Cutout*);
+Reuse drawCached(VkCommandBuffer, const RigidDraw&);
 void endCasters(VkCommandBuffer);
 bool buildScene(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
 bool buildReceivers(const Device&, VkCommandBuffer, uint64_t frame, ShadowFrame&);
