@@ -117,10 +117,16 @@ float contact(vec3 origin, vec3 direction, float start, float stop) {
 // Keep the centre hit per invocation. A clear tile has no penumbra to
 // resolve; tracing 13 long secondary rays there stalls bright outdoor views.
 shared uint edge;
+// Neighbours on one surface split the light disk: each traces a quarter and
+// borrows the rest. Never trace a missing quarter instead. A single such
+// lane would hold up its entire tile and cost as much as not sharing.
+shared vec4 diskOrigin[64]; // Zero w: this lane has nothing to lend.
+shared uint diskHits[64];
+const uint unknownHit = 256u;
 ivec3 dst;
 uint base;
 vec3 origin, dir, axis;
-float start, stop, original, fade, confidence, occlusion, slope = 0.0;
+float start, stop, original, fade, confidence, occlusion, reuse, slope = 0.0;
 vec3 transverse;
 bool activeReceiver = false;
 
@@ -168,6 +174,7 @@ void centerSample() {
         toLight = light[3].xyz - view;
         distanceToLight = length(toLight);
         cell = 4.0 * footprint;
+        reuse = cell;
         start = max(0.1, 0.25 * footprint);
         stop = distanceToLight - start;
         if (!(stop > start)) return;
@@ -208,6 +215,38 @@ void centerSample() {
     activeReceiver = true;
 }
 
+mat3 lightDisk; // Two axes across the light, then the ray to its centre.
+void aimDisk() {
+    // Anchor the disk to the light's atlas axes, not the camera.
+    vec3 up = transpose(mat3(c[79].xyz, c[80].xyz, c[81].xyz)) * transverse;
+    vec3 u = normalize(cross(dir, up));
+    lightDisk = mat3(toScene * u, toScene * cross(dir, u), toScene * dir);
+}
+// Opposite rays integrate a symmetric disk, even when the centre misses a
+// thin blocker.
+float diskRay(uint k) {
+    float ring = float(k >> 1u);
+    float radius = slope * (rays == 5 ? 0.75 : sqrt((2.0 * ring + 1.5) / float(rays)));
+    float angle = 0.3926991 + ring * (rays == 5 ? 1.5707963 : 2.3999632);
+    vec2 disk = radius * vec2(cos(angle), sin(angle)) * ((k & 1u) == 0u ? 1.0 : -1.0);
+    return contact(origin, lightDisk * vec3(disk, 1.0) * inversesqrt(1.0 + radius * radius), start, stop);
+}
+// Lane k of each 2x2 quad owns every fourth ray.
+uint traceQuarter(uint k) {
+    uint hits = 0u;
+#ifdef CUTOUTS
+    bool before = unknownMask;
+    unknownMask = false;
+#endif
+    for (; k < uint(rays) - 1u; k += 4u)
+        if (diskRay(k) > 0.0) ++hits;
+#ifdef CUTOUTS
+    if (unknownMask) hits |= unknownHit;
+    unknownMask = before;
+#endif
+    return hits;
+}
+
 void main() {
     if (gl_LocalInvocationIndex == 0u) edge = 0u;
     barrier();
@@ -223,38 +262,50 @@ void main() {
             atomicOr(edge, 3u);
         }
     }
-    // All lanes, including out-of-bounds and sky pixels, reach both barriers.
+    // All lanes, including out-of-bounds and sky pixels, reach every barrier.
     barrier();
-    if (!activeReceiver || ((edge & 1u) == 0u && !completeRay && projectionWeight == 1.0)) return;
+    const uint lane = gl_LocalInvocationIndex;
+    const ivec2 at = ivec2(gl_LocalInvocationID.xy);
+    bool needed = activeReceiver && ((edge & 1u) != 0u || completeRay || projectionWeight != 1.0);
+    bool shares = needed && spacing == 0 && slope > 0.0 && edge == 3u;
+    diskOrigin[lane] = shares ? vec4(viewOrigin, float(cascade + 1u)) : vec4(0);
+    if (shares) {
+        aimDisk();
+        diskHits[lane] = traceQuarter(uint((at.x & 1) | ((at.y & 1) << 1)));
+    }
+    barrier();
+    if (!needed) return;
 
     // A hard winner switch moves a box across the receiver when the next
     // caster LOD disagrees. Only trace another projection in the overlap.
     float remaining = 1.0, deltaLight = 0.0;
     for (;;) {
         int samples = 1;
-        if (slope > 0.0 && edge == 3u) {
-            // Anchor the disk to the light's atlas axes, not the camera.
-            vec3 up = transpose(mat3(c[79].xyz, c[80].xyz, c[81].xyz)) * transverse;
-            vec3 u = normalize(cross(dir, up));
-            vec3 v = toScene * cross(dir, u);
-            u = toScene * u;
-            vec3 center = toScene * dir;
-            // Opposite rays integrate a symmetric disk, even when the centre
-            // misses a thin blocker. The old centre-miss shortcut cut off
-            // the lit half of every new penumbra on a fully lit native texel.
-            vec2 disk = vec2(0.92388, 0.38268);
-            mat2 rotation = rays == 5 ? mat2(0, 1, -1, 0) : mat2(-0.73737, 0.67549, -0.67549, -0.73737);
-            for (int i = 1; i < rays; i += 2) {
-                float radius = slope * (rays == 5 ? 0.75 : sqrt((float(i) + 0.5) / float(rays)));
-                vec3 delta = radius * (disk.x * u + disk.y * v);
-                float invLength = inversesqrt(1.0 + radius * radius);
-                vec3 a = (center + delta) * invLength;
-                vec3 b = (center - delta) * invLength;
-                occlusion += contact(origin, a, start, stop);
-                occlusion += contact(origin, b, start, stop);
-                samples += 2;
-                disk = rotation * disk;
+        if (shares) {
+            shares = false; // An overlapping projection needs its own rays.
+            // Per quarter, the nearest neighbour with the same projection.
+            vec4 nearest = vec4(reuse);
+            uvec4 hits = uvec4(~0u);
+            for (int y = max(0, at.y - 1); y <= min(7, at.y + 1); ++y)
+                for (int x = max(0, at.x - 1); x <= min(7, at.x + 1); ++x) {
+                    int mate = y * 8 + x, k = (x & 1) | ((y & 1) << 1);
+                    float apart = distance(diskOrigin[mate].xyz, diskOrigin[lane].xyz);
+                    if (diskOrigin[mate].w != float(cascade + 1u) || apart >= nearest[k]) continue;
+                    nearest[k] = apart;
+                    hits[k] = diskHits[mate];
+                }
+            for (int k = 0; k < 4; ++k) {
+                if (hits[k] == ~0u) continue;
+                occlusion += float(hits[k] & 255u);
+                samples += (rays - 1) / 4;
+#ifdef CUTOUTS
+                unknownMask = unknownMask || (hits[k] & unknownHit) != 0u;
+#endif
             }
+        } else if (slope > 0.0 && edge == 3u) {
+            aimDisk();
+            for (uint k = 0u; k + 1u < uint(rays); ++k) occlusion += diskRay(k);
+            samples = rays;
         }
         float blocked = occlusion / float(samples);
         float visibility = spacing == 0 ? mix(1.0, fade, blocked) : min(1.0, 1.0 - blocked + fade);
