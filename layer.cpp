@@ -1,6 +1,7 @@
 #include "casters.hpp"
 #include "cortao.hpp"
 #include "menu.hpp"
+#include "sun_mask.hpp"
 #include "profile.hpp"
 #include <atomic>
 #include <algorithm>
@@ -1010,10 +1011,14 @@ void unmapMemory(VkDevice d,VkDeviceMemory m){
     vkUnmapMemory(d,m);
 }
 VkResult createShaderModule(VkDevice d,const VkShaderModuleCreateInfo* i,const VkAllocationCallbacks* a,VkShaderModule* out){
-    auto r=vkCreateShaderModule(d,i,a,out);
+    uint64_t hash=14695981039346656037ull;
+    for(size_t j=0;j<i->codeSize/4;j++)hash=(hash^i->pCode[j])*1099511628211ull;
+    auto info=*i;
+    std::vector<uint32_t> code;
+    if(hash==sun)code=skipUnusedCascade({i->pCode,i->codeSize/4});
+    if(!code.empty()){info.pCode=code.data();info.codeSize=code.size()*4;}
+    auto r=vkCreateShaderModule(d,&info,a,out);
     if(!r){
-        uint64_t hash=14695981039346656037ull;
-        for(size_t j=0;j<i->codeSize/4;j++)hash=(hash^i->pCode[j])*1099511628211ull;
         if(rtAvailable)rememberCasterShader(*out,*i,hash);
         {std::lock_guard guard(resources.mutex);resources.hashes[*out]=hash;}
         if(hash==taa || hash==scale || hash==resolve || hash==composite || hash==layeredComposite ||
