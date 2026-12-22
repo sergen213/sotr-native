@@ -298,7 +298,8 @@ bool allocate(const Device& d,const VkPhysicalDeviceMemoryProperties& memory,uin
     scene.materialOffset=alignUp(scene.instanceOffset+maxInstances*sizeof(VkAccelerationStructureInstanceKHR),256);
     MeshRegion region;
     region.transforms=alignUp(scene.materialOffset+tableBytes,256);
-    region.arena=alignUp(region.transforms+transformBytes,256);
+    region.boxes=region.transforms+transformBytes;
+    region.arena=alignUp(region.boxes+boxBytes,256);
     region.arenaBytes=cacheBytes;
     region.scratch=region.arena+cacheBytes;
     region.scratchBytes=cacheBytes/6;
@@ -840,14 +841,17 @@ Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw) {
     // One restless instance must not take the others of its batch in and out of
     // the merged structures. The batch is then captured as well: the copies
     // coincide, so tracing both changes nothing.
-    const auto before=placed.meshes.size();
+    size_t still=0;
     for(const auto& world:draw.world) {
-        const auto p=place(*mesh,world);
-        if(atRest(p,pass->layer,pass->frame))placed.meshes.push_back(p);
+        Placement p;
+        if(place(*mesh,world,draw.view,pass->layer,p)) {
+            if(!atRest(p,pass->layer,pass->frame))continue;
+            placed.meshes.push_back(p);
+            ++scene.placedCount;
+        }
+        ++still;
     }
-    const auto still=placed.meshes.size()-before;
     if(!still)return Reuse::None;
-    scene.placedCount+=uint32_t(draw.world.size());
     pass->drew=true;
     ++scene.cachedDraws;
     return still<draw.world.size() || wantsCheck(*mesh,pass->frame)?Reuse::PlacedAndCaptured:Reuse::Placed;
@@ -916,13 +920,16 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
         scene.strips[scene.stripCount++]={pass->layer,stream.count,uint32_t(triangles)};
     }
     const VkDeviceSize offset=pass->frame%slots*scene.slotBytes+stream.offset+stream.count*size;
+    bool whole=abOff();
     if(source && cacheMeshes) {
         if(auto* mesh=findMesh(*source,pass->frame)) {
-            if(mesh->triangles==perInstance && wantsCheck(*mesh,pass->frame))
+            if(mesh->triangles==perInstance && wantsCheck(*mesh,pass->frame)) {
                 checkMesh(source->key,*mesh,compose(source->toClip.front(),mesh->fromClip),offset,pass->frame);
-        } else if(perInstance>=minCached)offerMesh(*source,pass->frame,offset,uint32_t(perInstance));
+                whole=true;
+            }
+        } else if(perInstance>=minCached)whole=offerMesh(*source,pass->frame,offset,uint32_t(perInstance));
     }
-    const CapturePush push{scene.address+offset,uint32_t(perInstance),firstInstance};
+    const CapturePush push{scene.address+offset,uint32_t(perInstance),firstInstance,whole};
     if(!caster.direct) {
         // Restart-free lists and strips have an exact post-assembly length. Keep
         // capturing consecutive draws until another worker reserves a gap, the

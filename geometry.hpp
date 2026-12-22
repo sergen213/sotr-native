@@ -40,32 +40,38 @@ uint64_t lastBufferWrite(VkBuffer, VkDeviceSize offset, VkDeviceSize size);
 struct MeshRegion {
     VkBuffer buffer{};
     VkDeviceAddress address{};
-    VkDeviceSize transforms{}, arena{}, arenaBytes{}, scratch{}, scratchBytes{}, scratchAlignment{};
+    VkDeviceSize transforms{}, boxes{}, arena{}, arenaBytes{}, scratch{}, scratchBytes{}, scratchAlignment{};
 };
 constexpr uint32_t maxPlacements = 8192, maxTiles = 64; // Per frame and per cascade.
 constexpr VkDeviceSize transformBytes = maxPlacements * sizeof(VkTransformMatrixKHR);
+constexpr uint32_t batchMeshes = 256; // Copied into the cache at a time.
+constexpr VkDeviceSize boxBytes = batchMeshes * 6 * sizeof(int32_t);
 VkDeviceSize meshCacheBytes(VkDeviceSize heap, bool shared);
 void configureMeshes(VkDevice, VkPhysicalDevice, const MeshRegion&);
 struct CachedMesh {
     VkDeviceSize vertices{}, vertexBytes{};
     uint64_t id{}, captured{}, used{}, checked{};
     uint32_t triangles{};
+    bool bounded{};
+    float center[3]{}, extent[3]{};
     Affine fromClip{}; // From the light clip space of the capture to the object.
 };
 struct Placement {
     uint64_t identity; // The mesh at one bit-identical World.
+    uint64_t tile;
     VkDeviceSize vertices;
     uint32_t triangles;
     std::array<float, 16> world;
     Affine fromClip;
 };
 CachedMesh* findMesh(const RigidDraw&, uint64_t frame);
-Placement place(const CachedMesh&, const std::array<float, 16>& world);
+// Place an instance in a cascade. False if it lies too far outside to matter.
+bool place(const CachedMesh&, const std::array<float, 16>& world, const LightView&, uint32_t layer, Placement&);
 // A moving object, or one at the edge of a cascade that sways with the camera,
 // would change a merged structure again and again.
 bool atRest(const Placement&, uint32_t layer, uint64_t frame);
 // The draw's first instance was captured at this offset of the scene buffer.
-void offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
+bool offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
 bool wantsCheck(const CachedMesh&, uint64_t frame);
 void checkMesh(const MeshKey&, CachedMesh&, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame);
 // Appends the instances of one cascade. False if they cannot hold every mesh.

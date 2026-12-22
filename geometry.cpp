@@ -1,4 +1,5 @@
 #include "geometry.hpp"
+#include "mesh_bounds.comp.h"
 #include "mesh_check.comp.h"
 #include <algorithm>
 #include <cmath>
@@ -55,7 +56,7 @@ uint64_t lastBufferWrite(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size
 namespace {
 constexpr VkDeviceSize alignment = 256, triangleBytes = 48;
 constexpr uint32_t maxTriangles = 196'608, checkSlots = 64;
-constexpr uint32_t frameTriangles = 262'144; // Copied into the cache per frame.
+constexpr uint32_t copiedTriangles = 262'144; // Per batch.
 // Recording order is not submission order. A capture may only be trusted once
 // the last upload into its source is this many frames old.
 constexpr uint64_t settled = 3;
@@ -162,6 +163,10 @@ struct Check {
     MeshKey key;
     uint64_t id;
 };
+struct BoxPush {
+    VkDeviceAddress mesh, box;
+    uint32_t vertices, zero;
+};
 struct CheckPush {
     float row[3][4];
     VkDeviceAddress cached, fresh, failures;
@@ -190,7 +195,11 @@ struct Meshes {
     VkQueryPool size{};
     VkEvent measured{};
     VkPipelineLayout checkLayout{};
-    VkPipeline check{};
+    VkPipeline check{}, bounds{};
+    // One batch of new meshes waits for its boxes. Until then they are captured.
+    std::vector<MeshKey> unbounded;
+    VkEvent boxed{};
+    const int32_t* boxes{};
     VkBuffer failures{};
     VkDeviceMemory failureMemory{};
     VkDeviceAddress failureAddress{};
@@ -258,21 +267,24 @@ bool createChecks() {
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &range;
     if (vkCreatePipelineLayout(device, &layout, nullptr, &meshes.checkLayout) != VK_SUCCESS) return false;
+    auto compile = [&](const auto& code, VkPipeline& pipeline) {
     VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    module.codeSize = sizeof(mesh_check);
-    module.pCode = mesh_check;
+    module.codeSize = sizeof(code);
+    module.pCode = code;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.layout = meshes.checkLayout;
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.pName = "main";
     if (vkCreateShaderModule(device, &module, nullptr, &ci.stage.module) != VK_SUCCESS) return false;
-    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &meshes.check);
+    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
     vkDestroyShaderModule(device, ci.stage.module, nullptr);
-    if (result != VK_SUCCESS) return false;
+    return result == VK_SUCCESS;
+    };
+    if (!compile(mesh_check, meshes.check) || !compile(mesh_bounds, meshes.bounds)) return false;
     VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    b.size = checkSlots * sizeof(uint32_t);
-    b.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    b.size = checkSlots * sizeof(uint32_t) + boxBytes;
+    b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (vkCreateBuffer(device, &b, nullptr, &meshes.failures) != VK_SUCCESS) return false;
     return true;
 }
@@ -294,6 +306,7 @@ bool mapFailures(const VkPhysicalDeviceMemoryProperties& memory) {
                 vkMapMemory(meshes.device, meshes.failureMemory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) return false;
             std::memset(data, 0, checkSlots * sizeof(uint32_t));
             meshes.failed = static_cast<const uint32_t*>(data);
+            meshes.boxes = reinterpret_cast<const int32_t*>(meshes.failed + checkSlots);
             meshes.failureAddress = bufferAddress(meshes.device, meshes.failures);
             return true;
         }
@@ -395,6 +408,76 @@ void finishUpgrade(VkCommandBuffer cb, uint64_t frame) {
     meshes.upgrade = {};
     meshes.stage = Meshes::Idle;
 }
+void readBoxes() {
+    if (meshes.unbounded.empty() || vkGetEventStatus(meshes.device, meshes.boxed) != VK_EVENT_SET) return;
+    for (size_t i = 0; i < meshes.unbounded.size(); ++i) {
+        const auto it = meshes.entries.find(meshes.unbounded[i]);
+        if (it == meshes.entries.end()) continue;
+        auto& m = it->second;
+        m.bounded = true;
+        for (int k = 0; k < 3; ++k) {
+            float end[2];
+            for (int e = 0; e < 2; ++e) {
+                auto bits = meshes.boxes[6 * i + 3 * e + k];
+                bits ^= (bits >> 31) & 0x7fffffff;
+                std::memcpy(&end[e], &bits, sizeof(bits));
+            }
+            m.center[k] = 0.5f * (end[0] + end[1]);
+            m.extent[k] = 0.5f * (end[1] - end[0]);
+            m.bounded = m.bounded && std::isfinite(m.center[k]) && m.extent[k] >= 0;
+        }
+    }
+    meshes.unbounded.clear();
+}
+void copyOffers(VkCommandBuffer cb, uint64_t frame) {
+    std::vector<VkBufferCopy> copies;
+    std::vector<BoxPush> boxes;
+    uint32_t copied = 0;
+    for (const auto& offer : meshes.offers) {
+        if (copies.size() == batchMeshes) break;
+        if (copied + offer.triangles > copiedTriangles || meshes.entries.contains(offer.key)) continue;
+        const auto bytes = offer.triangles * triangleBytes;
+        CachedMesh m;
+        m.vertexBytes = alignUp(bytes, alignment);
+        m.vertices = reserve(m.vertexBytes, frame);
+        if (!m.vertices) break;
+        m.id = ++meshes.nextMesh;
+        m.captured = m.used = frame;
+        m.triangles = offer.triangles;
+        m.fromClip = offer.fromClip;
+        boxes.push_back({meshes.region.address + m.vertices, meshes.region.address + meshes.region.boxes + copies.size() * 24,
+                         3 * offer.triangles, 0});
+        copies.push_back({offer.vertices, m.vertices, bytes});
+        copied += m.triangles;
+        meshes.triangles += m.triangles;
+        meshes.entries.emplace(offer.key, m);
+        meshes.unbounded.push_back(offer.key);
+    }
+    meshes.offers.clear();
+    if (copies.empty()) return;
+    auto wait = [cb](VkPipelineStageFlags from, VkAccessFlags writes, VkPipelineStageFlags to, VkAccessFlags reads) {
+        const VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, reads};
+        vkCmdPipelineBarrier(cb, from, to, 0, 1, &b, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT, compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    std::vector<int32_t> empty(6 * copies.size());
+    for (size_t i = 0; i < empty.size(); ++i) empty[i] = i % 6 < 3 ? INT32_MAX : INT32_MIN;
+    const auto bytes = empty.size() * sizeof(empty[0]);
+    vkCmdCopyBuffer(cb, meshes.region.buffer, meshes.region.buffer, uint32_t(copies.size()), copies.data());
+    vkCmdUpdateBuffer(cb, meshes.region.buffer, meshes.region.boxes, bytes, empty.data());
+    wait(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, meshes.bounds);
+    for (const auto& box : boxes) {
+        vkCmdPushConstants(cb, meshes.checkLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(box), &box);
+        vkCmdDispatch(cb, (box.vertices + 63) / 64, 1, 1);
+    }
+    wait(compute, VK_ACCESS_SHADER_WRITE_BIT, transfer, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy result{meshes.region.boxes, checkSlots * sizeof(uint32_t), bytes};
+    vkCmdCopyBuffer(cb, meshes.region.buffer, meshes.failures, 1, &result);
+    wait(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkResetEvent(meshes.device, meshes.boxed);
+    vkCmdSetEvent(cb, meshes.boxed, transfer);
+}
 } // namespace
 
 VkDeviceSize meshCacheBytes(VkDeviceSize heap, bool shared) {
@@ -414,7 +497,8 @@ void configureMeshes(VkDevice device, VkPhysicalDevice physical, const MeshRegio
     q.queryCount = 1;
     VkEventCreateInfo event{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
     if (vkCreateQueryPool(device, &q, nullptr, &meshes.size) != VK_SUCCESS ||
-        vkCreateEvent(device, &event, nullptr, &meshes.measured) != VK_SUCCESS || !createChecks() || !mapFailures(memory)) {
+        vkCreateEvent(device, &event, nullptr, &meshes.measured) != VK_SUCCESS ||
+        vkCreateEvent(device, &event, nullptr, &meshes.boxed) != VK_SUCCESS || !createChecks() || !mapFailures(memory)) {
         std::fprintf(stderr, "[SOTR] shadow mesh cache unavailable\n");
         destroyMeshes();
     }
@@ -430,16 +514,42 @@ CachedMesh* findMesh(const RigidDraw& draw, uint64_t frame) {
         return nullptr;
     }
     m.used = std::max(m.used, frame);
-    return m.captured < frame ? &m : nullptr;
+    return m.bounded ? &m : nullptr;
 }
-Placement place(const CachedMesh& mesh, const std::array<float, 16>& world) {
+bool place(const CachedMesh& mesh, const std::array<float, 16>& world, const LightView& view, uint32_t layer, Placement& out) {
     uint64_t words[8], h = mesh.id * 0x9e3779b97f4a7c15u;
     std::memcpy(words, world.data(), sizeof(words));
     for (auto w : words) {
         h = (h ^ w) * 0x9e3779b97f4a7c15u;
         h ^= h >> 32;
     }
-    return {h, mesh.vertices, mesh.triangles, world, mesh.fromClip};
+    // The box in the light's axes, in units of this cascade's half width.
+    Affine placed;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 4; ++j) placed.m[i][j] = world[4 * j + i];
+    placed = compose(placed, mesh.fromClip);
+    double at[2], reach[2];
+    for (int k = 0; k < 2; ++k) {
+        at[k] = reach[k] = 0;
+        for (int j = 0; j < 4; ++j) {
+            const double m = view.light[0][k] * placed.m[0][j] + view.light[1][k] * placed.m[1][j] + view.light[2][k] * placed.m[2][j];
+            at[k] += j < 3 ? m * mesh.center[j] : m;
+            if (j < 3) reach[k] += std::abs(m) * mesh.extent[j];
+        }
+        const double camera = view.light[3][k] - view.light[0][k] * view.camera[0] - view.light[1][k] * view.camera[1] -
+                              view.light[2][k] * view.camera[2];
+        if (std::abs(at[k] + camera) - reach[k] > 4) return false; // As in the capture shader.
+    }
+    // Tiles are fixed in the world, so the moving camera does not reshuffle
+    // them. They are as wide as the cascade, and wider for larger meshes: one
+    // huge mesh would ruin the structure of the small ones around it.
+    const double size = std::max({reach[0], reach[1], 1.0});
+    const int level = std::min(15, int(std::ceil(std::log2(size))));
+    uint64_t tile = uint64_t(layer + 1) << 4 | uint64_t(level);
+    for (int k = 0; k < 2; ++k)
+        tile = tile << 28 | (uint64_t(int64_t(std::floor(std::ldexp(at[k], -level - 1)))) & 0xfffffff);
+    out = {h, tile, mesh.vertices, mesh.triangles, world, mesh.fromClip};
+    return true;
 }
 bool atRest(const Placement& p, uint32_t layer, uint64_t frame) {
     auto& drawn = meshes.drawn[layer];
@@ -453,11 +563,13 @@ bool atRest(const Placement& p, uint32_t layer, uint64_t frame) {
     rest.last = frame;
     return rest.first + rest.needed <= frame;
 }
-void offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
-    if (!meshes.device || triangles > maxTriangles || draw.written >= frame || frame - draw.written < settled ||
-        meshes.entries.contains(draw.key) || meshes.rejected.contains(draw.key)) return;
+bool offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
+    if (!meshes.device || !meshes.unbounded.empty() || triangles > maxTriangles || draw.written >= frame || frame - draw.written < settled ||
+        meshes.entries.contains(draw.key) || meshes.rejected.contains(draw.key)) return false;
     Offer offer{draw.key, {}, vertices, triangles};
-    if (invert(draw.toClip.front(), offer.fromClip)) meshes.offers.push_back(offer);
+    if (!invert(draw.toClip.front(), offer.fromClip)) return false;
+    meshes.offers.push_back(offer);
+    return true;
 }
 bool wantsCheck(const CachedMesh& m, uint64_t frame) {
     return meshes.checkFrame < frame && (!m.checked || m.checked + recheck < frame);
@@ -481,16 +593,9 @@ bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const st
     static constexpr float identity[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
     Affine light, toWorld;
     if (!objectToClip(view.light, view.camera, identity, light) || !invert(light, toWorld)) return false;
-    // Tiles are fixed in the world, so the moving camera does not reshuffle
-    // them. One is as wide as the cascade: overlapping structures slow every ray down.
     std::vector<uint64_t> touched;
     for (uint32_t i = 0; i < placements.size(); ++i) {
-        const auto& w = placements[i].world;
-        uint64_t id = layer + 1;
-        for (int k = 0; k < 2; ++k) {
-            const double at = 0.5 * (light.m[k][0] * w[12] + light.m[k][1] * w[13] + light.m[k][2] * w[14]);
-            id = id << 30 | (uint64_t(int64_t(std::floor(at))) & 0x3fffffff);
-        }
+        const auto id = placements[i].tile;
         auto& tile = meshes.tiles[id];
         if (tile.seen != frame) {
             tile.seen = frame;
@@ -583,26 +688,8 @@ void copyMeshes(VkCommandBuffer cb, uint64_t frame) {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &result, 0, nullptr, 0, nullptr);
     }
     finishUpgrade(cb, frame);
-    std::vector<VkBufferCopy> copies;
-    uint32_t copied = 0;
-    for (const auto& offer : meshes.offers) {
-        if (copied + offer.triangles > frameTriangles || meshes.entries.contains(offer.key)) continue;
-        const auto bytes = offer.triangles * triangleBytes;
-        CachedMesh m;
-        m.vertexBytes = alignUp(bytes, alignment);
-        m.vertices = reserve(m.vertexBytes, frame);
-        if (!m.vertices) break;
-        m.id = ++meshes.nextMesh;
-        m.captured = m.used = frame;
-        m.triangles = offer.triangles;
-        m.fromClip = offer.fromClip;
-        copies.push_back({offer.vertices, m.vertices, bytes});
-        copied += m.triangles;
-        meshes.triangles += m.triangles;
-        meshes.entries.emplace(offer.key, m);
-    }
-    meshes.offers.clear();
-    if (!copies.empty()) vkCmdCopyBuffer(cb, meshes.region.buffer, meshes.region.buffer, uint32_t(copies.size()), copies.data());
+    readBoxes();
+    copyOffers(cb, frame);
     constexpr size_t chunk = 65536 / sizeof(VkTransformMatrixKHR);
     for (size_t i = 0; i < meshes.transforms.size(); i += chunk)
         vkCmdUpdateBuffer(cb, meshes.region.buffer, meshes.region.transforms + i * sizeof(VkTransformMatrixKHR),
@@ -691,7 +778,9 @@ void destroyMeshes() {
     if (meshes.loose.handle) vkDestroyAccelerationStructureKHR(device, meshes.loose.handle, nullptr);
     if (meshes.size) vkDestroyQueryPool(device, meshes.size, nullptr);
     if (meshes.measured) vkDestroyEvent(device, meshes.measured, nullptr);
+    if (meshes.boxed) vkDestroyEvent(device, meshes.boxed, nullptr);
     if (meshes.check) vkDestroyPipeline(device, meshes.check, nullptr);
+    if (meshes.bounds) vkDestroyPipeline(device, meshes.bounds, nullptr);
     if (meshes.checkLayout) vkDestroyPipelineLayout(device, meshes.checkLayout, nullptr);
     if (meshes.failures) vkDestroyBuffer(device, meshes.failures, nullptr);
     if (meshes.failureMemory) vkFreeMemory(device, meshes.failureMemory, nullptr);

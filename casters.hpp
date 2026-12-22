@@ -29,6 +29,7 @@ struct CapturePush {
     VkDeviceAddress address{};
     uint32_t perInstance{}; // Zero leaves the draw uncaptured.
     uint32_t firstInstance{};
+    uint32_t whole{}; // Keep triangles far outside the cascade: this capture is for reuse.
 };
 // A vertex shader whose position is light * (world * p - camera) and nothing
 // else. Bindings are packed, so they differ between shaders.
