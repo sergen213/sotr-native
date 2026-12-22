@@ -11,8 +11,11 @@ import statistics
 from collections import defaultdict
 
 
-def load(path, start, end, variant=None):
+def load(path, start, end, variant=None, epoch=None):
     segments = [json.loads(line) for line in open(path) if line.strip().endswith('}')]
+    if epoch is not None and segments and 'epoch' in segments[0]:
+        shift = epoch - segments[0]['epoch']
+        start, end = start + shift, end + shift
     segments = [s for s in segments if s['t0'] >= start and s['t1'] <= end and variant in (None, s['variant'])]
     frames = sum(s['frames'] for s in segments)
     if not frames:
@@ -46,11 +49,12 @@ def main():
     p.add_argument('--ab', action='store_true', help='compare the two variants of one session')
     p.add_argument('--from', dest='start', type=float, default=0)
     p.add_argument('--to', dest='end', type=float, default=1e9)
+    p.add_argument('--epoch', type=float, help='monotonic second that --from and --to count from; default: first present')
     p.add_argument('--top', type=int, default=40)
     p.add_argument('--json', help='write the merged numbers here')
     args = p.parse_args()
-    new = load(args.file, args.start, args.end, 0 if args.ab else None)
-    old = load(args.file, args.start, args.end, 1) if args.ab else load(args.compare, args.start, args.end) if args.compare else None
+    new = load(args.file, args.start, args.end, 0 if args.ab else None, args.epoch)
+    old = load(args.file, args.start, args.end, 1, args.epoch) if args.ab else load(args.compare, args.start, args.end) if args.compare else None
     for r in (old, new):
         if not r:
             continue

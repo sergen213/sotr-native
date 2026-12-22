@@ -231,7 +231,9 @@ void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     }
     std::ranges::sort(cpu);
     const auto scale = savedScale();
-    std::fprintf(f, "{\"variant\":%u,\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"dropped\":%" PRIu64 ",\"render\":[%u,%u],\"output\":[%u,%u],",
+    // The monotonic second at t = 0 lines these times up with other logs of the same session.
+    std::fprintf(f, "{\"epoch\":%.6f,", std::chrono::duration<double>(out.start.time_since_epoch()).count());
+    std::fprintf(f, "\"variant\":%u,\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"dropped\":%" PRIu64 ",\"render\":[%u,%u],\"output\":[%u,%u],",
                  out.variant, seconds(out.segment), seconds(now), frames, out.dropped, info.render.width, info.render.height,
                  info.output.width, info.output.height);
     std::fprintf(f, "\"settings\":{\"fsr\":%u,\"generation\":%d,\"shadow_quality\":%u,\"adaptive_rays\":%d,\"cortao\":%d,\"anti_lag\":%d,\"quality\":%u},",
