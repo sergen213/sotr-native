@@ -1,4 +1,5 @@
 #include "geometry.hpp"
+#include "mesh_bounds.comp.h"
 #include "mesh_check.comp.h"
 #include <algorithm>
 #include <cmath>
@@ -11,48 +12,8 @@
 #include <unordered_set>
 
 namespace sotr {
-static_assert(sizeof(MeshKey) == 152); // Compared and hashed as bytes: no padding.
+static_assert(sizeof(MeshKey) == 96); // Compared and hashed as bytes: no padding.
 bool MeshKey::operator==(const MeshKey& o) const { return !std::memcmp(this, &o, sizeof(*this)); }
-
-bool objectToClip(const float light[4][4], const float camera[3], const float world[4][4], Affine& out) {
-    for (int j = 0; j < 4; ++j)
-        if (light[j][3] != (j == 3) || world[j][3] != (j == 3)) return false;
-    for (int j = 0; j < 4; ++j) {
-        double p[3];
-        for (int k = 0; k < 3; ++k) p[k] = double(world[j][k]) - (j == 3 ? double(camera[k]) : 0.0);
-        for (int i = 0; i < 3; ++i) {
-            out.m[i][j] = p[0] * light[0][i] + p[1] * light[1][i] + p[2] * light[2][i] + (j == 3 ? double(light[3][i]) : 0.0);
-            if (!std::isfinite(out.m[i][j])) return false;
-        }
-    }
-    return true;
-}
-bool invert(const Affine& a, Affine& out) {
-    const auto& m = a.m;
-    auto minor = [&](int r0, int c0, int r1, int c1) { return m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]; };
-    const double c[3] = {minor(1, 1, 2, 2), -minor(1, 0, 2, 2), minor(1, 0, 2, 1)};
-    const double det = m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2];
-    double scale = 1;
-    for (int j = 0; j < 3; ++j) scale *= std::sqrt(m[0][j] * m[0][j] + m[1][j] * m[1][j] + m[2][j] * m[2][j]);
-    // A collapsed axis cannot be undone.
-    if (!(std::abs(det) > 1e-6 * scale) || !std::isfinite(1 / det)) return false;
-    const double adjugate[3][3] = {{c[0], -minor(0, 1, 2, 2), minor(0, 1, 1, 2)},
-                                   {c[1], minor(0, 0, 2, 2), -minor(0, 0, 1, 2)},
-                                   {c[2], -minor(0, 0, 2, 1), minor(0, 0, 1, 1)}};
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) out.m[i][j] = adjugate[i][j] / det;
-        out.m[i][3] = -(out.m[i][0] * m[0][3] + out.m[i][1] * m[1][3] + out.m[i][2] * m[2][3]);
-    }
-    return true;
-}
-
-Affine compose(const Affine& a, const Affine& b) {
-    Affine out;
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 4; ++j)
-            out.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j] + (j == 3 ? a.m[i][3] : 0.0);
-    return out;
-}
 
 namespace {
 constexpr VkDeviceSize page = 4096;
@@ -93,14 +54,21 @@ uint64_t lastBufferWrite(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size
 }
 
 namespace {
-constexpr VkDeviceSize alignment = 256;
-constexpr uint32_t batchMeshes = 64, batchTriangles = 49'152, checkSlots = 64;
+constexpr VkDeviceSize alignment = 256, triangleBytes = 48;
+constexpr uint32_t maxTriangles = 196'608, checkSlots = 64;
+constexpr uint32_t copiedTriangles = 262'144; // Per batch.
 // Recording order is not submission order. A capture may only be trusted once
 // the last upload into its source is this many frames old.
 constexpr uint64_t settled = 3;
 // No command buffer that can still reference a structure is older than this.
 constexpr uint64_t retirement = 16;
 constexpr uint64_t recheck = 600;
+// A tile that has not changed for this long is worth a structure that builds
+// three times slower and traces twice as fast.
+constexpr uint64_t steady = 30;
+// Frames in a row that a cascade must have drawn an object at one World before
+// it joins a tile. Doubles whenever the object drops out.
+constexpr uint32_t shortestRest = 8, longestRest = 1024;
 
 struct KeyHash {
     size_t operator()(const MeshKey& key) const {
@@ -157,42 +125,81 @@ struct Offer {
     VkDeviceSize vertices;
     uint32_t triangles;
 };
-struct Item {
-    MeshKey key;
-    VkAccelerationStructureKHR structure{};
-    VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-    VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-    VkAccelerationStructureBuildRangeInfoKHR range{};
+struct Contents { // Which meshes a tile holds, in any order.
+    uint64_t sum{};
+    uint32_t count{};
+    bool operator==(const Contents&) const = default;
+};
+struct Structure {
+    VkAccelerationStructureKHR handle{};
+    VkDeviceAddress reference{};
+    VkDeviceSize offset{}, bytes{};
+};
+struct Tile : Structure {
+    uint32_t layer{};
+    Contents built, now;
+    // Built in the light clip space of that frame. Rays then run along an axis
+    // and cross far fewer boxes than in the axes of the world.
+    Affine toWorld{};
+    uint64_t seen{}, changed{};
+    bool optimized{};
+    std::vector<uint32_t> members; // This frame's placements.
+};
+struct Build {
+    uint64_t tile;
+    Contents contents;
+    VkAccelerationStructureKHR target;
+    std::vector<VkAccelerationStructureGeometryKHR> geometries;
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+    VkDeviceSize work;
+    Affine toWorld;
 };
 struct Retired {
     uint64_t frame;
     VkAccelerationStructureKHR handle;
-    VkDeviceSize offset, bytes, vertices, vertexBytes;
+    VkDeviceSize offset, bytes;
 };
 struct Check {
     MeshKey key;
-    uint64_t captured;
+    uint64_t id;
+};
+struct BoxPush {
+    VkDeviceAddress mesh, box;
+    uint32_t vertices, zero;
 };
 struct CheckPush {
     float row[3][4];
     VkDeviceAddress cached, fresh, failures;
-    uint32_t vertices, step, serial, zero;
+    uint32_t vertices, serial;
 };
-static_assert(sizeof(CheckPush) == 88);
+static_assert(sizeof(CheckPush) == 80);
 struct Meshes {
     VkDevice device{};
     MeshRegion region;
     Arena arena;
     std::unordered_map<MeshKey, CachedMesh, KeyHash> entries;
     std::unordered_set<MeshKey, KeyHash> rejected;
+    std::unordered_map<uint64_t, Tile> tiles;
+    struct Rest { uint64_t first, last; uint32_t needed; };
+    std::unordered_map<uint64_t, Rest> rests[shadowCascades];
+    struct { uint64_t now, before; } drawn[shadowCascades]{}; // The layer's own last two frames.
     std::vector<Offer> offers;
-    std::vector<Item> batch;
     std::vector<Retired> retired;
-    bool pending{}, fresh{}; // A batch waits for its sizes; its builds are not recorded yet.
-    VkQueryPool sizes{};
+    std::vector<Build> builds;
+    std::vector<VkTransformMatrixKHR> transforms;
+    // One tile at a time gets its better structure: built, measured on the
+    // GPU, then copied into exactly as much memory as it needs.
+    Build upgrade{};
+    Structure loose{};
+    enum { Idle, Scheduled, Measuring } stage{};
+    VkQueryPool size{};
     VkEvent measured{};
     VkPipelineLayout checkLayout{};
-    VkPipeline check{};
+    VkPipeline check{}, bounds{};
+    // One batch of new meshes waits for its boxes. Until then they are captured.
+    std::vector<MeshKey> unbounded;
+    VkEvent boxed{};
+    const int32_t* boxes{};
     VkBuffer failures{};
     VkDeviceMemory failureMemory{};
     VkDeviceAddress failureAddress{};
@@ -200,8 +207,8 @@ struct Meshes {
     Check checks[checkSlots]{};
     uint32_t serial{};
     CheckPush queued{};
-    uint64_t checkFrame{};
-    uint64_t built{}, stale{}, evicted{}, mismatches{}, checksDone{}, triangles{}, structureBytes{}, looseBytes{};
+    uint64_t checkFrame{}, nextMesh{}, triangles{};
+    uint64_t stale{}, evicted{}, mismatches{}, checksDone{}, rebuilt{}, rebuiltTriangles{}, upgraded{};
 } meshes;
 
 VkDeviceSize alignUp(VkDeviceSize n, VkDeviceSize a) { return (n + a - 1) & ~(a - 1); }
@@ -209,29 +216,49 @@ VkDeviceAddress bufferAddress(VkDevice device, VkBuffer buffer) {
     VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
     return vkGetBufferDeviceAddress ? vkGetBufferDeviceAddress(device, &info) : vkGetBufferDeviceAddressKHR(device, &info);
 }
+void retire(Structure& s, uint64_t frame) {
+    if (s.handle) meshes.retired.push_back({frame, s.handle, s.offset, s.bytes});
+    s = {};
+}
 void retire(const CachedMesh& m, uint64_t frame) {
-    meshes.retired.push_back({std::max(frame, m.used), m.handle, m.offset, m.bytes, m.vertices, m.vertexBytes});
+    meshes.retired.push_back({std::max(frame, m.used), {}, m.vertices, m.vertexBytes});
     meshes.triangles -= m.triangles;
-    meshes.structureBytes -= m.bytes;
+}
+// Nothing reclaimed here is free before its retirement: it makes room for later.
+void reclaim(uint64_t frame) {
+    std::erase_if(meshes.tiles, [&](auto& entry) {
+        if (entry.second.seen + 8 >= frame) return false;
+        retire(entry.second, frame);
+        return true;
+    });
+    std::erase_if(meshes.entries, [&](const auto& entry) {
+        if (entry.second.used + 300 >= frame) return false;
+        retire(entry.second, frame);
+        ++meshes.evicted;
+        return true;
+    });
 }
 VkDeviceSize reserve(VkDeviceSize size, uint64_t frame) {
-    if (auto offset = meshes.arena.take(size)) return offset;
-    // Nothing reclaimed here is free before its retirement: this makes room for later meshes.
-    std::vector<std::pair<uint64_t, const MeshKey*>> idle;
-    for (const auto& [key, m] : meshes.entries)
-        if (m.handle && m.used + 120 < frame) idle.push_back({m.used, &key});
-    std::sort(idle.begin(), idle.end());
-    VkDeviceSize reclaimed = 0;
-    for (const auto& r : meshes.retired) reclaimed += r.bytes + r.vertexBytes;
-    for (const auto& [used, key] : idle) {
-        if (reclaimed >= meshes.region.arenaBytes / 8) break;
-        auto it = meshes.entries.find(*key);
-        reclaimed += it->second.bytes + it->second.vertexBytes;
-        retire(it->second, frame);
-        meshes.entries.erase(it);
-        ++meshes.evicted;
+    const auto offset = meshes.arena.take(size);
+    if (!offset) reclaim(frame);
+    return offset;
+}
+bool create(Structure& out, VkDeviceSize size, uint64_t frame) {
+    const auto bytes = alignUp(size, alignment);
+    VkAccelerationStructureCreateInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    info.buffer = meshes.region.buffer;
+    info.offset = reserve(bytes, frame);
+    info.size = bytes;
+    info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (!info.offset) return false;
+    VkAccelerationStructureKHR handle;
+    if (vkCreateAccelerationStructureKHR(meshes.device, &info, nullptr, &handle) != VK_SUCCESS) {
+        meshes.arena.give(info.offset, bytes);
+        return false;
     }
-    return 0;
+    VkAccelerationStructureDeviceAddressInfoKHR ref{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, handle};
+    out = {handle, vkGetAccelerationStructureDeviceAddressKHR(meshes.device, &ref), info.offset, bytes};
+    return true;
 }
 bool createChecks() {
     const auto device = meshes.device;
@@ -240,21 +267,24 @@ bool createChecks() {
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &range;
     if (vkCreatePipelineLayout(device, &layout, nullptr, &meshes.checkLayout) != VK_SUCCESS) return false;
+    auto compile = [&](const auto& code, VkPipeline& pipeline) {
     VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    module.codeSize = sizeof(mesh_check);
-    module.pCode = mesh_check;
+    module.codeSize = sizeof(code);
+    module.pCode = code;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.layout = meshes.checkLayout;
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.pName = "main";
     if (vkCreateShaderModule(device, &module, nullptr, &ci.stage.module) != VK_SUCCESS) return false;
-    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &meshes.check);
+    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
     vkDestroyShaderModule(device, ci.stage.module, nullptr);
-    if (result != VK_SUCCESS) return false;
+    return result == VK_SUCCESS;
+    };
+    if (!compile(mesh_check, meshes.check) || !compile(mesh_bounds, meshes.bounds)) return false;
     VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    b.size = checkSlots * sizeof(uint32_t);
-    b.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    b.size = checkSlots * sizeof(uint32_t) + boxBytes;
+    b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (vkCreateBuffer(device, &b, nullptr, &meshes.failures) != VK_SUCCESS) return false;
     return true;
 }
@@ -276,124 +306,183 @@ bool mapFailures(const VkPhysicalDeviceMemoryProperties& memory) {
                 vkMapMemory(meshes.device, meshes.failureMemory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) return false;
             std::memset(data, 0, checkSlots * sizeof(uint32_t));
             meshes.failed = static_cast<const uint32_t*>(data);
+            meshes.boxes = reinterpret_cast<const int32_t*>(meshes.failed + checkSlots);
             meshes.failureAddress = bufferAddress(meshes.device, meshes.failures);
             return true;
         }
     return false;
 }
-// The copies out of the finished batch, now that their exact sizes are known.
-bool compact(VkCommandBuffer cb, uint64_t frame) {
-    if (!meshes.pending || meshes.fresh || vkGetEventStatus(meshes.device, meshes.measured) != VK_EVENT_SET) return false;
-    const uint32_t count = uint32_t(meshes.batch.size());
-    VkDeviceSize sizes[batchMeshes];
-    if (vkGetQueryPoolResults(meshes.device, meshes.sizes, 0, count, sizeof(sizes), sizes, sizeof(*sizes),
-                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return false;
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto& item = meshes.batch[i];
-        meshes.retired.push_back({frame, item.structure, 0, 0, 0, 0});
-        auto it = meshes.entries.find(item.key);
-        if (it == meshes.entries.end()) continue;
-        auto& m = it->second;
-        const auto bytes = alignUp(sizes[i], alignment);
-        VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-        create.buffer = meshes.region.buffer;
-        create.offset = reserve(bytes, frame);
-        create.size = sizes[i];
-        create.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        if (!create.offset || vkCreateAccelerationStructureKHR(meshes.device, &create, nullptr, &m.handle) != VK_SUCCESS) {
-            if (create.offset) meshes.arena.give(create.offset, bytes);
-            m.handle = {};
-            retire(m, frame);
-            meshes.entries.erase(it);
-            continue;
-        }
-        m.offset = create.offset;
-        m.bytes = bytes;
-        meshes.structureBytes += bytes;
-        VkAccelerationStructureDeviceAddressInfoKHR ref{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, m.handle};
-        m.reference = vkGetAccelerationStructureDeviceAddressKHR(meshes.device, &ref);
-        VkCopyAccelerationStructureInfoKHR copy{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
-        copy.src = item.structure;
-        copy.dst = m.handle;
-        copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-        vkCmdCopyAccelerationStructureKHR(cb, &copy);
-        m.ready = frame;
-        ++meshes.built;
-    }
-    meshes.batch.clear();
-    meshes.pending = false;
-    return true;
+constexpr VkBuildAccelerationStructureFlagsKHR quick = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+constexpr VkBuildAccelerationStructureFlagsKHR thorough = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                                                          VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+VkAccelerationStructureBuildGeometryInfoKHR describe(const Build& b, VkBuildAccelerationStructureFlagsKHR flags, VkDeviceSize scratch) {
+    VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    info.flags = flags;
+    info.geometryCount = uint32_t(b.geometries.size());
+    info.pGeometries = b.geometries.data();
+    info.dstAccelerationStructure = b.target;
+    info.scratchData.deviceAddress = alignUp(meshes.region.address + meshes.region.scratch, meshes.region.scratchAlignment) + scratch;
+    return info;
 }
-void startBatch(VkCommandBuffer cb, uint64_t frame) {
-    if (meshes.pending || meshes.offers.empty()) return;
-    // The transient structures are gone once their copies have run. Commands of
-    // this submission order wait for them in the caller's build barrier.
-    VkDeviceSize storage = 0, scratch = 0;
+VkDeviceSize scratchRoom() { return meshes.region.scratchBytes - (meshes.region.scratchAlignment - 1); }
+// Reference the tile's meshes, each with its own transform into the tile's space.
+uint32_t fill(Build& b, const std::vector<uint32_t>& members, const std::vector<Placement>& placements, const Affine& light) {
     uint32_t triangles = 0;
-    const auto scratchBase = alignUp(meshes.region.address + meshes.region.scratch, meshes.region.scratchAlignment);
-    for (const auto& offer : meshes.offers) {
-        if (meshes.batch.size() == batchMeshes) break;
-        if (triangles + offer.triangles > batchTriangles || meshes.entries.contains(offer.key)) continue;
-        Item item{offer.key};
-        const VkDeviceSize step = offer.key.cutout ? 32 : 16, bytes = 3 * offer.triangles * step;
-        item.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-        item.geometry.flags = offer.key.cutout ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
-        auto& data = item.geometry.geometry.triangles;
+    b.geometries.reserve(members.size());
+    b.ranges.reserve(members.size());
+    for (auto index : members) {
+        const auto& p = placements[index];
+        Affine world;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j) world.m[i][j] = p.world[4 * j + i];
+        const auto placed = compose(compose(light, world), p.fromClip);
+        VkTransformMatrixKHR t;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j) t.matrix[i][j] = float(placed.m[i][j]);
+        VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        auto& data = g.geometry.triangles;
         data = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
         data.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-        data.vertexStride = step;
-        data.maxVertex = 3 * offer.triangles - 1;
-        data.vertexData.deviceAddress = meshes.region.address + offer.vertices;
+        data.vertexData.deviceAddress = meshes.region.address + p.vertices;
+        data.vertexStride = triangleBytes / 3;
+        data.maxVertex = 3 * p.triangles - 1;
         data.indexType = VK_INDEX_TYPE_NONE_KHR;
-        item.info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        item.info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-        item.info.geometryCount = 1;
-        item.info.pGeometries = &item.geometry;
-        item.range.primitiveCount = offer.triangles;
-        VkAccelerationStructureBuildSizesInfoKHR need{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-        vkGetAccelerationStructureBuildSizesKHR(meshes.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &item.info,
-                                                &offer.triangles, &need);
-        const auto room = alignUp(need.accelerationStructureSize, alignment);
-        const auto work = alignUp(need.buildScratchSize, meshes.region.scratchAlignment);
-        if (storage + room > meshes.region.transientBytes ||
-            scratch + work > meshes.region.scratchBytes - (meshes.region.scratchAlignment - 1)) continue;
-        const auto vertices = reserve(alignUp(bytes, alignment), frame);
-        if (!vertices) break;
-        VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-        create.buffer = meshes.region.buffer;
-        create.offset = meshes.region.transient + storage;
-        create.size = need.accelerationStructureSize;
-        create.type = item.info.type;
-        if (vkCreateAccelerationStructureKHR(meshes.device, &create, nullptr, &item.structure) != VK_SUCCESS) {
-            meshes.arena.give(vertices, alignUp(bytes, alignment));
-            break;
+        data.transformData.deviceAddress = meshes.region.address + meshes.region.transforms + meshes.transforms.size() * sizeof(t);
+        meshes.transforms.push_back(t);
+        b.geometries.push_back(g);
+        b.ranges.push_back({p.triangles, 0, 0, 0});
+        triangles += p.triangles;
+    }
+    return triangles;
+}
+VkAccelerationStructureBuildSizesInfoKHR sizesOf(const Build& b, VkBuildAccelerationStructureFlagsKHR flags) {
+    std::vector<uint32_t> counts;
+    counts.reserve(b.ranges.size());
+    for (const auto& r : b.ranges) counts.push_back(r.primitiveCount);
+    const auto info = describe(b, flags, 0);
+    VkAccelerationStructureBuildSizesInfoKHR need{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    vkGetAccelerationStructureBuildSizesKHR(meshes.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, counts.data(), &need);
+    return need;
+}
+void rollBack(const Build& b) { meshes.transforms.resize(meshes.transforms.size() - b.ranges.size()); }
+void scheduleUpgrade(uint64_t id, const Tile& tile, uint64_t frame, const std::vector<Placement>& placements,
+                     const Affine& light, const Affine& toWorld) {
+    uint32_t triangles = 0;
+    for (auto i : tile.members) triangles += placements[i].triangles;
+    if (triangles > maxTriangles || meshes.transforms.size() + tile.members.size() > maxPlacements) return;
+    Build b{id, tile.now, {}, {}, {}, {}, toWorld};
+    fill(b, tile.members, placements, light);
+    const auto need = sizesOf(b, thorough);
+    // The spare room belongs to tiles that have no structure at all.
+    if (need.buildScratchSize > scratchRoom() || meshes.arena.free < meshes.region.arenaBytes / 4 ||
+        !create(meshes.loose, need.accelerationStructureSize, frame)) return rollBack(b);
+    b.target = meshes.loose.handle;
+    b.work = need.buildScratchSize;
+    meshes.upgrade = std::move(b);
+    meshes.stage = Meshes::Scheduled;
+}
+void finishUpgrade(VkCommandBuffer cb, uint64_t frame) {
+    if (meshes.stage != Meshes::Measuring || vkGetEventStatus(meshes.device, meshes.measured) != VK_EVENT_SET) return;
+    VkDeviceSize size;
+    if (vkGetQueryPoolResults(meshes.device, meshes.size, 0, 1, sizeof(size), &size, sizeof(size), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    const auto it = meshes.tiles.find(meshes.upgrade.tile);
+    Structure compact;
+    if (it != meshes.tiles.end() && it->second.built == meshes.upgrade.contents && !it->second.optimized && create(compact, size, frame)) {
+        VkCopyAccelerationStructureInfoKHR copy{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+        copy.src = meshes.loose.handle;
+        copy.dst = compact.handle;
+        copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+        vkCmdCopyAccelerationStructureKHR(cb, &copy);
+        // This frame's instances still name the old structure.
+        auto& tile = it->second;
+        retire(tile, frame);
+        static_cast<Structure&>(tile) = compact;
+        tile.toWorld = meshes.upgrade.toWorld;
+        tile.optimized = true;
+        ++meshes.upgraded;
+    }
+    retire(meshes.loose, frame);
+    meshes.upgrade = {};
+    meshes.stage = Meshes::Idle;
+}
+void readBoxes() {
+    if (meshes.unbounded.empty() || vkGetEventStatus(meshes.device, meshes.boxed) != VK_EVENT_SET) return;
+    for (size_t i = 0; i < meshes.unbounded.size(); ++i) {
+        const auto it = meshes.entries.find(meshes.unbounded[i]);
+        if (it == meshes.entries.end()) continue;
+        auto& m = it->second;
+        m.bounded = true;
+        for (int k = 0; k < 3; ++k) {
+            float end[2];
+            for (int e = 0; e < 2; ++e) {
+                auto bits = meshes.boxes[6 * i + 3 * e + k];
+                bits ^= (bits >> 31) & 0x7fffffff;
+                std::memcpy(&end[e], &bits, sizeof(bits));
+            }
+            m.center[k] = 0.5f * (end[0] + end[1]);
+            m.extent[k] = 0.5f * (end[1] - end[0]);
+            m.bounded = m.bounded && std::isfinite(m.center[k]) && m.extent[k] >= 0;
         }
-        item.info.dstAccelerationStructure = item.structure;
-        item.info.scratchData.deviceAddress = scratchBase + scratch;
-        storage += room;
-        scratch += work;
-        triangles += offer.triangles;
-        const VkBufferCopy copy{offer.vertices, vertices, bytes};
-        vkCmdCopyBuffer(cb, meshes.region.buffer, meshes.region.buffer, 1, &copy);
+    }
+    meshes.unbounded.clear();
+}
+void copyOffers(VkCommandBuffer cb, uint64_t frame) {
+    std::vector<VkBufferCopy> copies;
+    std::vector<BoxPush> boxes;
+    uint32_t copied = 0;
+    for (const auto& offer : meshes.offers) {
+        if (copies.size() == batchMeshes) break;
+        if (copied + offer.triangles > copiedTriangles || meshes.entries.contains(offer.key)) continue;
+        const auto bytes = offer.triangles * triangleBytes;
         CachedMesh m;
-        m.vertices = vertices;
         m.vertexBytes = alignUp(bytes, alignment);
+        m.vertices = reserve(m.vertexBytes, frame);
+        if (!m.vertices) break;
+        m.id = ++meshes.nextMesh;
         m.captured = m.used = frame;
         m.triangles = offer.triangles;
         m.fromClip = offer.fromClip;
+        boxes.push_back({meshes.region.address + m.vertices, meshes.region.address + meshes.region.boxes + copies.size() * 24,
+                         3 * offer.triangles, 0});
+        copies.push_back({offer.vertices, m.vertices, bytes});
+        copied += m.triangles;
         meshes.triangles += m.triangles;
-        meshes.looseBytes += need.accelerationStructureSize;
         meshes.entries.emplace(offer.key, m);
-        meshes.batch.push_back(item);
+        meshes.unbounded.push_back(offer.key);
     }
-    meshes.pending = meshes.fresh = !meshes.batch.empty();
+    meshes.offers.clear();
+    if (copies.empty()) return;
+    auto wait = [cb](VkPipelineStageFlags from, VkAccessFlags writes, VkPipelineStageFlags to, VkAccessFlags reads) {
+        const VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, reads};
+        vkCmdPipelineBarrier(cb, from, to, 0, 1, &b, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT, compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    std::vector<int32_t> empty(6 * copies.size());
+    for (size_t i = 0; i < empty.size(); ++i) empty[i] = i % 6 < 3 ? INT32_MAX : INT32_MIN;
+    const auto bytes = empty.size() * sizeof(empty[0]);
+    vkCmdCopyBuffer(cb, meshes.region.buffer, meshes.region.buffer, uint32_t(copies.size()), copies.data());
+    vkCmdUpdateBuffer(cb, meshes.region.buffer, meshes.region.boxes, bytes, empty.data());
+    wait(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, meshes.bounds);
+    for (const auto& box : boxes) {
+        vkCmdPushConstants(cb, meshes.checkLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(box), &box);
+        vkCmdDispatch(cb, (box.vertices + 63) / 64, 1, 1);
+    }
+    wait(compute, VK_ACCESS_SHADER_WRITE_BIT, transfer, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy result{meshes.region.boxes, checkSlots * sizeof(uint32_t), bytes};
+    vkCmdCopyBuffer(cb, meshes.region.buffer, meshes.failures, 1, &result);
+    wait(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkResetEvent(meshes.device, meshes.boxed);
+    vkCmdSetEvent(cb, meshes.boxed, transfer);
 }
 } // namespace
 
 VkDeviceSize meshCacheBytes(VkDeviceSize heap, bool shared) {
-    // About 200 bytes per triangle: 220,000 in a village, 430,000 in the largest crowd scene.
-    const auto bytes = std::min<VkDeviceSize>(160ull << 20, heap / (shared ? 512 : 96)) & ~(alignment - 1);
-    return bytes < (16ull << 20) ? 0 : bytes;
+    const auto bytes = std::min<VkDeviceSize>(320ull << 20, heap / (shared ? 512 : 72)) & ~(alignment - 1);
+    return bytes < (24ull << 20) ? 0 : bytes;
 }
 void configureMeshes(VkDevice device, VkPhysicalDevice physical, const MeshRegion& region) {
     destroyMeshes();
@@ -405,44 +494,90 @@ void configureMeshes(VkDevice device, VkPhysicalDevice physical, const MeshRegio
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
     VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     q.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
-    q.queryCount = batchMeshes;
+    q.queryCount = 1;
     VkEventCreateInfo event{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-    if (vkCreateQueryPool(device, &q, nullptr, &meshes.sizes) != VK_SUCCESS ||
-        vkCreateEvent(device, &event, nullptr, &meshes.measured) != VK_SUCCESS || !createChecks() || !mapFailures(memory)) {
+    if (vkCreateQueryPool(device, &q, nullptr, &meshes.size) != VK_SUCCESS ||
+        vkCreateEvent(device, &event, nullptr, &meshes.measured) != VK_SUCCESS ||
+        vkCreateEvent(device, &event, nullptr, &meshes.boxed) != VK_SUCCESS || !createChecks() || !mapFailures(memory)) {
         std::fprintf(stderr, "[SOTR] shadow mesh cache unavailable\n");
         destroyMeshes();
     }
 }
 CachedMesh* findMesh(const RigidDraw& draw, uint64_t frame) {
-    if (!meshes.device) return nullptr;
     auto it = meshes.entries.find(draw.key);
     if (it == meshes.entries.end()) return nullptr;
     auto& m = it->second;
     if (draw.written >= m.captured || m.captured - draw.written < settled) {
-        // A batch still owns the entry until its copy; the copy then finds nothing.
         retire(m, frame);
         meshes.entries.erase(it);
         ++meshes.stale;
         return nullptr;
     }
     m.used = std::max(m.used, frame);
-    return m.handle && m.ready < frame ? &m : nullptr;
+    return m.bounded ? &m : nullptr;
 }
-void offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
-    if (!meshes.device || meshes.pending || meshes.offers.size() >= 4 * batchMeshes || triangles > batchTriangles ||
-        draw.written >= frame || frame - draw.written < settled ||
-        meshes.entries.contains(draw.key) || meshes.rejected.contains(draw.key)) return;
+bool place(const CachedMesh& mesh, const std::array<float, 16>& world, const LightView& view, uint32_t layer, Placement& out) {
+    uint64_t words[8], h = mesh.id * 0x9e3779b97f4a7c15u;
+    std::memcpy(words, world.data(), sizeof(words));
+    for (auto w : words) {
+        h = (h ^ w) * 0x9e3779b97f4a7c15u;
+        h ^= h >> 32;
+    }
+    // The box in the light's axes, in units of this cascade's half width.
+    Affine placed;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 4; ++j) placed.m[i][j] = world[4 * j + i];
+    placed = compose(placed, mesh.fromClip);
+    double at[2], reach[2];
+    for (int k = 0; k < 2; ++k) {
+        at[k] = reach[k] = 0;
+        for (int j = 0; j < 4; ++j) {
+            const double m = view.light[0][k] * placed.m[0][j] + view.light[1][k] * placed.m[1][j] + view.light[2][k] * placed.m[2][j];
+            at[k] += j < 3 ? m * mesh.center[j] : m;
+            if (j < 3) reach[k] += std::abs(m) * mesh.extent[j];
+        }
+        const double camera = view.light[3][k] - view.light[0][k] * view.camera[0] - view.light[1][k] * view.camera[1] -
+                              view.light[2][k] * view.camera[2];
+        if (std::abs(at[k] + camera) - reach[k] > 4) return false; // As in the capture shader.
+    }
+    // Tiles are fixed in the world, so the moving camera does not reshuffle
+    // them. They are as wide as the cascade, and wider for larger meshes: one
+    // huge mesh would ruin the structure of the small ones around it.
+    const double size = std::max({reach[0], reach[1], 1.0});
+    const int level = std::min(15, int(std::ceil(std::log2(size))));
+    uint64_t tile = uint64_t(layer + 1) << 4 | uint64_t(level);
+    for (int k = 0; k < 2; ++k)
+        tile = tile << 28 | (uint64_t(int64_t(std::floor(std::ldexp(at[k], -level - 1)))) & 0xfffffff);
+    out = {h, tile, mesh.vertices, mesh.triangles, world, mesh.fromClip};
+    return true;
+}
+bool atRest(const Placement& p, uint32_t layer, uint64_t frame) {
+    auto& drawn = meshes.drawn[layer];
+    if (drawn.now != frame) drawn = {frame, drawn.now};
+    const auto [it, added] = meshes.rests[layer].try_emplace(p.identity, Meshes::Rest{frame, frame, shortestRest});
+    auto& rest = it->second;
+    if (rest.last < drawn.before) {
+        rest.first = frame;
+        rest.needed = std::min(2 * rest.needed, longestRest);
+    }
+    rest.last = frame;
+    return rest.first + rest.needed <= frame;
+}
+bool offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
+    if (!meshes.device || !meshes.unbounded.empty() || triangles > maxTriangles || draw.written >= frame || frame - draw.written < settled ||
+        meshes.entries.contains(draw.key) || meshes.rejected.contains(draw.key)) return false;
     Offer offer{draw.key, {}, vertices, triangles};
-    if (invert(draw.toClip.front(), offer.fromClip)) meshes.offers.push_back(offer);
+    if (!invert(draw.toClip.front(), offer.fromClip)) return false;
+    meshes.offers.push_back(offer);
+    return true;
 }
 bool wantsCheck(const CachedMesh& m, uint64_t frame) {
     return meshes.checkFrame < frame && (!m.checked || m.checked + recheck < frame);
 }
-void checkMesh(const MeshKey& key, const CachedMesh& m, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame) {
-    const_cast<CachedMesh&>(m).checked = frame;
-    meshes.checkFrame = frame;
+void checkMesh(const MeshKey& key, CachedMesh& m, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame) {
+    meshes.checkFrame = m.checked = frame;
     if (!++meshes.serial) ++meshes.serial;
-    meshes.checks[meshes.serial % checkSlots] = {key, m.captured};
+    meshes.checks[meshes.serial % checkSlots] = {key, m.id};
     auto& p = meshes.queued;
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 4; ++j) p.row[i][j] = float(toFresh.m[i][j]);
@@ -450,8 +585,75 @@ void checkMesh(const MeshKey& key, const CachedMesh& m, const Affine& toFresh, V
     p.fresh = meshes.region.address + fresh;
     p.failures = meshes.failureAddress;
     p.vertices = 3 * m.triangles;
-    p.step = key.cutout ? 2 : 1;
     p.serial = meshes.serial;
+}
+bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const std::vector<Placement>& placements,
+                 std::vector<VkAccelerationStructureInstanceKHR>& instances) {
+    if (placements.empty()) return true;
+    static constexpr float identity[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    Affine light, toWorld;
+    if (!objectToClip(view.light, view.camera, identity, light) || !invert(light, toWorld)) return false;
+    std::vector<uint64_t> touched;
+    for (uint32_t i = 0; i < placements.size(); ++i) {
+        const auto id = placements[i].tile;
+        auto& tile = meshes.tiles[id];
+        if (tile.seen != frame) {
+            tile.seen = frame;
+            tile.layer = layer;
+            tile.now = {};
+            tile.members.clear();
+            touched.push_back(id);
+        }
+        tile.now.sum += placements[i].identity;
+        ++tile.now.count;
+        tile.members.push_back(i);
+    }
+    if (touched.size() > maxTiles) return false;
+    bool complete = true;
+    for (auto id : touched) {
+        auto& tile = meshes.tiles[id];
+        if (!tile.handle || !(tile.built == tile.now)) {
+            if (meshes.transforms.size() + tile.members.size() > maxPlacements) {
+                complete = false;
+                continue;
+            }
+            Build b{id, tile.now, {}, {}, {}, {}, toWorld};
+            const auto triangles = fill(b, tile.members, placements, light);
+            const auto need = sizesOf(b, quick);
+            // Refill in place when it fits. Some slack absorbs small changes.
+            if (tile.optimized || tile.bytes < need.accelerationStructureSize) {
+                Structure larger;
+                if (need.buildScratchSize > scratchRoom() || !create(larger, need.accelerationStructureSize * 9 / 8, frame)) {
+                    rollBack(b);
+                    complete = false;
+                    continue;
+                }
+                retire(tile, frame);
+                static_cast<Structure&>(tile) = larger;
+                tile.optimized = false;
+            }
+            b.target = tile.handle;
+            b.work = need.buildScratchSize;
+            tile.built = {}; // Until the build is recorded.
+            tile.changed = frame;
+            tile.toWorld = toWorld;
+            meshes.builds.push_back(std::move(b));
+            meshes.rebuiltTriangles += triangles;
+        } else if (meshes.stage == Meshes::Idle && !tile.optimized && tile.changed + steady < frame)
+            scheduleUpgrade(id, tile, frame, placements, light, toWorld);
+        auto toClip = compose(light, tile.toWorld);
+        toClip.m[2][3] += 8.0 * layer;
+        VkAccelerationStructureInstanceKHR instance{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j) instance.transform.matrix[i][j] = float(toClip.m[i][j]);
+        instance.instanceCustomIndex = layer;
+        instance.mask = 1u << layer;
+        // Facing is decided in the structure's own space.
+        instance.flags = mirrored(toClip) ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0;
+        instance.accelerationStructureReference = tile.reference;
+        instances.push_back(instance);
+    }
+    return complete;
 }
 void copyMeshes(VkCommandBuffer cb, uint64_t frame) {
     if (!meshes.device) return;
@@ -459,20 +661,19 @@ void copyMeshes(VkCommandBuffer cb, uint64_t frame) {
         if (r.frame + retirement > frame) return false;
         if (r.handle) vkDestroyAccelerationStructureKHR(meshes.device, r.handle, nullptr);
         meshes.arena.give(r.offset, r.bytes);
-        meshes.arena.give(r.vertices, r.vertexBytes);
         return true;
     });
     for (uint32_t i = 0; i < checkSlots; ++i) {
         const auto serial = __atomic_load_n(&meshes.failed[i], __ATOMIC_RELAXED);
         auto& check = meshes.checks[i];
         // Slot i holds the newest check with this remainder; an older failure is already handled.
-        if (!serial || !check.captured || meshes.serial - serial >= checkSlots) continue;
-        if (auto it = meshes.entries.find(check.key); it != meshes.entries.end() && it->second.captured == check.captured) {
+        if (!serial || !check.id || meshes.serial - serial >= checkSlots) continue;
+        if (auto it = meshes.entries.find(check.key); it != meshes.entries.end() && it->second.id == check.id) {
             retire(it->second, frame);
             meshes.entries.erase(it);
         }
         meshes.rejected.insert(check.key);
-        check.captured = 0;
+        check.id = 0;
         if (++meshes.mismatches <= 8)
             std::fprintf(stderr, "[SOTR] shadow mesh cache: %u indices of shader %016lx changed, no longer cached\n",
                          check.key.count, check.key.shader);
@@ -486,57 +687,100 @@ void copyMeshes(VkCommandBuffer cb, uint64_t frame) {
         const VkMemoryBarrier result{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &result, 0, nullptr, 0, nullptr);
     }
-    // The next batch reuses the storage that these copies still read.
-    if (!compact(cb, frame)) startBatch(cb, frame);
-    meshes.offers.clear();
+    finishUpgrade(cb, frame);
+    readBoxes();
+    copyOffers(cb, frame);
+    constexpr size_t chunk = 65536 / sizeof(VkTransformMatrixKHR);
+    for (size_t i = 0; i < meshes.transforms.size(); i += chunk)
+        vkCmdUpdateBuffer(cb, meshes.region.buffer, meshes.region.transforms + i * sizeof(VkTransformMatrixKHR),
+                          std::min(chunk, meshes.transforms.size() - i) * sizeof(VkTransformMatrixKHR), &meshes.transforms[i]);
+    if (meshes.transforms.empty()) return;
+    const VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                         0, 1, &ready, 0, nullptr, 0, nullptr);
 }
 void buildMeshes(VkCommandBuffer cb) {
-    if (!meshes.fresh) return;
-    VkAccelerationStructureBuildGeometryInfoKHR infos[batchMeshes];
-    const VkAccelerationStructureBuildRangeInfoKHR* ranges[batchMeshes];
-    for (size_t i = 0; i < meshes.batch.size(); ++i) {
-        auto& item = meshes.batch[i];
-        item.info.pGeometries = &item.geometry; // The vector may have moved it.
-        infos[i] = item.info;
-        ranges[i] = &item.range;
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos;
+    std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> ranges;
+    VkDeviceSize scratch = 0;
+    auto flush = [&] {
+        if (!infos.empty()) vkCmdBuildAccelerationStructuresKHR(cb, uint32_t(infos.size()), infos.data(), ranges.data());
+        infos.clear();
+        ranges.clear();
+        scratch = 0;
+    };
+    auto add = [&](const Build& b, VkBuildAccelerationStructureFlagsKHR flags) {
+        if (scratch + b.work > scratchRoom()) {
+            flush();
+            constexpr auto stage = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            constexpr auto access = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            const VkMemoryBarrier reuse{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, access, access};
+            vkCmdPipelineBarrier(cb, stage, stage, 0, 1, &reuse, 0, nullptr, 0, nullptr);
+        }
+        infos.push_back(describe(b, flags, scratch));
+        ranges.push_back(b.ranges.data());
+        scratch += alignUp(b.work, meshes.region.scratchAlignment);
+    };
+    for (const auto& b : meshes.builds) {
+        add(b, quick);
+        if (auto it = meshes.tiles.find(b.tile); it != meshes.tiles.end()) it->second.built = b.contents;
+        ++meshes.rebuilt;
     }
-    vkCmdBuildAccelerationStructuresKHR(cb, uint32_t(meshes.batch.size()), infos, ranges);
+    if (meshes.stage == Meshes::Scheduled) add(meshes.upgrade, thorough);
+    flush();
+    meshes.builds.clear();
+    meshes.transforms.clear();
 }
 void measureMeshes(VkCommandBuffer cb) {
-    if (!meshes.fresh) return;
-    VkAccelerationStructureKHR handles[batchMeshes];
-    const uint32_t count = uint32_t(meshes.batch.size());
-    for (uint32_t i = 0; i < count; ++i) handles[i] = meshes.batch[i].structure;
+    if (meshes.stage != Meshes::Scheduled) return;
     vkResetEvent(meshes.device, meshes.measured);
-    vkCmdResetQueryPool(cb, meshes.sizes, 0, count);
-    vkCmdWriteAccelerationStructuresPropertiesKHR(cb, count, handles, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-                                                  meshes.sizes, 0);
+    vkCmdResetQueryPool(cb, meshes.size, 0, 1);
+    vkCmdWriteAccelerationStructuresPropertiesKHR(cb, 1, &meshes.loose.handle, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                                                  meshes.size, 0);
     vkCmdSetEvent(cb, meshes.measured, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    meshes.fresh = false;
+    meshes.stage = Meshes::Measuring;
 }
-void dropOffers() {
+void resetMeshes() {
+    if (const auto frame = casterFrame(); frame % 128 == 0)
+        for (auto& rests : meshes.rests)
+            std::erase_if(rests, [&](const auto& entry) { return entry.second.last + longestRest < frame; });
     meshes.offers.clear();
+    meshes.builds.clear();
+    meshes.transforms.clear();
     meshes.queued.vertices = 0;
+    if (meshes.stage == Meshes::Scheduled) {
+        retire(meshes.loose, casterFrame());
+        meshes.upgrade = {};
+        meshes.stage = Meshes::Idle;
+    }
 }
 void reportMeshes(uint64_t frame) {
     if (!meshes.device) return;
-    std::fprintf(stderr, "[SOTR] shadow mesh cache frame %lu: %zu meshes, %lu triangles, %.1f MiB structures, %.1f of %.1f MiB used; "
-                         "%lu built (%.1f MiB before compaction), %lu stale, %lu evicted, %lu checks, %lu mismatches\n",
-                 frame, meshes.entries.size(), meshes.triangles, double(meshes.structureBytes) / (1 << 20),
+    size_t fast = 0;
+    VkDeviceSize structures = 0;
+    for (const auto& [id, t] : meshes.tiles) {
+        fast += t.optimized;
+        structures += t.bytes;
+    }
+    std::fprintf(stderr, "[SOTR] shadow mesh cache frame %lu: %zu meshes, %lu triangles; %zu tiles (%zu optimized), %.1f MiB structures; "
+                         "%.1f of %.1f MiB used; %lu tiles rebuilt (%lu triangles), %lu optimized, %lu stale, %lu evicted, %lu checks, %lu mismatches\n",
+                 frame, meshes.entries.size(), meshes.triangles, meshes.tiles.size(), fast, double(structures) / (1 << 20),
                  double(meshes.region.arenaBytes - meshes.arena.free) / (1 << 20), double(meshes.region.arenaBytes) / (1 << 20),
-                 meshes.built, double(meshes.looseBytes) / (1 << 20), meshes.stale, meshes.evicted, meshes.checksDone, meshes.mismatches);
+                 meshes.rebuilt, meshes.rebuiltTriangles, meshes.upgraded, meshes.stale, meshes.evicted, meshes.checksDone, meshes.mismatches);
 }
 void destroyMeshes() {
     const auto device = meshes.device;
     if (!device) return;
-    for (const auto& [key, m] : meshes.entries)
-        if (m.handle) vkDestroyAccelerationStructureKHR(device, m.handle, nullptr);
+    for (const auto& [id, t] : meshes.tiles)
+        if (t.handle) vkDestroyAccelerationStructureKHR(device, t.handle, nullptr);
     for (const auto& r : meshes.retired)
         if (r.handle) vkDestroyAccelerationStructureKHR(device, r.handle, nullptr);
-    for (const auto& item : meshes.batch) vkDestroyAccelerationStructureKHR(device, item.structure, nullptr);
-    if (meshes.sizes) vkDestroyQueryPool(device, meshes.sizes, nullptr);
+    if (meshes.loose.handle) vkDestroyAccelerationStructureKHR(device, meshes.loose.handle, nullptr);
+    if (meshes.size) vkDestroyQueryPool(device, meshes.size, nullptr);
     if (meshes.measured) vkDestroyEvent(device, meshes.measured, nullptr);
+    if (meshes.boxed) vkDestroyEvent(device, meshes.boxed, nullptr);
     if (meshes.check) vkDestroyPipeline(device, meshes.check, nullptr);
+    if (meshes.bounds) vkDestroyPipeline(device, meshes.bounds, nullptr);
     if (meshes.checkLayout) vkDestroyPipelineLayout(device, meshes.checkLayout, nullptr);
     if (meshes.failures) vkDestroyBuffer(device, meshes.failures, nullptr);
     if (meshes.failureMemory) vkFreeMemory(device, meshes.failureMemory, nullptr);

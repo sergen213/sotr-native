@@ -71,7 +71,7 @@ vec2 blocker(vec3 origin, vec3 direction) {
 #ifdef CUTOUTS
         // Directional ShadowLib c25.x adds three mip levels on High, zero on Ultra.
         else if (geom == cascade + 4u &&
-                 covered(geom, rayQueryGetIntersectionInstanceIdEXT(ray, false), rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
+                 covered(geom, rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
                          rayQueryGetIntersectionBarycentricsEXT(ray, false), mipFraction, rays == 1 ? 3.0 : 0.0))
             rayQueryConfirmIntersectionEXT(ray);
 #endif

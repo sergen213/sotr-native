@@ -123,16 +123,23 @@ std::vector<uint32_t> captureGeometry(const Interface& io, uint32_t pushOffset) 
     const auto uvec4 = declare(SpvOpTypeVector, {u32, 4}), ivec4 = declare(SpvOpTypeVector, {i32, 4});
     uint32_t number[7];
     for (uint32_t i = 0; i < std::size(number); ++i) number[i] = constant(u32, i);
+    const auto bvec4 = declare(SpvOpTypeVector, {boolean, 4});
+    auto splat = [&](uint32_t bits) {
+        const auto x = constant(f32, bits), id = bound++;
+        emit(types, SpvOpConstantComposite, {vec4, id, x, x, x, x});
+        return id;
+    };
+    const auto limit = splat(0x40800000), minus = splat(0xc0800000), inactive = splat(0x7fc00000);
     const auto rows = declare(SpvOpTypeRuntimeArray, {vec4}), buffer = declare(SpvOpTypeStruct, {rows});
     const auto address = declare(SpvOpTypePointer, {SpvStorageClassPhysicalStorageBuffer, buffer});
     const auto row = declare(SpvOpTypePointer, {SpvStorageClassPhysicalStorageBuffer, vec4});
     emit(marks, SpvOpDecorate, {rows, SpvDecorationArrayStride, 16});
     emit(marks, SpvOpDecorate, {buffer, SpvDecorationBlock});
     emit(marks, SpvOpMemberDecorate, {buffer, 0, SpvDecorationOffset, 0});
-    const auto block = declare(SpvOpTypeStruct, {address, u32, u32});
+    const auto block = declare(SpvOpTypeStruct, {address, u32, u32, u32});
     emit(marks, SpvOpDecorate, {block, SpvDecorationBlock});
     const uint32_t offsets[] = {offsetof(CapturePush, address), offsetof(CapturePush, perInstance),
-                                offsetof(CapturePush, firstInstance)};
+                                offsetof(CapturePush, firstInstance), offsetof(CapturePush, whole)};
     for (uint32_t i = 0; i < std::size(offsets); ++i)
         emit(marks, SpvOpMemberDecorate, {block, i, SpvDecorationOffset, pushOffset + offsets[i]});
     const auto push = variable(block, SpvStorageClassPushConstant);
@@ -203,9 +210,23 @@ std::vector<uint32_t> captureGeometry(const Interface& io, uint32_t pushOffset) 
         const auto pointer = value(SpvOpAccessChain, row, {target, number[0], index});
         emit(body, SpvOpStore, {pointer, data, SpvMemoryAccessAlignedMask, 16});
     };
+    // The cascade spans -1 to 1. Lamp rays never leave it and sun rays lean by
+    // 0.7 degrees at most, so nothing beyond 4 can be hit. A few such triangles
+    // stretch the whole structure until its sort cannot tell near ones apart.
+    uint32_t corners[3], above = 0, below = 0;
     for (uint32_t i = 0; i < 3; ++i) {
-        write(uv ? 2 * i : i, position ? value(SpvOpLoad, vec4, {value(SpvOpAccessChain, inVec4, {position, number[i]})})
-                                       : loadPosition(i));
+        corners[i] = position ? value(SpvOpLoad, vec4, {value(SpvOpAccessChain, inVec4, {position, number[i]})}) : loadPosition(i);
+        const auto more = value(SpvOpFOrdGreaterThan, bvec4, {corners[i], limit}), less = value(SpvOpFOrdLessThan, bvec4, {corners[i], minus});
+        above = above ? value(SpvOpLogicalAnd, bvec4, {above, more}) : more;
+        below = below ? value(SpvOpLogicalAnd, bvec4, {below, less}) : less;
+    }
+    const auto outside = value(SpvOpLogicalOr, bvec4, {above, below});
+    const auto beyond = value(SpvOpLogicalOr, boolean, {value(SpvOpCompositeExtract, boolean, {outside, 0}),
+                                                        value(SpvOpCompositeExtract, boolean, {outside, 1})});
+    const auto partial = value(SpvOpIEqual, boolean, {pushed(3), number[0]});
+    corners[0] = value(SpvOpSelect, vec4, {value(SpvOpLogicalAnd, boolean, {beyond, partial}), inactive, corners[0]});
+    for (uint32_t i = 0; i < 3; ++i) {
+        write(uv ? 2 * i : i, corners[i]);
         if (uv) write(2 * i + 1, value(SpvOpLoad, vec4, {value(SpvOpAccessChain, inVec4, {uv, number[i]})}));
     }
     emit(body, SpvOpBranch, {raster});
@@ -478,10 +499,9 @@ RigidShader rigidShader(Words code) {
             const RigidShader::Slot slot{sets[inst[2]], bindings[inst[2]]};
             if (name == "cb_vs0" && !slot.set) result.world = slot.binding;
             else if (name == "cb_vs2" && !slot.set) result.view = slot.binding;
-            else if (name == "cb_vs3") result.scale = slot;
             else if (name.size() == 10 && name.starts_with("vertex") && name.ends_with("_vs") && name[6] >= '0' && name[6] <= '2')
                 result.vertices[name[6] - '0'] = slot;
-            else return {};
+            else if (name != "cb_vs3") return {}; // Texture coordinate scales.
             blocks[inst[2]] = name == "cb_vs0" ? 0 : name == "cb_vs2" ? 2 : 3;
         } else if (const auto block = inst.size() > 3 && (op == SpvOpAccessChain || op == SpvOpInBoundsAccessChain || op == SpvOpLoad)
                        ? blocks.find(inst[3]) : blocks.end(); block != blocks.end()) {

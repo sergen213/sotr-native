@@ -103,7 +103,7 @@ float contact(vec3 origin, vec3 direction, float start, float stop) {
 #ifdef CUTOUTS
         uint geometry = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false);
         if (geometry == cascade + 4u &&
-                 covered(geometry, rayQueryGetIntersectionInstanceIdEXT(ray, false), rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
+                 covered(geometry, rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
                          rayQueryGetIntersectionBarycentricsEXT(ray, false), mipFraction, 0.0))
             rayQueryConfirmIntersectionEXT(ray);
 #endif
