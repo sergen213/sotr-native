@@ -75,8 +75,19 @@ bool regression() {
             if (upscaler() != 1 || !selected(Generation)) return false;
             select(Upscaling, 0, savedScale());
             if (upscaler() || selected(Generation)) return false;
+            if (selected(AdaptiveRays) || selected(Diagnostics)) return false;
+            select(AdaptiveRays, 1, savedScale());
+            select(Diagnostics, 1, savedScale());
             select(Generation, 1, savedScale());
             return upscaler() == 1 && selected(Generation) && shadowQuality() == 3 && selected(Cortao);
+        }) &&
+        session("unsupported ray tracing", [] {
+            configureGraphics(true, true, false, true, true, true);
+            return !shadowQuality() && !selected(AdaptiveRays) && selected(Diagnostics);
+        }) &&
+        session("restored performance options", [] {
+            return selected(AdaptiveRays) && selected(Diagnostics) && selected(AntiLag) && upscaler() == 1 &&
+                   savedScale().quality == 346 && savedScale().restore == 810;
         });
 }
 } // namespace

@@ -1,7 +1,7 @@
 #pragma once
 
 namespace sotr {
-enum Feature : unsigned { Upscaling, Generation, SunShadows, AntiLag, Cortao, FeatureCount };
+enum Feature : unsigned { Upscaling, Generation, SunShadows, AntiLag, Cortao, AdaptiveRays, Diagnostics, FeatureCount };
 bool supported(Feature);
 bool selected(Feature);
 unsigned upscaler(); // Effective mode: 0 Off, 1 FSR 3.1.4, 2 FSR 4.1.2 INT8, 3 FSR 4.1.2 Lite.

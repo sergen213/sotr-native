@@ -1,5 +1,6 @@
 #include "render.hpp"
 #include "cadence.hpp"
+#include "profile.hpp"
 #include "present.comp.h"
 
 #include <SDL2/SDL_keyboard.h>
@@ -404,6 +405,7 @@ void presentReal(std::stop_token stop) {
 
 // A blocked game acquire must not prevent the outstanding presentation from returning its image.
 template <class Acquire> VkResult acquireGame(VkSwapchainKHR chain, uint64_t timeout, Acquire acquire) {
+    StallTimer timer(Stall::Acquire);
     std::unique_lock lock(wsi);
     while (pending.chain == chain && pending.busy) {
         const auto limit = pending.gameLimit;
@@ -465,6 +467,7 @@ VkResult fenceStatus(VkDevice device, VkFence fence) {
 }
 
 VkResult waitFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout) {
+    StallTimer timer(Stall::Fence);
     // A driver wait must not race the worker's submission of the same fence.
     const bool finite = timeout && timeout != UINT64_MAX;
     const auto start = finite ? Clock::now() : Clock::time_point{};
@@ -514,6 +517,7 @@ template <auto &call, typename... Args> auto queueCall(VkQueue queue, Args... ar
     return call(queue, args...);
 }
 template <auto &call, typename Handle> VkResult waitIdle(Handle handle) {
+    StallTimer timer(Stall::Idle);
     // The app owns its idle queue(s) exclusively; holding queueAccess here could
     // prevent a different queue from submitting work needed by this wait.
     const auto status = drainPresentation();
@@ -640,6 +644,8 @@ void forgetPresentationDevice(VkDevice device) {
 }
 
 VkResult presentationSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (profileLevel() && count) profileSubmit(count, submits);
+    StallTimer timer(Stall::Submit);
     // Keep semaphore scopes, extension chains and all non-scene batches intact.
     if (count == 1 && fence && !submits->pNext && !submits->waitSemaphoreCount &&
         !submits->signalSemaphoreCount && submits->commandBufferCount >= 3) {
@@ -721,6 +727,7 @@ bool captureHud(const Device &d, VkCommandBuffer cmd, const Image &hud, const Im
     vkCmdPushConstants(cmd, state.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(options), &options);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.layout, 0, std::size(writes), writes);
     vkCmdDispatch(cmd, (state.size.width + 7) / 8, (state.size.height + 7) / 8, 1);
+    if (profileLevel()) profileEffect(cmd, "companion: generated frame HUD");
     auto end = transition(state.composed, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
@@ -733,6 +740,7 @@ bool captureHud(const Device &d, VkCommandBuffer cmd, const Image &hud, const Im
 VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresentInfoKHR &info,
                  const VkSwapchainCreateInfoKHR &swap, const Output &output, uint32_t surfaceMinImages,
                  bool fgRequested) {
+    StallTimer timer(Stall::Present);
     std::lock_guard lock(guard);
     const bool captured = output.generated.image && state.captured == output.generated.image;
     composedBy.store(VK_NULL_HANDLE, std::memory_order_relaxed);

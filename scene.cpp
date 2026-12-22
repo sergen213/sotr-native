@@ -1,5 +1,6 @@
 #include "casters.hpp"
 #include "menu.hpp"
+#include "profile.hpp"
 #include "receiver_mesh.comp.h"
 #include "strip_tail.comp.h"
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace sotr {
@@ -535,6 +537,7 @@ void finishStrips(VkCommandBuffer cb,VkDeviceSize offset) {
         vkCmdPushConstants(cb,scene.meshLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(params),params);
         vkCmdDispatch(cb,1,1,1);
     }
+    if(profileLevel())profileEffect(cb,"companion: strip tails");
 }
 
 void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=0,uint32_t meshTriangles=0) {
@@ -556,11 +559,18 @@ void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=
             xfbWrite|VK_ACCESS_TRANSFER_WRITE_BIT|asWrite|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT|asRead|asWrite);
     vkCmdBuildAccelerationStructuresKHR(cb,count,infos,ranges);
+    if(profileLevel()) {
+        profileEffect(cb,"companion: BLAS");
+        profileCount(cb,Counter::BlasBuilds,count);
+        profileCount(cb,Counter::TlasInstances,count);
+        for(uint32_t i=0;i<count;++i)profileCount(cb,Counter::BlasTriangles,ranges[i]->primitiveCount);
+    }
     barrier(cb,buildStage,buildStage,asWrite,asRead|asWrite);
     Build top;
     const auto info=top.describe(topSlot,scene.address+slots*scene.slotBytes,count);
     const auto* range=&top.range;
     vkCmdBuildAccelerationStructuresKHR(cb,1,&info,&range);
+    if(profileLevel())profileEffect(cb,"companion: TLAS");
     barrier(cb,buildStage,computeStage,asRead|asWrite,asRead|VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
 }
 
@@ -741,6 +751,7 @@ void skipCaster(VkCommandBuffer cb) {
     if(pass!=scene.passes.end() && pass->frame==casterFrame()) {
         pass->drew=true;
         ++scene.skipped;
+        if(profileLevel())profileCount(cb,Counter::SkippedDraws);
         scene.incomplete|=1u<<pass->layer;
     }
 }
@@ -827,6 +838,7 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
     stream.count+=uint32_t(triangles);
     scene.used+=uint32_t(triangles);
     ++scene.draws;
+    if(profileLevel())profileCount(cb,Counter::CapturedDraws);
     return true;
 }
 void endCasters(VkCommandBuffer cb) {
@@ -892,6 +904,7 @@ static Grid writeGrid(VkCommandBuffer cb,const ShadowFrame& light,VkDeviceSize o
     const uint32_t grid[]={step,cascades};
     vkCmdPushConstants(cb,scene.meshLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(grid),grid);
     vkCmdDispatch(cb,(columns+7)/8,(rows+7)/8,1);
+    if(profileLevel())profileEffect(cb,"companion: receiver grid");
     return mesh;
 }
 bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t cascades,ShadowFrame& sun) {
@@ -908,7 +921,9 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     const auto closed=[expected]{
         return scene.invalid || (scene.passes.empty() && !(expected&~scene.finished));
     };
+    std::optional<StallTimer> stall;
     if(!closed()) {
+        stall.emplace(Stall::Casters);
         constexpr auto budget=std::chrono::milliseconds(6);
         // A worker starting just before the deadline still needs time to close.
         if(!castersClosed.wait_for(lock,budget,closed) && !scene.passes.empty())
@@ -927,9 +942,11 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
         return true;
     };
     if(closed() && !allBatches()) {
+        if(!stall)stall.emplace(Stall::Casters);
         if(!castersClosed.wait_for(lock,std::chrono::microseconds(350),allBatches) && !scene.passes.empty())
             castersClosed.wait_for(lock,std::chrono::milliseconds(6),closed);
     }
+    stall.reset();
     uint32_t shorter=0;
     for(unsigned i=0;i<shadowCascades;++i) {
         if(scene.workers[i]<scene.previousWorkers[i])shorter|=1u<<i;
