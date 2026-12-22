@@ -2,6 +2,7 @@
 #include "cortao.hpp"
 #include "engine.hpp"
 #include "menu.hpp"
+#include "sun_mask.hpp"
 #include "profile.hpp"
 #include <atomic>
 #include <algorithm>
@@ -169,6 +170,9 @@ VkExtent2D inputSize{};
 unsigned inputUpscaler{};
 Output output{};
 bool ready{}, displayed{};
+// The upscaler replaces the game's TAA and its resolve once an earlier frame proved that
+// the upscaled image reaches the screen. replaced holds for one frame, from TAA to TAA.
+std::atomic<bool> proven{}, replaced{};
 // UnregisterResourcesVK retires D's views when recording D+3. FSR 4 + FG
 // imports two views per dispatch into seven slots; keep the same three fences.
 // Advance only after a real SDK dispatch, not on skipped/menu presents.
@@ -235,7 +239,7 @@ void resetTemporal() {
     slot=0;
     destroyPresentation();
     destroyTemporal();
-    output={}; inputSize={}; ready=displayed=false;
+    output={}; inputSize={}; ready=displayed=false; proven=false;
 }
 void resetEffects() {
     if(!swapchain) return;
@@ -259,7 +263,7 @@ void rememberProjection(const BoundSet& s,unsigned slot,uint32_t x,uint32_t y){
     if(info.range==112*16 && resources.maps.contains(lookup(resources.buffers,info.buffer).memory))
         resources.projection={info,x,y};
 }
-void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
+bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     TemporalFrame f{};
     {
         std::lock_guard guard(resources.mutex);
@@ -268,15 +272,15 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         const auto p=std::exchange(resources.projection,{});
         const auto& s=cmd.computeSet;
         auto it=resources.sets.find(s.set);
-        if(!it)return;
+        if(!it)return false;
         auto& b=*it;
         f.color=image(b,2); f.velocity=image(b,4); f.depth=image(b,5);
         f.directColor=lookup(resources.views,f.color.view).whole;
         auto size=f.color.size;
         if(!size.width || !same(size,f.depth.size) || !same(size,f.velocity.size) || x!=(size.width+7)/8 || y!=(size.height+7)/8 ||
-           f.color.format!=VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f.velocity.format!=VK_FORMAT_R16G16B16A16_UINT)return;
+           f.color.format!=VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f.velocity.format!=VK_FORMAT_R16G16B16A16_UINT)return false;
         if(!getCamera(buffer(s,b,0),size,f.camera)){
-            if(p.groupsX!=x || p.groupsY!=y || !getCamera(p.constants,size,f.camera))return;
+            if(p.groupsX!=x || p.groupsY!=y || !getCamera(p.constants,size,f.camera))return false;
             if(trace){
                 static unsigned recovered;
                 if(++recovered==1 || recovered%240==0)
@@ -294,12 +298,12 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         // Release effects while waiting. A duplicate pass or a submit that
         // depends on this recorder must still fall back to the game's own TAA.
         if(!outputConsumed.wait_for(guard,std::chrono::milliseconds(20),[&]{return serial!=previous;}) ||
-           swapchain!=chain)return;
+           swapchain!=chain)return false;
     }
     const unsigned mode=fsr.load();
     f.outputSize=surface.imageExtent;
-    if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return;
-    if(fences[slot] && vkWaitForFences(gpu.device,1,&fences[slot],VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return;
+    if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return false;
+    if(fences[slot] && vkWaitForFences(gpu.device,1,&fences[slot],VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return false;
     f.upscaler=mode;
     // Caster draws for this frame may already be recorded against the live scene.
     if(!same(inputSize,f.color.size) || inputUpscaler!=mode){
@@ -315,6 +319,7 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     displayed=false;
     restore(cb,cmd);
     if(!scaled || serial%600==0) std::fprintf(stderr,"[SOTR] TAA %lu: %ux%u -> %ux%u jitter %.3f %.3f clip %.3f..%.1f fov %.3f reverse %d; FSR %d FG %d\n",serial,inputSize.width,inputSize.height,f.outputSize.width,f.outputSize.height,f.camera.jitterX,f.camera.jitterY,f.camera.nearPlane,f.camera.farPlane,f.camera.verticalFov,f.camera.reversed,ready,output.generated.image!=VK_NULL_HANDLE);
+    return ready;
 }
 bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
     Image target;
@@ -364,7 +369,7 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
     }
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,2,barriers);
     if(profileLevel())profileEffect(cb,"companion: upscaled output copy");
-    ready=false;displayed=true;
+    ready=false;displayed=true;proven=true;
     if(++scaled==1 || scaled%600==0)std::fprintf(stderr,"[SOTR] FSR outputs %lu\n",scaled);
     return true;
 }
@@ -483,11 +488,15 @@ void cmdDispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){
         if(cmd.cs==btao && selected(Cortao) && onCortao(cb,cmd,x,y))return;
         // The game's CAS pass has one write-only output and no side effects.
         // Never shade the whole display just to overwrite it with FSR.
-        if(cmd.cs==scale && fsr && cmd.computeSet.set && onScale(cb,cmd))return;
+        if(cmd.cs==scale && (fsr || replaced) && cmd.computeSet.set && onScale(cb,cmd))return;
+        if(cmd.cs==taa){
+            const bool before=proven.exchange(false);
+            replaced=fsr && cmd.computeSet.set && onTaa(cb,cmd,x,y) && before;
+            if(replaced)return;
+        }
         vkCmdDispatch(cb,x,y,z);
         if(profileLevel())profileDispatch(cb,x,y,z);
-        if(cmd.cs==taa && fsr && cmd.computeSet.set)onTaa(cb,cmd,x,y);
-        else if((cmd.cs==viewPass || cmd.cs==depthPass) && fsr)
+        if((cmd.cs==viewPass || cmd.cs==depthPass) && fsr)
             rememberProjection(cmd.computeSet,cmd.cs==viewPass?1:0,x,y);
         else if(cmd.cs==spot && rt && cmd.computeSet.set)onSpot(cb,cmd,x,y);
     }else {
@@ -662,6 +671,11 @@ void cmdDrawIndexed(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_
     if(profileLevel())profileDraw(cb,count,instances);
 }
 void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t first,uint32_t base){
+    // Without a new TAA result the resolve would put an old image into the scene.
+    if(replaced && active && vertices==3 && commands[cb].ps==resolve){
+        commands[cb].nativeResolve=true;
+        return;
+    }
     captureDraw(cb,vertices,instances,base,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
     if(profileLevel())profileDraw(cb,vertices,instances);
     if(!active || (vertices!=3 && vertices!=4))return;
@@ -1011,10 +1025,14 @@ void unmapMemory(VkDevice d,VkDeviceMemory m){
     vkUnmapMemory(d,m);
 }
 VkResult createShaderModule(VkDevice d,const VkShaderModuleCreateInfo* i,const VkAllocationCallbacks* a,VkShaderModule* out){
-    auto r=vkCreateShaderModule(d,i,a,out);
+    uint64_t hash=14695981039346656037ull;
+    for(size_t j=0;j<i->codeSize/4;j++)hash=(hash^i->pCode[j])*1099511628211ull;
+    auto info=*i;
+    std::vector<uint32_t> code;
+    if(hash==sun)code=skipUnusedCascade({i->pCode,i->codeSize/4});
+    if(!code.empty()){info.pCode=code.data();info.codeSize=code.size()*4;}
+    auto r=vkCreateShaderModule(d,&info,a,out);
     if(!r){
-        uint64_t hash=14695981039346656037ull;
-        for(size_t j=0;j<i->codeSize/4;j++)hash=(hash^i->pCode[j])*1099511628211ull;
         if(rtAvailable)rememberCasterShader(*out,*i,hash);
         {std::lock_guard guard(resources.mutex);resources.hashes[*out]=hash;}
         if(hash==taa || hash==scale || hash==resolve || hash==composite || hash==layeredComposite ||
