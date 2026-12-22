@@ -62,8 +62,9 @@ constexpr uint64_t retirement = 16;
 constexpr uint64_t recheck = 600;
 // Merge what a cascade has drawn for this long, and give up on a group that
 // has not been drawn completely for that long.
-constexpr uint64_t steady = 20;
-constexpr uint32_t minMerged = 8;
+constexpr uint64_t steady = 10;
+// Small groups: one mesh that leaves the cascade costs only its neighbours.
+constexpr uint32_t minMerged = 4, mergedTriangles = 12'288;
 
 struct KeyHash {
     size_t operator()(const MeshKey& key) const {
@@ -203,15 +204,14 @@ void retire(const CachedMesh& m, uint64_t frame) {
     meshes.triangles -= m.triangles;
     meshes.structureBytes -= m.bytes;
 }
-VkDeviceSize reserve(VkDeviceSize size, uint64_t frame) {
-    if (auto offset = meshes.arena.take(size)) return offset;
+// Nothing reclaimed here is free before its retirement: it makes room for later.
+void reclaim(uint64_t frame) {
     std::erase_if(meshes.clusters, [&](const auto& entry) {
         const auto& c = entry.second;
         if (!c.handle || c.complete + 120 >= frame) return false;
         retire(c, frame);
         return true;
     });
-    // Nothing reclaimed here is free before its retirement: this makes room for later meshes.
     std::vector<std::pair<uint64_t, const MeshKey*>> idle;
     for (const auto& [key, m] : meshes.entries)
         if (m.handle && m.used + 120 < frame) idle.push_back({m.used, &key});
@@ -226,7 +226,11 @@ VkDeviceSize reserve(VkDeviceSize size, uint64_t frame) {
         meshes.entries.erase(it);
         ++meshes.evicted;
     }
-    return 0;
+}
+VkDeviceSize reserve(VkDeviceSize size, uint64_t frame) {
+    const auto offset = meshes.arena.take(size);
+    if (!offset) reclaim(frame);
+    return offset;
 }
 bool createChecks() {
     const auto device = meshes.device;
@@ -430,55 +434,66 @@ uint32_t interleave(float x, float y) {
     };
     return spread(x) | spread(y) << 1;
 }
-void startCluster(VkCommandBuffer cb, uint64_t frame) {
+void startClusters(VkCommandBuffer cb, uint64_t frame) {
+    if (meshes.pending || meshes.candidates.size() < minMerged) return;
     // Merging is optional. Leave the room to meshes when it gets short.
-    if (meshes.pending || meshes.candidates.size() < minMerged || meshes.arena.free < meshes.region.arenaBytes / 5) return;
+    if (meshes.arena.free < meshes.region.arenaBytes / 5) return reclaim(frame);
     std::sort(meshes.candidates.begin(), meshes.candidates.end(),
               [](const Candidate& a, const Candidate& b) { return a.order < b.order; });
     std::unordered_map<uint64_t, const CachedMesh*> byId;
     for (const auto& [key, m] : meshes.entries) byId[m.id] = &m;
-    Item item{};
-    Cluster cluster;
-    cluster.layer = meshes.candidateLayer;
     VkTransformMatrixKHR transforms[mergedMeshes];
-    uint32_t triangles = 0;
-    for (const auto& candidate : meshes.candidates) {
-        if (item.geometries.size() == mergedMeshes) break;
-        const auto it = byId.find(candidate.placement.mesh);
-        if (it == byId.end() || triangles + it->second->triangles > batchTriangles) continue;
-        const auto& m = *it->second;
-        const auto& w = candidate.placement.world;
-        if (item.geometries.empty())
-            for (int k = 0; k < 3; ++k) cluster.anchor[k] = w[12 + k];
-        Affine world;
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 4; ++j) world.m[i][j] = double(w[4 * j + i]) - (j == 3 ? cluster.anchor[i] : 0.0);
-        const auto placed = compose(world, m.fromClip);
-        auto& t = transforms[item.geometries.size()];
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 4; ++j) t.matrix[i][j] = float(placed.m[i][j]);
-        addGeometry(item, m.triangles, 16, false);
-        auto& data = item.geometries.back().geometry.triangles;
-        data.vertexData.deviceAddress = meshes.region.address + m.vertices;
-        data.transformData.deviceAddress = meshes.region.address + meshes.region.transforms +
-                                           (item.geometries.size() - 1) * sizeof(VkTransformMatrixKHR);
-        cluster.members.push_back(candidate.placement.identity);
-        triangles += m.triangles;
+    uint32_t used = 0, total = 0;
+    VkDeviceSize storage = 0, scratch = 0;
+    for (size_t next = 0; next < meshes.candidates.size() && used < mergedMeshes && total < batchTriangles;) {
+        Item item{};
+        Cluster cluster;
+        cluster.layer = meshes.candidateLayer;
+        uint32_t triangles = 0;
+        for (; next < meshes.candidates.size() && used + item.geometries.size() < mergedMeshes; ++next) {
+            const auto& placement = meshes.candidates[next].placement;
+            const auto it = byId.find(placement.mesh);
+            if (it == byId.end()) continue;
+            const auto& m = *it->second;
+            if (m.triangles > mergedTriangles) continue; // Large enough on its own.
+            if (triangles + m.triangles > mergedTriangles) break;
+            const auto& w = placement.world;
+            if (item.geometries.empty())
+                for (int k = 0; k < 3; ++k) cluster.anchor[k] = w[12 + k];
+            Affine world;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 4; ++j) world.m[i][j] = double(w[4 * j + i]) - (j == 3 ? cluster.anchor[i] : 0.0);
+            const auto placed = compose(world, m.fromClip);
+            const auto slot = used + item.geometries.size();
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 4; ++j) transforms[slot].matrix[i][j] = float(placed.m[i][j]);
+            addGeometry(item, m.triangles, 16, false);
+            auto& data = item.geometries.back().geometry.triangles;
+            data.vertexData.deviceAddress = meshes.region.address + m.vertices;
+            data.transformData.deviceAddress = meshes.region.address + meshes.region.transforms + slot * sizeof(VkTransformMatrixKHR);
+            cluster.members.push_back(placement.identity);
+            triangles += m.triangles;
+        }
+        if (cluster.members.size() < minMerged) continue;
+        VkDeviceSize room, work;
+        measure(item, room, work);
+        if (storage + room > meshes.region.transientBytes ||
+            scratch + work > meshes.region.scratchBytes - (meshes.region.scratchAlignment - 1) ||
+            !stage(item, storage, room, scratch)) break;
+        storage += room;
+        scratch += work;
+        used += uint32_t(cluster.members.size());
+        total += triangles;
+        if (!++meshes.nextCluster) ++meshes.nextCluster;
+        item.cluster = meshes.nextCluster;
+        for (auto id : cluster.members) meshes.members[cluster.layer][id].cluster = item.cluster;
+        cluster.complete = frame;
+        meshes.clusters.emplace(item.cluster, std::move(cluster));
+        meshes.batch.push_back(std::move(item));
     }
-    if (cluster.members.size() < minMerged) return;
-    VkDeviceSize room, work;
-    measure(item, room, work);
-    if (room > meshes.region.transientBytes || work > meshes.region.scratchBytes - (meshes.region.scratchAlignment - 1) ||
-        !stage(item, 0, room, 0)) return;
-    vkCmdUpdateBuffer(cb, meshes.region.buffer, meshes.region.transforms,
-                      cluster.members.size() * sizeof(VkTransformMatrixKHR), transforms);
-    if (!++meshes.nextCluster) ++meshes.nextCluster;
-    item.cluster = meshes.nextCluster;
-    for (auto id : cluster.members) meshes.members[cluster.layer][id].cluster = item.cluster;
-    cluster.complete = frame;
-    meshes.clusters.emplace(item.cluster, std::move(cluster));
-    meshes.batch.push_back(std::move(item));
-    meshes.pending = meshes.fresh = true;
+    meshes.pending = meshes.fresh = !meshes.batch.empty();
+    if (!meshes.fresh) return;
+    vkCmdUpdateBuffer(cb, meshes.region.buffer, meshes.region.transforms, used * sizeof(*transforms), transforms);
     finishCopies(cb);
 }
 } // namespace
@@ -583,7 +598,7 @@ void copyMeshes(VkCommandBuffer cb, uint64_t frame) {
     // The next batch reuses the storage that these copies still read.
     if (!compact(cb, frame)) {
         startBatch(cb, frame);
-        startCluster(cb, frame);
+        startClusters(cb, frame);
     }
     meshes.offers.clear();
     meshes.candidates.clear();
