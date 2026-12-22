@@ -3,15 +3,17 @@
 
   tools/profile.py run.jsonl --from 48 --to 65
   tools/profile.py after.jsonl --compare before.jsonl --from 48 --to 65 --json summary.json
+  tools/profile.py run.jsonl --ab --from 48     # one session with SOTR_AB=<frames>: feature on (0) against off (1)
 """
 import argparse
 import json
+import statistics
 from collections import defaultdict
 
 
-def load(path, start, end):
+def load(path, start, end, variant=None):
     segments = [json.loads(line) for line in open(path) if line.strip().endswith('}')]
-    segments = [s for s in segments if s['t0'] >= start and s['t1'] <= end]
+    segments = [s for s in segments if s['t0'] >= start and s['t1'] <= end and variant in (None, s['variant'])]
     frames = sum(s['frames'] for s in segments)
     if not frames:
         raise SystemExit(f'{path}: no segment lies inside {start}..{end} s')
@@ -26,11 +28,11 @@ def load(path, start, end):
                 elif key != 'name':
                     row[key] += value * s['frames'] / frames
     result = {
-        'file': str(path), 'seconds': [segments[0]['t0'], segments[-1]['t1']], 'frames': frames,
+        'file': str(path) + ('' if variant is None else f' variant {variant}'), 'seconds': [segments[0]['t0'], segments[-1]['t1']], 'frames': frames,
         'render': segments[-1]['render'], 'output': segments[-1]['output'], 'settings': segments[-1]['settings'],
         'rendered_fps': 1000 / mean(lambda s: s['frame_ms']['mean']), 'generated_fps': mean(lambda s: s['fps']['generated']),
         'p99_ms': max(s['frame_ms']['p99'] for s in segments), 'gpu_ms': mean(lambda s: s['gpu_ms']),
-        'record_ms': mean(lambda s: s['record_ms']),
+        'gpu_ms_segments': [s['gpu_ms'] for s in segments], 'record_ms': mean(lambda s: s['record_ms']),
         'stall_ms': {k: mean(lambda s: s['stall_ms'][k]) for k in segments[0]['stall_ms']},
         'per_frame': {k: mean(lambda s: s['per_frame'][k]) for k in segments[0]['per_frame']},
         'memory_mb': segments[-1]['memory_mb'], 'passes': {k: dict(v) for k, v in passes.items()}}
@@ -41,13 +43,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('file')
     p.add_argument('--compare', help='earlier file; prints the change per pass')
+    p.add_argument('--ab', action='store_true', help='compare the two variants of one session')
     p.add_argument('--from', dest='start', type=float, default=0)
     p.add_argument('--to', dest='end', type=float, default=1e9)
     p.add_argument('--top', type=int, default=40)
     p.add_argument('--json', help='write the merged numbers here')
     args = p.parse_args()
-    new = load(args.file, args.start, args.end)
-    old = load(args.compare, args.start, args.end) if args.compare else None
+    new = load(args.file, args.start, args.end, 0 if args.ab else None)
+    old = load(args.file, args.start, args.end, 1) if args.ab else load(args.compare, args.start, args.end) if args.compare else None
     for r in (old, new):
         if not r:
             continue
@@ -55,6 +58,10 @@ def main():
               f"{r['rendered_fps']:.1f} rendered FPS, GPU {r['gpu_ms']:.2f} ms, recording {r['record_ms']:.2f} ms over all threads")
         print('  waits per frame (ms):', ', '.join(f'{k} {v:.2f}' for k, v in r['stall_ms'].items() if v >= .005) or 'none')
         print('  per frame:', ', '.join(f'{k} {v:,.0f}' for k, v in r['per_frame'].items() if v >= .5))
+    if args.ab:
+        a, b = old['gpu_ms_segments'], new['gpu_ms_segments']
+        spread = lambda v: f'{statistics.mean(v):.3f} ms +- {statistics.stdev(v) if len(v) > 1 else 0:.3f} over {len(v)} segments'
+        print(f'GPU frame time: off {spread(a)}, on {spread(b)}, change {statistics.mean(b) - statistics.mean(a):+.3f} ms')
     names = sorted(new['passes'], key=lambda n: -new['passes'][n]['ms'])
     if old:
         change = lambda n: new['passes'].get(n, {}).get('ms', 0) - old['passes'].get(n, {}).get('ms', 0)
