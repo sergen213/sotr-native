@@ -1,5 +1,6 @@
 #include "casters.hpp"
 #include "cortao.hpp"
+#include "engine.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
 #include <atomic>
@@ -1143,6 +1144,7 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         surfaceMinImages=caps.minImageCount;
         surface=config;surface.pNext=nullptr;surface.pQueueFamilyIndices=nullptr;
         const bool hooked=installMenu();
+        tuneEngine(true);
         const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
         // Full INT8 has a nondeterministic border prepass on odd output sizes.
         const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
@@ -1209,6 +1211,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         destroyProfile();
         destroyCasters();
         removeInputHook();
+        tuneEngine(false);
         removeMenu();
         forgetPresentationDevice(d);
         gpu.device={};
