@@ -837,20 +837,20 @@ Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw) {
     auto& placed=scene.placed[pass->layer];
     if(placed.meshes.empty())placed.view=draw.view;
     else if(std::memcmp(&placed.view,&draw.view,sizeof(draw.view)))return Reuse::None;
+    // One restless instance must not take the others of its batch in and out of
+    // the merged structures. The batch is then captured as well: the copies
+    // coincide, so tracing both changes nothing.
     const auto before=placed.meshes.size();
-    bool still=true;
     for(const auto& world:draw.world) {
-        placed.meshes.push_back(place(*mesh,world));
-        still&=atRest(placed.meshes.back(),pass->layer,pass->frame);
+        const auto p=place(*mesh,world);
+        if(atRest(p,pass->layer,pass->frame))placed.meshes.push_back(p);
     }
-    if(!still) {
-        placed.meshes.resize(before);
-        return Reuse::None;
-    }
+    const auto still=placed.meshes.size()-before;
+    if(!still)return Reuse::None;
     scene.placedCount+=uint32_t(draw.world.size());
     pass->drew=true;
     ++scene.cachedDraws;
-    return wantsCheck(*mesh,pass->frame)?Reuse::Checked:Reuse::Placed;
+    return still<draw.world.size() || wantsCheck(*mesh,pass->frame)?Reuse::PlacedAndCaptured:Reuse::Placed;
 }
 bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipeline& caster,uint64_t triangles,
                  uint32_t instances,uint32_t firstInstance,const Cutout* cutout,bool restart,const RigidDraw* source) {

@@ -79,9 +79,9 @@ struct FeedbackStream {
 struct RigidDraw;
 bool beginStream(VkCommandBuffer, FeedbackStream&, const CasterPipeline&, uint64_t triangles, uint32_t instances,
                  uint32_t firstInstance, const Cutout* cutout, bool restart, const RigidDraw*);
-// Whether cached meshes represent every instance of the draw. Some also ask for
-// a capture to compare with; tracing that copy as well changes nothing.
-enum class Reuse { None, Placed, Checked };
+// Whether cached meshes represent the draw. Some also need a capture: to compare
+// with, or for instances that move.
+enum class Reuse { None, Placed, PlacedAndCaptured };
 Reuse drawCached(VkCommandBuffer, const RigidDraw&);
 void endCasters(VkCommandBuffer);
 bool buildScene(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
