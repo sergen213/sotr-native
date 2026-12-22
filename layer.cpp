@@ -649,8 +649,8 @@ void cmdDrawIndexed(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_
 }
 void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t first,uint32_t base){
     // Without a new TAA result the resolve would put an old image into the scene.
-    if(replaced && active && vertices==3 && commands[cb].ps==resolve){
-        commands[cb].nativeResolve=true;
+    if(replaced && active && vertices==3 && commandFor(cb).ps==resolve){
+        commandFor(cb).nativeResolve=true;
         return;
     }
     captureDraw(cb,vertices,instances,base,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
