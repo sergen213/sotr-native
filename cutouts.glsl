@@ -37,16 +37,20 @@ bool covered(uint geometry, uint instance, uint primitive, vec2 bary, float mipF
         i = cached.y + primitive * 6 + 1;
     } else {
         primitive += offsets[geometry - 4u];
-        uint range = ranges[primitive >> 11];
-        uint hi = range >> 16;
-        lo = range & 0xffffu;
-        while (lo < hi) {
-            uint mid = (lo + hi) >> 1;
-            if (primitive < material[mid].end) hi = mid;
-            else lo = mid + 1;
+        i = primitive * 6 + 1;
+        // A culled copy is out of order and names the draw in its first position.
+        if ((captured.w >> (geometry - 4u) & 1u) != 0u) lo = floatBitsToUint(vertices[i - 1].w);
+        else {
+            uint range = ranges[primitive >> 11];
+            uint hi = range >> 16;
+            lo = range & 0xffffu;
+            while (lo < hi) {
+                uint mid = (lo + hi) >> 1;
+                if (primitive < material[mid].end) hi = mid;
+                else lo = mid + 1;
+            }
         }
         if (lo == drawCount) return false;
-        i = primitive * 6 + 1;
     }
     Material m = material[lo];
     // A texture outside the descriptor budget leaves the cascade incomplete.

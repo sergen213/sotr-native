@@ -1,0 +1,175 @@
+#version 460
+// Remove sun casters that no ray of this frame can reach, before the BLAS build.
+// Every ray starts at a visible surface and stays inside the solar cone. A tile
+// of the light projection holds the lowest height at which a caster above it
+// can still block one of them. Only triangles proven unreachable are dropped;
+// the others move to a dense copy, because inactive triangles still cost a build.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, std140) uniform Camera { vec4 c[94]; };
+layout(binding = 1, std140) uniform Sun { vec4 sun[12]; };
+layout(binding = 2) uniform texture2D cameraDepth;
+layout(binding = 3, std430) readonly buffer Casters { vec4 vertices[]; };
+const int side = 128, cells = side * side, spreads = 6, reach = 4;
+layout(binding = 4, std430) buffer Tiles { uint tiles[2 * 3 * cells], survivors[8]; };
+layout(binding = 5, std430) writeonly buffer Culled { vec4 culled[]; };
+// Material table of cutouts.glsl. A cascade that outgrows its copy is reported incomplete.
+struct Material { uint end, tex, kind; float cutoff; };
+layout(binding = 6, std430) buffer Draws { uint ranges[2044]; uint captured[4]; Material material[]; };
+layout(push_constant) uniform Pass {
+    int stage; // 0 receivers, 1..spreads, then casters
+    float lightZ;
+    uint layers, cascade, count, rows; // rows: vec4 per vertex, 2 with texture coordinates
+    uint source, target, reserved; // First rows of the stream and its copy, and room there.
+    uint primitive, drawCount; // Where the stream starts in the material table.
+};
+const uint far = 0xffffffffu;
+const float solarRadius = radians(0.69813168);
+
+// The sun projections of shadow_trace.comp. Keep both in step.
+struct Projection { mat3 basis; vec3 offset, toSun; vec2 spread; };
+bool project(int layer, int last, out Projection p) {
+    if ((layers >> layer & 1u) == 0u || layer > last) return false;
+    if (!(sun[8].x == 0.0 || (sun[8].x == 1.0 && sun[8].y <= float(layer)))) return false;
+    int row = layer == last ? 55 : 51;
+    p.basis = mat3(c[row].xyz, c[row+1].xyz, c[row+2].xyz);
+    p.offset = c[row+3].xyz;
+    if (layer != last) {
+        int k = 48 - 2 * layer;
+        for (int i = 0; i < 3; ++i) p.basis[i] *= c[k].xyz;
+        p.offset = p.offset * c[k].xyz + c[k+1].xyz;
+    }
+    mat3 axes = transpose(p.basis);
+    float unitZ = length(axes[2]);
+    if (!(unitZ > 0.0 && unitZ < 1.0)) return false;
+    p.toSun = axes[2] * (lightZ / unitZ);
+    // The disc is perpendicular to the sun, so no axis moves more than its length.
+    p.spread = 2.002 * tan(solarRadius) / unitZ * vec2(length(axes[0]), length(axes[1]));
+    return true;
+}
+bool inside(vec3 p) { return all(greaterThanEqual(p, vec3(0))) && all(lessThan(p, vec3(1))); }
+// Heights grow towards the sun. Positive floats sort like their bits.
+uint heightBits(float z) { return floatBitsToUint(lightZ * z + 2.0); }
+
+void receivers() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, textureSize(cameraDepth, 0)))) return;
+    float depth = texelFetch(cameraDepth, pixel, 0).r;
+    if (!(depth > 0.0 && depth <= 1.0)) return;
+    float z = 1.0 / max(depth * c[18].x + c[18].y, 1e-6);
+    vec2 uv = (vec2(pixel) + 0.5) * c[42].zw + c[42].xy;
+    vec2 xy = (uv * c[17].xy + c[17].zw) * z;
+    xy.x -= (c[73].x * z + c[73].y) * c[73].z;
+    xy.y -= (c[74].x * z + c[74].y) * c[74].z;
+    vec3 view = vec3(xy, z);
+    float bias = 2.0 + pow(z / 250.0, 1.1);
+    int last = floatBitsToInt(c[93].y);
+    for (int layer = 0; layer <= min(last, 2); ++layer) {
+        if ((layers >> layer) == 0u) return;
+        Projection p;
+        if (!project(layer, last, p)) continue;
+        vec3 uvz = p.basis * view + p.offset;
+        vec3 test = uvz + p.basis[2] * (c[44].w * sun[7].w);
+        if (!inside(test) || !inside(uvz)) continue;
+        vec3 ray = uvz + p.basis * (normalize(mix(p.toSun, vec3(0, 0, -1), 0.3)) * bias);
+        vec3 edge = max(max(abs(test - 0.5), abs(uvz - 0.5)), abs(ray - 0.5)) * 2.0;
+        if (any(greaterThanEqual(edge, vec3(1)))) continue;
+        ivec2 tile = clamp(ivec2(vec2(ray.x, 1.0 - ray.y) * float(side)), ivec2(0), ivec2(side - 1));
+        int at = layer * cells + tile.y * side + tile.x;
+        uint height = heightBits(ray.z);
+        if (tiles[at] > height) atomicMin(tiles[at], height);
+        // Where a projection fades out, rays also use the next one.
+        float fadeStart = min(c[49-layer].w, 0.85);
+        if (max(edge.x, edge.y) < fadeStart - 1e-4 && edge.z < 0.95 - 1e-4) return;
+    }
+}
+
+// Widen the cone by a few tiles per pass, alternating between two copies.
+void spread() {
+    ivec2 tile = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(gl_LocalInvocationID.xy);
+    int layer = int(gl_WorkGroupID.z);
+    int from = ((stage - 1) & 1) * 3 * cells + layer * cells, to = (stage & 1) * 3 * cells + layer * cells;
+    Projection p;
+    float height = 1e9;
+    if (project(layer, floatBitsToInt(c[93].y), p)) {
+        vec2 cost = 2.0 / float(side) / p.spread;
+        // Points of neighbouring tiles can touch: the first ring is free.
+        float free = stage == 1 ? 1.0 : 0.0;
+        ivec2 lo = max(tile - reach, ivec2(0)), hi = min(tile + reach, ivec2(side - 1));
+        for (int y = lo.y; y <= hi.y; ++y)
+            for (int x = lo.x; x <= hi.x; ++x) {
+                uint bits = tiles[from + y * side + x];
+                if (bits == far) continue;
+                vec2 away = max(vec2(abs(ivec2(x, y) - tile)) - free, vec2(0)) * cost;
+                height = min(height, uintBitsToFloat(bits) + max(away.x, away.y));
+            }
+    }
+    tiles[to + tile.y * side + tile.x] = height > 1e8 ? far : floatBitsToUint(height);
+}
+
+bool reachable(vec3 a, vec3 b, vec3 d) {
+    Projection p;
+    if (!project(int(cascade), floatBitsToInt(c[93].y), p)) return true;
+    vec2 cost = 2.0 / float(side) / p.spread;
+    // The cone must have widened across the whole depth range.
+    if (float(spreads * reach - 1) * min(cost.x, cost.y) < 1.0) return true;
+    if (rows == 1u) {
+        // Rays pass through the back of solid casters. Every direction in the cone must agree.
+        vec3 n = cross(b - a, d - a);
+        if (n.z * lightZ > dot(abs(n.xy), p.spread) * 1.01) return false;
+    }
+    vec2 lo = min(min(a.xy, b.xy), d.xy) * 0.5 + 0.5, hi = max(max(a.xy, b.xy), d.xy) * 0.5 + 0.5;
+    ivec2 from = ivec2(floor(clamp(lo, 0.0, 1.0) * float(side) - 1e-3)), to = ivec2(floor(clamp(hi, 0.0, 1.0) * float(side) + 1e-3));
+    from = clamp(from, ivec2(0), ivec2(side - 1));
+    to = clamp(to, ivec2(0), ivec2(side - 1));
+    if (any(greaterThanEqual(to - from, ivec2(8)))) return true;
+    uint top = floatBitsToUint(max(max(max(lightZ * a.z, lightZ * b.z), lightZ * d.z) + 2.0 + 2e-6, 0.0));
+    int base = (spreads & 1) * 3 * cells + int(cascade) * cells;
+    for (int y = from.y; y <= to.y; ++y)
+        for (int x = from.x; x <= to.x; ++x)
+            if (tiles[base + y * side + x] <= top) return true;
+    return false;
+}
+void casters() {
+    uint triangle = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex, first = source + triangle * 3u * rows;
+    vec4 a, b, d;
+    bool keep = triangle < count;
+    if (keep) {
+        a = vertices[first], b = vertices[first + rows], d = vertices[first + 2u * rows];
+        keep = !isnan(a.x) && reachable(a.xyz, b.xyz, d.xyz);
+    }
+    uvec4 kept = subgroupBallot(keep);
+    uint number = subgroupBallotBitCount(kept), slot = 0u;
+    if (number == 0u) return;
+    if (subgroupElect()) slot = atomicAdd(survivors[cascade + 4u * (rows - 1u)], number);
+    slot = subgroupBroadcastFirst(slot) + subgroupBallotExclusiveBitCount(kept);
+    if (!keep) return;
+    if (slot >= reserved) {
+        if (reserved != 0u) captured[cascade] = 0u;
+        return;
+    }
+    uint to = target + slot * 3u * rows;
+    if (rows == 2u) {
+        // The copy loses the position in the material table. Keep its result instead.
+        uint at = primitive + triangle, range = ranges[at >> 11], lo = range & 0xffffu, hi = range >> 16;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1;
+            if (at < material[mid].end) hi = mid;
+            else lo = mid + 1u;
+        }
+        a.w = uintBitsToFloat(lo);
+        culled[to + 1u] = vertices[first + 1u];
+        culled[to + 3u] = vertices[first + 3u];
+        culled[to + 5u] = vertices[first + 5u];
+    }
+    culled[to] = a;
+    culled[to + rows] = b;
+    culled[to + 2u * rows] = d;
+}
+
+void main() {
+    if (stage == 0) receivers();
+    else if (stage <= spreads) spread();
+    else casters();
+}
