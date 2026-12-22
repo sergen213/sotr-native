@@ -2,6 +2,7 @@
 #include "cortao.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
+#include "tracking.hpp"
 #include <atomic>
 #include <algorithm>
 #include <array>
@@ -12,7 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <optional>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -87,41 +88,10 @@ struct Command {
     Image hud{}, lut{}, sceneOverlay{};
     VkDescriptorBufferInfo constants{};
 };
-// Worker threads record thousands of descriptor writes per frame. One lock for
-// all of them queued the workers behind each other for longer than they worked.
-template<class Key,class Value> class Sharded {
-    struct alignas(64) Shard {
-        std::mutex mutex;
-        std::unordered_map<Key,Value> entries;
-    } shards[64];
-    Shard& shard(Key key) { return shards[std::hash<Key>{}(key)*0x9e3779b97f4a7c15u>>58]; }
-public:
-    template<class Write> void write(Key key,Write&& write) {
-        auto& s=shard(key);
-        std::lock_guard guard(s.mutex);
-        write(s.entries[key]);
-    }
-    std::optional<Value> find(Key key) {
-        auto& s=shard(key);
-        std::lock_guard guard(s.mutex);
-        auto it=s.entries.find(key);
-        return it==s.entries.end()?std::nullopt:std::optional<Value>(it->second);
-    }
-    std::optional<Value> take(Key key) {
-        auto& s=shard(key);
-        std::lock_guard guard(s.mutex);
-        auto node=s.entries.extract(key);
-        return node?std::optional<Value>(std::move(node.mapped())):std::nullopt;
-    }
-    void erase(Key key) {
-        auto& s=shard(key);
-        std::lock_guard guard(s.mutex);
-        s.entries.erase(key);
-    }
-};
 struct Resources {
-    // Never taken while holding a shard. The reverse order is fine.
-    std::mutex mutex;
+    // Recording only reads. Take it exclusively to change anything but sets,
+    // which have their own rules. Never taken while tracking a set.
+    std::shared_mutex mutex;
     std::unordered_map<VkImage, ImageInfo> images;
     std::unordered_map<VkImage,VkFormat> shadowImages;
     std::unordered_map<VkRenderPass,SunLayouts> sunLayouts;
@@ -133,8 +103,7 @@ struct Resources {
     std::unordered_map<VkDeviceMemory, Mapping> maps;
     std::unordered_map<VkSampler,VkCompareOp> samplers;
     std::unordered_map<VkDescriptorUpdateTemplate, Template> templates;
-    Sharded<VkDescriptorSet, Bindings> sets;
-    Sharded<VkDescriptorPool,std::vector<VkDescriptorSet>> pools;
+    PoolRecords<VkDescriptorSet,VkDescriptorPool,Bindings> sets;
     std::unordered_map<VkCommandBuffer,VkCommandPool> commandPools;
     uint64_t nextRecording{};
     std::unordered_map<VkShaderModule,uint64_t> modules;
@@ -160,6 +129,12 @@ std::atomic<unsigned> fsr{};
 // The game records into independent command buffers on worker threads. Only
 // identified passes enter the effects lock, never ordinary draws.
 thread_local std::unordered_map<VkCommandBuffer,Command> commands;
+// A worker records one buffer at a time, thousands of calls in a row.
+thread_local struct { VkCommandBuffer cb; Command* cmd; } lastCommand;
+Command& commandFor(VkCommandBuffer cb) {
+    if(lastCommand.cb!=cb)lastCommand={cb,&commands[cb]};
+    return *lastCommand.cmd;
+}
 std::mutex effects;
 std::condition_variable outputConsumed;
 std::thread::id presenter;
@@ -318,7 +293,7 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
 bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
     Image target;
     {
-        std::lock_guard guard(resources.mutex);
+        std::shared_lock guard(resources.mutex);
         if(native){
             target.image=lookup(resources.targets,cmd.framebuffer).image;
             target.layout=lookup(resources.layouts,cmd.pass);
@@ -460,7 +435,7 @@ bool onCortao(VkCommandBuffer cb,const Command& cmd,uint32_t x,uint32_t y) {
     Image depth,normals,mask;
     VkDescriptorBufferInfo camera;
     {
-        std::lock_guard guard(resources.mutex);
+        std::shared_lock guard(resources.mutex);
         const auto& set=cmd.computeSet;
         auto it=resources.sets.find(set.set);
         if(!it)return false;
@@ -478,7 +453,7 @@ bool onCortao(VkCommandBuffer cb,const Command& cmd,uint32_t x,uint32_t y) {
 }
 void cmdDispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){
     if(z==1){
-        auto& cmd=commands[cb];
+        auto& cmd=commandFor(cb);
         if(cmd.cs==btao && selected(Cortao) && onCortao(cb,cmd,x,y))return;
         // The game's CAS pass has one write-only output and no side effects.
         // Never shade the whole display just to overwrite it with FSR.
@@ -534,19 +509,19 @@ void cmdPipelineBarrier(VkCommandBuffer cb,VkPipelineStageFlags src,VkPipelineSt
     if(profileLevel())profileBarrier(cb,images,imageList);
 }
 void cmdBeginQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index,VkQueryControlFlags flags){
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     cmd.stream.end(cb);
     ++cmd.activeQueries;
     vkCmdBeginQuery(cb,pool,index,flags);
 }
 void cmdEndQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index){
     vkCmdEndQuery(cb,pool,index);
-    --commands[cb].activeQueries;
+    --commandFor(cb).activeQueries;
 }
 // The cutout programs use set 1, with tightly packed vec4 rows in UBOs 0 and 2.
 // Copy only the current draw's constants while its descriptor mapping is live.
 bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cutout& out){
-    std::lock_guard guard(resources.mutex);
+    std::shared_lock guard(resources.mutex);
     const auto it=resources.sets.find(set.set);
     if(!it || it->dynamicCount!=set.count)return false;
     const auto& b=*it;
@@ -571,13 +546,15 @@ bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cu
     out.cutoff=cutoff;
     if(fade || instanced) {
         for(uint32_t i=0;i<instances;++i) {
-            const auto row=i+3;
-            const bool hidden=fade && (0.5f*value(object,row,1)+value(object,row,2))*value(object,row,3)<0;
-            const float opacity=instanced?value(object,row,0):1.0f;
+            // Mapped uniforms are uncached: every separate load is a bus read.
+            float row[4];
+            std::memcpy(row,object+(i+3)*16,sizeof(row));
+            const bool hidden=fade && (0.5f*row[1]+row[2])*row[3]<0;
+            const float opacity=instanced?row[0]:1.0f;
             if(!std::isfinite(opacity))return false;
             float threshold=-1;
             if(!hidden && opacity>0) {
-                if(material==M::FadeAlpha && value(object,row,3)<0)return false;
+                if(material==M::FadeAlpha && row[3]<0)return false;
                 // The shader tests sampled alpha * instance opacity against cutoff.
                 // Thresholds above one must stay above one, not cast a solid leaf.
                 threshold=material==M::Fade?1.0f:cutoff/opacity;
@@ -615,7 +592,7 @@ bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cu
 }
 template<class Draw>
 void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t firstInstance,bool indexed,Draw draw){
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     if(!cmd.casting || !count || !instances)return draw();
     if(!cmd.caster.pipeline && !cmd.activeQueries) {
         cmd.caster=casterPipeline(cmd.graphicsPipe);
@@ -647,7 +624,7 @@ void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t f
 // Indirect draws don't have a CPU-visible post-assembly vertex count.
 template<auto& fn,typename... Args>
 void indirectDraw(VkCommandBuffer cb,Args... args) {
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     if(cmd.casting) {
         cmd.stream.end(cb);
         if(cmd.caster.direct)cmd.caster.push(cb,{});
@@ -664,13 +641,13 @@ void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t fi
     captureDraw(cb,vertices,instances,base,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
     if(profileLevel())profileDraw(cb,vertices,instances);
     if(!active || (vertices!=3 && vertices!=4))return;
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     if(fsr && cmd.ps==resolve) cmd.nativeResolve=true;
     else if(rt && cmd.ps==sun){
         std::lock_guard guard(resources.mutex);
         cmd.directional=getShadow(cb,cmd);
     }else if(fg && (cmd.ps==composite || cmd.ps==layeredComposite)){
-        std::lock_guard guard(resources.mutex);
+        std::shared_lock guard(resources.mutex);
         auto& s=cmd.graphics[1];
         auto it=resources.sets.find(s.set);
         if(!it)return;
@@ -686,7 +663,7 @@ void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t fi
     }
 }
 void cmdEndRenderPass(VkCommandBuffer cb){
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     cmd.stream.end(cb);
     vkCmdEndRenderPass(cb);
     if(profileLevel())profileRenderEnd(cb);
@@ -738,18 +715,19 @@ void destroyCommandPool(VkDevice d,VkCommandPool pool,const VkAllocationCallback
     vkDestroyCommandPool(d,pool,a);
 }
 VkResult beginCommandBuffer(VkCommandBuffer cb,const VkCommandBufferBeginInfo* info){
-    commands[cb]={};
+    commandFor(cb)={};
     const auto result=vkBeginCommandBuffer(cb,info);
     if(profileLevel() && result==VK_SUCCESS)profileBegin(cb,*info);
     return result;
 }
 VkResult endCommandBuffer(VkCommandBuffer cb){
     commands.erase(cb);
+    if(lastCommand.cb==cb)lastCommand={};
     if(profileLevel())profileEnd(cb);
     return vkEndCommandBuffer(cb);
 }
 void cmdBeginRenderPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* info,VkSubpassContents contents){
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     cmd.framebuffer=info->framebuffer;
     cmd.pass=info->renderPass;
     cmd.shadowArea={};
@@ -758,7 +736,7 @@ void cmdBeginRenderPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* info,VkS
         Targets target;
         bool clear;
         {
-            std::lock_guard guard(resources.mutex);
+            std::shared_lock guard(resources.mutex);
             target=lookup(resources.targets,info->framebuffer);
             clear=target.sunDepth && resources.atlasClears.contains(info->renderPass);
         }
@@ -772,18 +750,14 @@ void cmdBeginRenderPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* info,VkS
 // misses per worker; invalidate when a matched pipeline is added or retired.
 std::atomic<uint64_t> pipelineVersion{1};
 uint64_t shaderFor(VkPipeline pipeline) {
-    struct Entry { VkPipeline pipeline; uint64_t version, shader; };
-    thread_local Entry cache[256]{};
-    auto& entry=cache[std::hash<VkPipeline>{}(pipeline)>>4 & 255];
-    auto version=pipelineVersion.load(std::memory_order_acquire);
-    if(entry.pipeline!=pipeline || entry.version!=version){
-        std::lock_guard guard(resources.mutex);
-        entry={pipeline,version,lookup(resources.pipelines,pipeline)};
-    }
-    return entry.shader;
+    thread_local Recent<VkPipeline,uint64_t,10> recent;
+    return recent.find(pipeline,pipelineVersion.load(std::memory_order_acquire),[&] {
+        std::shared_lock guard(resources.mutex);
+        return lookup(resources.pipelines,pipeline);
+    });
 }
 void cmdBindPipeline(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeline pipeline){
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     if(point==VK_PIPELINE_BIND_POINT_COMPUTE){
         cmd.cs=shaderFor(pipeline);cmd.compute=pipeline;
     }else if(point==VK_PIPELINE_BIND_POINT_GRAPHICS){
@@ -801,7 +775,7 @@ void cmdBindDescriptorSets(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeli
     vkCmdBindDescriptorSets(cb,point,layout,first,count,sets,dynamicCount,offsets);
     if(profileLevel())profileCount(cb,Counter::DescriptorBinds,count);
     if(first>=2 || !count)return;
-    auto& cmd=commands[cb];
+    auto& cmd=commandFor(cb);
     bool compute=point==VK_PIPELINE_BIND_POINT_COMPUTE;
     if(compute && first!=0)return;
     // The sole set always consumes all offsets, without a metadata lookup.
@@ -848,49 +822,41 @@ VkResult createDescriptorUpdateTemplate(VkDevice device,const VkDescriptorUpdate
 // Entries keep their address until the template is destroyed.
 std::atomic<uint64_t> templateVersion{1};
 const Template* templateFor(VkDescriptorUpdateTemplate handle) {
-    struct Entry { VkDescriptorUpdateTemplate handle; uint64_t version; const Template* data; };
-    thread_local Entry cache[256]{};
-    auto& entry=cache[std::hash<VkDescriptorUpdateTemplate>{}(handle)>>4 & 255];
-    const auto version=templateVersion.load(std::memory_order_acquire);
-    if(entry.handle!=handle || entry.version!=version){
-        std::lock_guard guard(resources.mutex);
+    thread_local Recent<VkDescriptorUpdateTemplate,const Template*,10> recent;
+    return recent.find(handle,templateVersion.load(std::memory_order_acquire),[&]() -> const Template* {
+        std::shared_lock guard(resources.mutex);
         const auto it=resources.templates.find(handle);
-        entry={handle,version,it==resources.templates.end()?nullptr:&it->second};
-    }
-    return entry.data;
+        return it==resources.templates.end()?nullptr:&it->second;
+    });
 }
 void updateDescriptorSetWithTemplate(VkDevice d,VkDescriptorSet set,VkDescriptorUpdateTemplate t,const void* src){
     vkUpdateDescriptorSetWithTemplate(d,set,t,src);
     if(profileLevel())profileCount(Counter::DescriptorUpdates);
     const auto* layout=templateFor(t);
-    if(!layout)return;
-    resources.sets.write(set,[&](Bindings& b){
-        b.dynamicCount=layout->dynamicCount;
-        b.dynamicIndex=layout->dynamicIndex;
-        for(const auto& e:layout->fields){
-            auto data=static_cast<const unsigned char*>(src)+e.offset;
-            if(e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                std::memcpy(&b.images[e.dstBinding],data,sizeof(VkDescriptorImageInfo));
-            else if(e.dstBinding<std::size(b.buffers) && e.descriptorType>=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-                    e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
-                std::memcpy(&b.buffers[e.dstBinding],data,sizeof(VkDescriptorBufferInfo));
-        }
-    });
+    const auto record=layout?resources.sets.update(set):nullptr;
+    if(!record)return;
+    auto& b=*record;
+    b.dynamicCount=layout->dynamicCount;
+    b.dynamicIndex=layout->dynamicIndex;
+    for(const auto& e:layout->fields){
+        auto data=static_cast<const unsigned char*>(src)+e.offset;
+        if(e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            std::memcpy(&b.images[e.dstBinding],data,sizeof(VkDescriptorImageInfo));
+        else if(e.dstBinding<std::size(b.buffers) && e.descriptorType>=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+            std::memcpy(&b.buffers[e.dstBinding],data,sizeof(VkDescriptorBufferInfo));
+    }
 }
 VkResult allocateDescriptorSets(VkDevice d,const VkDescriptorSetAllocateInfo* i,VkDescriptorSet* out){
     auto r=vkAllocateDescriptorSets(d,i,out);
-    if(!r)resources.pools.write(i->descriptorPool,[&](auto& pool){pool.insert(pool.end(),out,out+i->descriptorSetCount);});
+    if(!r)resources.sets.allocate(i->descriptorPool,i->descriptorSetCount,out);
     return r;
 }
-void releaseSets(VkDescriptorPool pool){
-    if(const auto sets=resources.pools.take(pool))
-        for(auto set:*sets)resources.sets.erase(set);
-}
 void destroyDescriptorPool(VkDevice d,VkDescriptorPool pool,const VkAllocationCallbacks* a){
-    releaseSets(pool);vkDestroyDescriptorPool(d,pool,a);
+    resources.sets.destroy(pool);vkDestroyDescriptorPool(d,pool,a);
 }
 VkResult resetDescriptorPool(VkDevice d,VkDescriptorPool pool,VkDescriptorPoolResetFlags flags){
-    releaseSets(pool);return vkResetDescriptorPool(d,pool,flags);
+    resources.sets.reset(pool);return vkResetDescriptorPool(d,pool,flags);
 }
 VkResult createImage(VkDevice d,const VkImageCreateInfo* i,const VkAllocationCallbacks* a,VkImage* out){
     auto r=vkCreateImage(d,i,a,out);
@@ -1166,7 +1132,7 @@ void destroySwapchain(VkDevice d,VkSwapchainKHR s,const VkAllocationCallbacks* a
 VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     uint32_t family;
     {
-        std::lock_guard guard(resources.mutex);
+        std::shared_lock guard(resources.mutex);
         family=lookup(resources.queues,q);
     }
     std::lock_guard guard(effects);
