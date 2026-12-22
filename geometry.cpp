@@ -224,13 +224,16 @@ void retire(const CachedMesh& m, uint64_t frame) {
     meshes.retired.push_back({std::max(frame, m.used), {}, m.vertices, m.vertexBytes});
     meshes.triangles -= m.triangles;
 }
-// Nothing reclaimed here is free before its retirement: it makes room for later.
-void reclaim(uint64_t frame) {
+void dropTiles(uint64_t frame, uint64_t idle) {
     std::erase_if(meshes.tiles, [&](auto& entry) {
-        if (entry.second.seen + 8 >= frame) return false;
+        if (entry.second.seen + idle >= frame) return false;
         retire(entry.second, frame);
         return true;
     });
+}
+// Nothing reclaimed here is free before its retirement: it makes room for later.
+void reclaim(uint64_t frame) {
+    dropTiles(frame, 8);
     std::erase_if(meshes.entries, [&](const auto& entry) {
         if (entry.second.used + 300 >= frame) return false;
         retire(entry.second, frame);
@@ -388,20 +391,26 @@ void finishUpgrade(VkCommandBuffer cb, uint64_t frame) {
     if (meshes.stage != Meshes::Measuring || vkGetEventStatus(meshes.device, meshes.measured) != VK_EVENT_SET) return;
     VkDeviceSize size;
     if (vkGetQueryPoolResults(meshes.device, meshes.size, 0, 1, sizeof(size), &size, sizeof(size), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
-    const auto it = meshes.tiles.find(meshes.upgrade.tile);
+    auto wanted = [&] {
+        const auto it = meshes.tiles.find(meshes.upgrade.tile);
+        return it != meshes.tiles.end() && it->second.built == meshes.upgrade.contents && !it->second.optimized ? &it->second : nullptr;
+    };
     Structure compact;
-    if (it != meshes.tiles.end() && it->second.built == meshes.upgrade.contents && !it->second.optimized && create(compact, size, frame)) {
+    // Finding room can drop idle tiles, this one included.
+    const bool made = wanted() && create(compact, size, frame);
+    auto* tile = wanted();
+    if (made && !tile) retire(compact, frame);
+    if (made && tile) {
         VkCopyAccelerationStructureInfoKHR copy{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
         copy.src = meshes.loose.handle;
         copy.dst = compact.handle;
         copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
         vkCmdCopyAccelerationStructureKHR(cb, &copy);
         // This frame's instances still name the old structure.
-        auto& tile = it->second;
-        retire(tile, frame);
-        static_cast<Structure&>(tile) = compact;
-        tile.toWorld = meshes.upgrade.toWorld;
-        tile.optimized = true;
+        retire(*tile, frame);
+        static_cast<Structure&>(*tile) = compact;
+        tile->toWorld = meshes.upgrade.toWorld;
+        tile->optimized = true;
         ++meshes.upgraded;
     }
     retire(meshes.loose, frame);
@@ -481,7 +490,9 @@ void copyOffers(VkCommandBuffer cb, uint64_t frame) {
 } // namespace
 
 VkDeviceSize meshCacheBytes(VkDeviceSize heap, bool shared) {
-    const auto bytes = std::min<VkDeviceSize>(320ull << 20, heap / (shared ? 512 : 72)) & ~(alignment - 1);
+    // A new structure takes about 210 bytes per triangle, an optimized one 70. The
+    // largest crowd scene draws 1.25 million static ones.
+    const auto bytes = std::min<VkDeviceSize>(448ull << 20, heap / (shared ? 512 : 54)) & ~(alignment - 1);
     return bytes < (24ull << 20) ? 0 : bytes;
 }
 void configureMeshes(VkDevice device, VkPhysicalDevice physical, const MeshRegion& region) {
@@ -687,6 +698,7 @@ void copyMeshes(VkCommandBuffer cb, uint64_t frame) {
         const VkMemoryBarrier result{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &result, 0, nullptr, 0, nullptr);
     }
+    dropTiles(frame, 60);
     finishUpgrade(cb, frame);
     readBoxes();
     copyOffers(cb, frame);

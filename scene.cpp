@@ -1129,7 +1129,7 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
         if(mergeMeshes(layer,placed.view,frame,placed.meshes,scene.instances))continue;
         // Out of room. Capture everything again until old meshes have retired.
         scene.incomplete|=1u<<layer;
-        scene.cachePause=frame+600;
+        scene.cachePause=frame+120;
         ++scene.pauses;
     }
     sealMaterials();
