@@ -62,6 +62,7 @@ struct Temporal {
     std::unique_ptr<std::byte[]> upscaleScratch, generationScratch;
     std::unique_ptr<FfxFsr3UpscalerContext> scaler;
     Fsr4 fsr4;
+    unsigned mode{};
     std::unique_ptr<FfxOpticalflowContext> flow;
     std::unique_ptr<FfxFrameInterpolationContext> interpolation;
     FfxInterface generation{};
@@ -207,7 +208,9 @@ struct Temporal {
         createTexture(previousDepth, render, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, false);
     }
 
-    void createUpscaler(VkExtent2D render, VkExtent2D display, bool useFsr4) {
+    void createUpscaler(VkExtent2D render, VkExtent2D display, unsigned upscaler) {
+        mode = upscaler;
+        const bool useFsr4 = mode >= 2;
         vkGetPhysicalDeviceMemoryProperties(device.physical, &memory);
         createPrepareDescriptors();
         createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, 0, true);
@@ -216,7 +219,7 @@ struct Temporal {
         const auto outputFormat = same(render, display) ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
         createTexture(upscaled, display, outputFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, useFsr4);
         if (useFsr4) {
-            check(fsr4.create(device, render, display), "create FSR 4.1.2 upscaler");
+            check(fsr4.create(device, render, display, mode == 3), "create FSR 4.1.2 upscaler");
             return;
         }
         createIntermediates(render);
@@ -474,22 +477,22 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
             active->device = device;
             if (!yami_ffx_load_vulkan(downstream, device.instance))
                 throw Failure{"load downstream Vulkan functions", VK_ERROR_INITIALIZATION_FAILED};
-            active->createUpscaler(render, frame.outputSize, frame.fsr4);
+            active->createUpscaler(render, frame.outputSize, frame.upscaler);
         }
         // The host retires the previous context at idle on a resize or upscaler change.
-        if (active->failed || bool(active->fsr4) != frame.fsr4 ||
+        if (active->failed || active->mode != frame.upscaler ||
             !same(active->motion.image.size, render) || !same(active->upscaled.image.size, frame.outputSize))
             return {};
         return active->dispatch(cmd, frame);
     } catch (const Failure& e) {
         std::fprintf(stderr, "[sotr-native] %s failed (%d); %s\n", e.operation, e.code,
-                     frame.fsr4 ? "disabling FSR 4 for this session" : "disabling temporal processing until teardown");
+                     frame.upscaler >= 2 ? "disabling FSR 4 for this session" : "disabling temporal processing until teardown");
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[sotr-native] out of memory initializing FidelityFX\n");
     }
     // A failed SDK dispatch may already be recorded. Keep its resources alive until device idle.
     if (active) active->failed = true;
-    if (frame.fsr4) disableFsr4();
+    if (frame.upscaler >= 2) disableFsr4();
     return {};
 }
 

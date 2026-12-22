@@ -111,7 +111,7 @@ struct ChoiceList {
 };
 static_assert(sizeof(ChoiceList) == 16 && offsetof(ChoiceList, items) == 8);
 using SetChoices = void (*)(void*, const LiteralList*, bool, unsigned);
-constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8"};
+constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite"};
 constexpr Literal qualityNames[] = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Custom"};
 constexpr Literal shadowNames[] = {"Off", "Medium", "High", "Ultra"};
 // ResolutionModifier is an area fraction in thousandths, not a linear percentage.
@@ -221,11 +221,11 @@ void syncDisplay(void* container) {
                 setDisabled(cell, !selected(Upscaling) || displaySettings(nxApp()).scaleLocked);
             setValue(container, rowIds[i], qualityIndex(menu->scale.quality));
         } else if (f == Upscaling) {
-            const unsigned count = fsr4Supported() ? 3u : 2u;
+            const unsigned count = fsr4Supported() ? 4u : 2u;
             if (menu->upscalerCount == count) {
                 setValue(container, rowIds[i], upscaler());
             } else if (void* cell = findCell(container, rowIds[i])) {
-                // The renderer can withdraw INT8 while this panel is hidden.
+                // The renderer can withdraw FSR 4 while this panel is hidden.
                 const LiteralList names{count, 0, upscalerNames};
                 field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &names, !supported(f), upscaler());
                 menu->upscalerCount = count;

@@ -12,6 +12,7 @@ struct Device {
     PFN_vkGetDeviceProcAddr deviceProc;
     PFN_vkSetDeviceLoaderData setLoaderData;
     uint32_t cutouts; // Combined image samplers available to each ray pass.
+    bool geometry; // Geometry shaders may store to buffers.
     VkExtent2D outputExtent{};
 };
 struct Image {
@@ -32,7 +33,7 @@ struct TemporalFrame {
     uint64_t serial;
     bool generate;
     bool directColor;
-    bool fsr4;
+    unsigned upscaler; // As upscaler(), never Off.
 };
 struct Output {
     Image upscaled, generated;

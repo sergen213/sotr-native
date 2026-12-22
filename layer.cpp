@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -85,7 +86,40 @@ struct Command {
     Image hud{}, lut{}, sceneOverlay{};
     VkDescriptorBufferInfo constants{};
 };
+// Worker threads record thousands of descriptor writes per frame. One lock for
+// all of them queued the workers behind each other for longer than they worked.
+template<class Key,class Value> class Sharded {
+    struct alignas(64) Shard {
+        std::mutex mutex;
+        std::unordered_map<Key,Value> entries;
+    } shards[64];
+    Shard& shard(Key key) { return shards[std::hash<Key>{}(key)*0x9e3779b97f4a7c15u>>58]; }
+public:
+    template<class Write> void write(Key key,Write&& write) {
+        auto& s=shard(key);
+        std::lock_guard guard(s.mutex);
+        write(s.entries[key]);
+    }
+    std::optional<Value> find(Key key) {
+        auto& s=shard(key);
+        std::lock_guard guard(s.mutex);
+        auto it=s.entries.find(key);
+        return it==s.entries.end()?std::nullopt:std::optional<Value>(it->second);
+    }
+    std::optional<Value> take(Key key) {
+        auto& s=shard(key);
+        std::lock_guard guard(s.mutex);
+        auto node=s.entries.extract(key);
+        return node?std::optional<Value>(std::move(node.mapped())):std::nullopt;
+    }
+    void erase(Key key) {
+        auto& s=shard(key);
+        std::lock_guard guard(s.mutex);
+        s.entries.erase(key);
+    }
+};
 struct Resources {
+    // Never taken while holding a shard. The reverse order is fine.
     std::mutex mutex;
     std::unordered_map<VkImage, ImageInfo> images;
     std::unordered_map<VkImage,VkFormat> shadowImages;
@@ -98,8 +132,8 @@ struct Resources {
     std::unordered_map<VkDeviceMemory, Mapping> maps;
     std::unordered_map<VkSampler,VkCompareOp> samplers;
     std::unordered_map<VkDescriptorUpdateTemplate, Template> templates;
-    std::unordered_map<VkDescriptorSet, Bindings> sets;
-    std::unordered_map<VkDescriptorPool,std::vector<VkDescriptorSet>> pools;
+    Sharded<VkDescriptorSet, Bindings> sets;
+    Sharded<VkDescriptorPool,std::vector<VkDescriptorSet>> pools;
     std::unordered_map<VkCommandBuffer,VkCommandPool> commandPools;
     uint64_t nextRecording{};
     std::unordered_map<VkShaderModule,uint64_t> modules;
@@ -117,7 +151,7 @@ PFN_vkGetInstanceProcAddr nextInstance;
 PFN_vkGetDeviceProcAddr nextDevice;
 VkSwapchainKHR swapchain;
 VkSwapchainCreateInfoKHR surface{};
-uint32_t surfaceMinImages{};
+uint32_t surfaceMinImages{}, pushLimit{};
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, antiLagAvailable{}, cortaoAvailable{};
 std::atomic<bool> rt{}, fg{};
 std::atomic<unsigned> fsr{};
@@ -129,7 +163,7 @@ std::condition_variable outputConsumed;
 std::thread::id presenter;
 uint64_t serial{1}, scaled{}, composed{};
 VkExtent2D inputSize{};
-bool inputFsr4{};
+unsigned inputUpscaler{};
 Output output{};
 bool ready{}, displayed{};
 // UnregisterResourcesVK retires D's views when recording D+3. FSR 4 + FG
@@ -217,8 +251,8 @@ void restore(VkCommandBuffer cb,const Command& cmd) {
 void rememberProjection(const BoundSet& s,unsigned slot,uint32_t x,uint32_t y){
     std::lock_guard guard(resources.mutex);
     auto it=resources.sets.find(s.set);
-    if(it==resources.sets.end())return;
-    auto info=buffer(s,it->second,slot);
+    if(!it)return;
+    auto info=buffer(s,*it,slot);
     if(info.range==112*16 && resources.maps.contains(lookup(resources.buffers,info.buffer).memory))
         resources.projection={info,x,y};
 }
@@ -231,8 +265,8 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         const auto p=std::exchange(resources.projection,{});
         const auto& s=cmd.computeSet;
         auto it=resources.sets.find(s.set);
-        if(it==resources.sets.end())return;
-        auto& b=it->second;
+        if(!it)return;
+        auto& b=*it;
         f.color=image(b,2); f.velocity=image(b,4); f.depth=image(b,5);
         f.directColor=lookup(resources.views,f.color.view).whole;
         auto size=f.color.size;
@@ -263,15 +297,15 @@ void onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     f.outputSize=surface.imageExtent;
     if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return;
     if(fences[slot] && vkWaitForFences(gpu.device,1,&fences[slot],VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return;
-    f.fsr4=mode==2;
+    f.upscaler=mode;
     // Caster draws for this frame may already be recorded against the live scene.
-    if(!same(inputSize,f.color.size) || inputFsr4!=f.fsr4){
+    if(!same(inputSize,f.color.size) || inputUpscaler!=mode){
         if(inputSize.width)resetTemporal();
         std::fprintf(stderr,"[SOTR] Render size %ux%u -> %ux%u (direct color %d, FSR %u)\n",
                      f.color.size.width,f.color.size.height,f.outputSize.width,f.outputSize.height,f.directColor,mode);
     }
     inputSize=f.color.size;
-    inputFsr4=f.fsr4;
+    inputUpscaler=mode;
     f.serial=serial; f.generate=fg;
     output=temporal(gpu,cb,f);
     ready=output.upscaled.image!=VK_NULL_HANDLE;
@@ -290,8 +324,8 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
             if(target.layout==VK_IMAGE_LAYOUT_UNDEFINED)return false;
         }else{
             auto it=resources.sets.find(cmd.computeSet.set);
-            if(it==resources.sets.end())return false;
-            target=image(it->second,2);
+            if(!it)return false;
+            target=image(*it,2);
             if(target.format!=VK_FORMAT_R8G8B8A8_UNORM || target.layout!=VK_IMAGE_LAYOUT_GENERAL)return false;
         }
     }
@@ -351,8 +385,8 @@ ShadowFrame getShadow(VkCommandBuffer cb,Command& cmd) {
     auto it=resources.sets.find(set.set);
     auto target=lookup(resources.targets,cmd.framebuffer);
     auto layouts=lookup(resources.sunLayouts,cmd.pass);
-    if(it==resources.sets.end() || !target.mask || !layouts.mask || !layouts.depth)return {};
-    const auto& b=it->second;
+    if(!it || !target.mask || !layouts.mask || !layouts.depth)return {};
+    const auto& b=*it;
     ShadowFrame f{};
     f.mask={target.image,target.mask,lookup(resources.images,target.image).size,VK_FORMAT_R8_UNORM,layouts.mask};
     f.maskLayer=target.layer;
@@ -399,8 +433,8 @@ void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         std::lock_guard guard(resources.mutex);
         const auto& set=cmd.computeSet;
         auto it=resources.sets.find(set.set);
-        if(it==resources.sets.end())return;
-        const auto& b=it->second;
+        if(!it)return;
+        const auto& b=*it;
         f.depth=image(b,2);
         f.mask=image(b,6);
         if(!f.depth.view || !f.mask.view || !same(f.depth.size,f.mask.size) ||
@@ -426,8 +460,8 @@ bool onCortao(VkCommandBuffer cb,const Command& cmd,uint32_t x,uint32_t y) {
         std::lock_guard guard(resources.mutex);
         const auto& set=cmd.computeSet;
         auto it=resources.sets.find(set.set);
-        if(it==resources.sets.end())return false;
-        const auto& b=it->second;
+        if(!it)return false;
+        const auto& b=*it;
         camera=buffer(set,b,1);
         depth=image(b,2);
         normals=image(b,3);
@@ -468,8 +502,8 @@ void cmdEndQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index){
 bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cutout& out){
     std::lock_guard guard(resources.mutex);
     const auto it=resources.sets.find(set.set);
-    if(it==resources.sets.end() || it->second.dynamicCount!=set.count)return false;
-    const auto& b=it->second;
+    if(!it || it->dynamicCount!=set.count)return false;
+    const auto& b=*it;
     using M=CasterMaterial;
     const bool dual=material==M::MaskedAlpha || material==M::Layered ||
                     material==M::LayeredDetail || material==M::LayeredTerrain;
@@ -534,7 +568,7 @@ bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cu
     return bind(out.image,fade || material==M::FadeAlpha?4:3);
 }
 template<class Draw>
-void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,bool indexed,Draw draw){
+void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t firstInstance,bool indexed,Draw draw){
     auto& cmd=commands[cb];
     if(!cmd.casting || !count || !instances)return draw();
     if(!cmd.caster.pipeline && !cmd.activeQueries) {
@@ -546,6 +580,7 @@ void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,bool index
     const auto material=cmd.caster.material;
     const uint64_t triangles=cmd.caster.strip?count-std::min(count,2u):count/3;
     Cutout cutout;
+    bool captured=false;
     if(cmd.activeQueries || !cmd.caster.pipeline ||
        (material!=CasterMaterial::Opaque && (!gpu.cutouts || !getCutout(cmd.graphics[1],material,instances,cutout)))) {
         cmd.stream.end(cb);
@@ -553,10 +588,13 @@ void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,bool index
     } else if(!cutout.visible) {
         // The alternate LOD owns this draw. Keep its original raster pass.
         cmd.stream.end(cb);
-    } else if(!beginStream(cb,cmd.stream,triangles*instances,textured(material)?&cutout:nullptr,
-                           indexed && cmd.caster.restart)) {
-        cmd.stream.end(cb);
+    } else {
+        captured=beginStream(cb,cmd.stream,cmd.caster,triangles,instances,firstInstance,
+                             textured(material)?&cutout:nullptr,indexed && cmd.caster.restart);
+        if(!captured)cmd.stream.end(cb);
     }
+    // Push constants outlive a draw. Never repeat the previous one's range.
+    if(!captured && cmd.caster.direct)cmd.caster.push(cb,{});
     draw();
     if(cmd.stream.counter)cmd.stream.end(cb);
 }
@@ -566,15 +604,16 @@ void indirectDraw(VkCommandBuffer cb,Args... args) {
     auto& cmd=commands[cb];
     if(cmd.casting) {
         cmd.stream.end(cb);
+        if(cmd.caster.direct)cmd.caster.push(cb,{});
         skipCaster(cb);
     }
     fn(cb,args...);
 }
 void cmdDrawIndexed(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t first,int32_t offset,uint32_t base){
-    captureDraw(cb,count,instances,true,[&]{vkCmdDrawIndexed(cb,count,instances,first,offset,base);});
+    captureDraw(cb,count,instances,base,true,[&]{vkCmdDrawIndexed(cb,count,instances,first,offset,base);});
 }
 void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t first,uint32_t base){
-    captureDraw(cb,vertices,instances,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
+    captureDraw(cb,vertices,instances,base,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
     if(!active || (vertices!=3 && vertices!=4))return;
     auto& cmd=commands[cb];
     if(fsr && cmd.ps==resolve) cmd.nativeResolve=true;
@@ -585,14 +624,14 @@ void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t fi
         std::lock_guard guard(resources.mutex);
         auto& s=cmd.graphics[1];
         auto it=resources.sets.find(s.set);
-        if(it==resources.sets.end())return;
-        cmd.hud=image(it->second,2);cmd.lut=image(it->second,3);
-        cmd.sceneOverlay=cmd.ps==layeredComposite ? image(it->second,4) : Image{};
-        cmd.constants=buffer(s,it->second,0);
+        if(!it)return;
+        cmd.hud=image(*it,2);cmd.lut=image(*it,3);
+        cmd.sceneOverlay=cmd.ps==layeredComposite ? image(*it,4) : Image{};
+        cmd.constants=buffer(s,*it,0);
     }else if(trace && fg && cmd.ps && cmd.ps!=sun && cmd.ps!=resolve){
         std::lock_guard guard(resources.mutex);
         const auto it=resources.sets.find(cmd.graphics[1].set);
-        if(it!=resources.sets.end() && image(it->second,3).format==VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+        if(it && image(*it,3).format==VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
            resources.reported.insert(cmd.ps).second)
             std::fprintf(stderr,"[SOTR] Unmatched fullscreen LUT candidate %016lx\n",cmd.ps);
     }
@@ -709,17 +748,14 @@ void cmdBindDescriptorSets(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeli
     auto& cmd=commands[cb];
     bool compute=point==VK_PIPELINE_BIND_POINT_COMPUTE;
     if(compute && first!=0)return;
-    // The sole set always consumes all offsets. Don't serialize the worker
-    // threads on descriptor metadata on every draw.
-    std::unique_lock guard(resources.mutex,std::defer_lock);
-    if(count>1 && dynamicCount)guard.lock();
+    // The sole set always consumes all offsets, without a metadata lookup.
     unsigned index=0;
     for(unsigned j=0;j<count && first+j<(compute?1u:2u);j++){
         auto& dst=compute?cmd.computeSet:cmd.graphics[first+j];
         unsigned n=dynamicCount-index;
         if(n && j+1!=count){
             auto it=resources.sets.find(sets[j]);
-            n=it==resources.sets.end()?0u:it->second.dynamicCount;
+            n=it?it->dynamicCount:0u;
         }
         if(n>dynamicCount-index || n>std::size(dst.offsets)){dst={};return;}
         dst.set=sets[j];dst.layout=layout;dst.count=n;
@@ -753,37 +789,45 @@ VkResult createDescriptorUpdateTemplate(VkDevice device,const VkDescriptorUpdate
     }
     return result;
 }
+// Entries keep their address until the template is destroyed.
+std::atomic<uint64_t> templateVersion{1};
+const Template* templateFor(VkDescriptorUpdateTemplate handle) {
+    struct Entry { VkDescriptorUpdateTemplate handle; uint64_t version; const Template* data; };
+    thread_local Entry cache[256]{};
+    auto& entry=cache[std::hash<VkDescriptorUpdateTemplate>{}(handle)>>4 & 255];
+    const auto version=templateVersion.load(std::memory_order_acquire);
+    if(entry.handle!=handle || entry.version!=version){
+        std::lock_guard guard(resources.mutex);
+        const auto it=resources.templates.find(handle);
+        entry={handle,version,it==resources.templates.end()?nullptr:&it->second};
+    }
+    return entry.data;
+}
 void updateDescriptorSetWithTemplate(VkDevice d,VkDescriptorSet set,VkDescriptorUpdateTemplate t,const void* src){
     vkUpdateDescriptorSetWithTemplate(d,set,t,src);
-    std::lock_guard guard(resources.mutex);
-    auto i=resources.templates.find(t);
-    if(i==resources.templates.end())return;
-    auto& b=resources.sets[set];b.dynamicCount=i->second.dynamicCount;
-    b.dynamicIndex=i->second.dynamicIndex;
-    for(const auto& e:i->second.fields){
-        auto data=static_cast<const unsigned char*>(src)+e.offset;
-        if(e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-            std::memcpy(&b.images[e.dstBinding],data,sizeof(VkDescriptorImageInfo));
-        else if(e.dstBinding<std::size(b.buffers) && e.descriptorType>=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-                e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
-            std::memcpy(&b.buffers[e.dstBinding],data,sizeof(VkDescriptorBufferInfo));
-    }
+    const auto* layout=templateFor(t);
+    if(!layout)return;
+    resources.sets.write(set,[&](Bindings& b){
+        b.dynamicCount=layout->dynamicCount;
+        b.dynamicIndex=layout->dynamicIndex;
+        for(const auto& e:layout->fields){
+            auto data=static_cast<const unsigned char*>(src)+e.offset;
+            if(e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                std::memcpy(&b.images[e.dstBinding],data,sizeof(VkDescriptorImageInfo));
+            else if(e.dstBinding<std::size(b.buffers) && e.descriptorType>=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                    e.descriptorType<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+                std::memcpy(&b.buffers[e.dstBinding],data,sizeof(VkDescriptorBufferInfo));
+        }
+    });
 }
 VkResult allocateDescriptorSets(VkDevice d,const VkDescriptorSetAllocateInfo* i,VkDescriptorSet* out){
     auto r=vkAllocateDescriptorSets(d,i,out);
-    if(!r){
-        std::lock_guard guard(resources.mutex);
-        auto& pool=resources.pools[i->descriptorPool];
-        pool.insert(pool.end(),out,out+i->descriptorSetCount);
-    }
+    if(!r)resources.pools.write(i->descriptorPool,[&](auto& pool){pool.insert(pool.end(),out,out+i->descriptorSetCount);});
     return r;
 }
 void releaseSets(VkDescriptorPool pool){
-    std::lock_guard guard(resources.mutex);
-    auto it=resources.pools.find(pool);
-    if(it==resources.pools.end())return;
-    for(auto set:it->second)resources.sets.erase(set);
-    resources.pools.erase(it);
+    if(const auto sets=resources.pools.take(pool))
+        for(auto set:*sets)resources.sets.erase(set);
 }
 void destroyDescriptorPool(VkDevice d,VkDescriptorPool pool,const VkAllocationCallbacks* a){
     releaseSets(pool);vkDestroyDescriptorPool(d,pool,a);
@@ -918,6 +962,32 @@ VkResult createShaderModule(VkDevice d,const VkShaderModuleCreateInfo* i,const V
     }
     return r;
 }
+// Reserve room for the caster range behind the game's own push constants.
+// Every layout gets it, so layouts that were compatible remain so.
+VkResult createPipelineLayout(VkDevice d,const VkPipelineLayoutCreateInfo* i,const VkAllocationCallbacks* a,VkPipelineLayout* out){
+    std::vector<VkPushConstantRange> ranges(i->pPushConstantRanges,i->pPushConstantRanges+i->pushConstantRangeCount);
+    VkPushConstantRange ours{VK_SHADER_STAGE_GEOMETRY_BIT,0,sizeof(CapturePush)};
+    for(const auto& range:ranges)ours.offset=std::max(ours.offset,(range.offset+range.size+7)&~7u);
+    if(!gpu.geometry || d!=gpu.device || ours.offset+ours.size>pushLimit)return vkCreatePipelineLayout(d,i,a,out);
+    // A stage may appear in only one range. Extend the game's if it has ours.
+    auto shared=std::find_if(ranges.begin(),ranges.end(),
+                             [&](const auto& range){return range.stageFlags&ours.stageFlags;});
+    if(shared==ranges.end())ranges.push_back(ours);
+    else {
+        shared->size=ours.offset+ours.size-shared->offset;
+        ours.stageFlags=shared->stageFlags;
+    }
+    auto info=*i;
+    info.pushConstantRangeCount=uint32_t(ranges.size());
+    info.pPushConstantRanges=ranges.data();
+    auto r=vkCreatePipelineLayout(d,&info,a,out);
+    if(!r)rememberCasterLayout(*out,ours);
+    return r;
+}
+void destroyPipelineLayout(VkDevice d,VkPipelineLayout layout,const VkAllocationCallbacks* a){
+    if(gpu.geometry)forgetCasterLayout(layout);
+    vkDestroyPipelineLayout(d,layout,a);
+}
 VkResult createGraphicsPipelines(VkDevice d,VkPipelineCache cache,uint32_t count,const VkGraphicsPipelineCreateInfo* infos,const VkAllocationCallbacks* a,VkPipeline* out){
     auto r=vkCreateGraphicsPipelines(d,cache,count,infos,a,out);
     if(!r)for(unsigned i=0;i<count;i++){
@@ -977,7 +1047,7 @@ DESTROY(Sampler,samplers,)
 DESTROY(ImageView,views,)
 DESTROY(Image,images,{std::lock_guard guard(resources.mutex);resources.shadowImages.erase(obj);})
 DESTROY(Buffer,buffers,)
-DESTROY(DescriptorUpdateTemplate,templates,)
+DESTROY(DescriptorUpdateTemplate,templates,templateVersion.fetch_add(1,std::memory_order_release))
 #undef DESTROY
 
 void getDeviceQueue(VkDevice d,uint32_t family,uint32_t index,VkQueue* out){
@@ -1211,6 +1281,14 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
        add(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && add(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
        add(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     if(rtAvailable)config=requested;
+    // Captures casters without transform feedback, which stays as the fallback.
+    gpu.geometry=rtAvailable && features.features.geometryShader && features.features.vertexPipelineStoresAndAtomics;
+    if(gpu.geometry && !base){
+        core.geometryShader=core.vertexPipelineStoresAndAtomics=VK_TRUE;
+        config.pEnabledFeatures=&core;
+    }
+    gpu.geometry=gpu.geometry && core.geometryShader && core.vertexPipelineStoresAndAtomics;
+    pushLimit=props.limits.maxPushConstantsSize;
     // Only set 0 is pushed. The sampler array in set 1 still counts toward stage limits.
     VkPhysicalDevicePushDescriptorPropertiesKHR descriptors{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
     VkPhysicalDeviceSubgroupSizeControlProperties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
@@ -1297,6 +1375,8 @@ PFN_vkVoidFunction route(const char* n){
     PROC(CreateShaderModule,createShaderModule);
     PROC(CreateComputePipelines,createComputePipelines);
     PROC(CreateGraphicsPipelines,createGraphicsPipelines);
+    PROC(CreatePipelineLayout,createPipelineLayout);
+    PROC(DestroyPipelineLayout,destroyPipelineLayout);
     PROC(DestroyShaderModule,destroyShaderModule);
     PROC(DestroyPipeline,destroyPipeline);
     PROC(CreateDescriptorUpdateTemplate,createDescriptorUpdateTemplate);

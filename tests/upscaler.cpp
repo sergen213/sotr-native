@@ -62,6 +62,15 @@ bool regression() {
         }) &&
         session("restored INT8 and FG", [] {
             if (upscaler() != 2 || !selected(Generation)) return false;
+            select(Upscaling, 3, savedScale());
+            return upscaler() == 3 && selected(Generation);
+        }) &&
+        session("unsupported Lite", [] {
+            configureGraphics(true, true, true, true, true, false);
+            return upscaler() == 1 && selected(Generation);
+        }) &&
+        session("restored Lite and FG", [] {
+            if (upscaler() != 3 || !selected(Generation) || shadowQuality() != 3) return false;
             select(Upscaling, 1, savedScale());
             if (upscaler() != 1 || !selected(Generation)) return false;
             select(Upscaling, 0, savedScale());

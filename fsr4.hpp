@@ -11,7 +11,7 @@ public:
     Fsr4(const Fsr4&) = delete;
     Fsr4& operator=(const Fsr4&) = delete;
     explicit operator bool() const { return context != nullptr; }
-    int create(const Device&, VkExtent2D render, VkExtent2D display);
+    int create(const Device&, VkExtent2D render, VkExtent2D display, bool lite);
     int dispatch(VkCommandBuffer, const TemporalFrame&, const Image& color, const Image& depth,
                  const Image& motion, const Image& output, float milliseconds, bool reset);
 };

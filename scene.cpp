@@ -80,6 +80,7 @@ struct Structure {
 };
 constexpr auto xfbStage = VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
 constexpr auto xfbWrite = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+constexpr VkPipelineStageFlags geometryStage = VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
 constexpr auto buildStage = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 constexpr auto asRead = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 constexpr auto asWrite = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
@@ -103,6 +104,7 @@ struct Pass {
 };
 struct Scene {
     VkDevice device{};
+    VkPipelineStageFlags captureStages{}; // Every stage that can write caster vertices.
     VkBuffer buffer{};
     VkDeviceMemory memory{};
     VkDeviceAddress address{};
@@ -228,6 +230,7 @@ bool allocate(const Device& d,const VkPhysicalDeviceMemoryProperties& memory,uin
               const VkPhysicalDeviceLimits& limits,VkDeviceSize scratchAlignment,VkDeviceSize maxBytes,
               VkExtent2D extent,bool shared) {
     scene.device=d.device;
+    scene.captureStages=xfbStage|(d.geometry?geometryStage:0u);
     for(auto& table:scene.tables)table.textureLimit=d.cutouts;
     // Keep the near solids budget independent of the surface grid. The
     // outer foliage alone can exceed both inner cascades together. Overflow
@@ -514,7 +517,8 @@ void sealMaterials() {
 // A restart token consumes an index without emitting a triangle. Never let
 // the BLAS see stale positions from the preceding use of this slot.
 void finishStrips(VkCommandBuffer cb,VkDeviceSize offset) {
-    barrier(cb,xfbStage,computeStage,xfbWrite|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+    barrier(cb,scene.captureStages,computeStage,
+            xfbWrite|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT|VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,scene.stripPipeline);
     const VkDescriptorBufferInfo counters{scene.buffer,offset+scene.slotBytes-counterBytes,counterBytes};
@@ -548,7 +552,7 @@ void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=
         ++count;
     }
     // Wait for vertex writes and previous queries before reusing AS storage and scratch.
-    barrier(cb,xfbStage|VK_PIPELINE_STAGE_TRANSFER_BIT|buildStage|computeStage,buildStage|computeStage,
+    barrier(cb,scene.captureStages|VK_PIPELINE_STAGE_TRANSFER_BIT|buildStage|computeStage,buildStage|computeStage,
             xfbWrite|VK_ACCESS_TRANSFER_WRITE_BIT|asWrite|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT|asRead|asWrite);
     vkCmdBuildAccelerationStructuresKHR(cb,count,infos,ranges);
@@ -722,7 +726,8 @@ bool beginCasters(const Device& d,VkCommandBuffer cb,VkImage atlas,uint32_t laye
     auto& pass=scene.passes.emplace_back(Pass{cb,frame,layer});
     // Even a discarded frame can have issued feedback writes into this slot.
     constexpr auto writes=xfbWrite|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
-    barrier(cb,buildStage|xfbStage|computeStage,xfbStage,writes|VK_ACCESS_SHADER_WRITE_BIT,writes);
+    barrier(cb,buildStage|scene.captureStages|computeStage,scene.captureStages,writes|VK_ACCESS_SHADER_WRITE_BIT,
+            writes|(scene.captureStages&geometryStage?VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT):0u));
     if(scene.sampleReady && scene.selected==samples && scene.issued<samples) {
         pass.query=scene.issued++;
         vkCmdResetQueryPool(cb,scene.queries,pass.query,1);
@@ -739,7 +744,12 @@ void skipCaster(VkCommandBuffer cb) {
         scene.incomplete|=1u<<pass->layer;
     }
 }
-bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,uint64_t triangles,const Cutout* cutout,bool restart) {
+bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipeline& caster,uint64_t triangles,
+                 uint32_t instances,uint32_t firstInstance,const Cutout* cutout,bool restart) {
+    const auto perInstance=triangles;
+    // Without an instance index every instance draws the same triangles.
+    // Let them all store one copy, unless each needs its own alpha cutoff.
+    if(!caster.direct || caster.instanced || (cutout && cutout->instanceCount))triangles*=instances;
     if(!triangles)return false;
     std::lock_guard lock(mutex);
     auto pass=passFor(cb);
@@ -748,7 +758,7 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,uint64_t triangles,
     auto& stream=scene.streams[pass->layer+(cutout?shadowCascades:0)];
     const auto size=triangleBytes*(cutout?2:1);
     const uint32_t bit=1u<<pass->layer;
-    if(triangles>stream.capacity-stream.count || triangles*size>scene.maxFeedbackBytes) {
+    if(triangles>stream.capacity-stream.count || (!caster.direct && triangles*size>scene.maxFeedbackBytes)) {
         scene.dropped+=triangles;
         scene.incomplete|=bit;
         return false;
@@ -797,20 +807,23 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,uint64_t triangles,
         feedback.counterOffset=(pass->frame%slots+1)*scene.slotBytes-counterBytes+scene.stripCount*sizeof(uint32_t);
         scene.strips[scene.stripCount++]={pass->layer,stream.count,uint32_t(triangles)};
     }
-    // Restart-free lists and strips have an exact post-assembly length. Keep
-    // capturing consecutive draws until another worker reserves a gap, the
-    // binding runs out, or the caller changes graphics pipeline.
-    pass->expected+=uint32_t(triangles);
     const VkDeviceSize offset=pass->frame%slots*scene.slotBytes+stream.offset+stream.count*size;
-    const VkDeviceSize end=offset+triangles*size;
-    if(feedback.next!=offset || end>feedback.limit) {
-        if(!restart)feedback.end(cb);
-        const auto bytes=restart?triangles*size:std::min(scene.maxFeedbackBytes,(stream.capacity-stream.count)*size);
-        vkCmdBindTransformFeedbackBuffersEXT(cb,0,1,&scene.buffer,&offset,&bytes);
-        vkCmdBeginTransformFeedbackEXT(cb,0,0,nullptr,nullptr);
-        feedback.limit=offset+bytes;
+    if(caster.direct)caster.push(cb,{scene.address+offset,uint32_t(perInstance),firstInstance});
+    else {
+        // Restart-free lists and strips have an exact post-assembly length. Keep
+        // capturing consecutive draws until another worker reserves a gap, the
+        // binding runs out, or the caller changes graphics pipeline.
+        pass->expected+=uint32_t(triangles);
+        const VkDeviceSize end=offset+triangles*size;
+        if(feedback.next!=offset || end>feedback.limit) {
+            if(!restart)feedback.end(cb);
+            const auto bytes=restart?triangles*size:std::min(scene.maxFeedbackBytes,(stream.capacity-stream.count)*size);
+            vkCmdBindTransformFeedbackBuffersEXT(cb,0,1,&scene.buffer,&offset,&bytes);
+            vkCmdBeginTransformFeedbackEXT(cb,0,0,nullptr,nullptr);
+            feedback.limit=offset+bytes;
+        }
+        feedback.next=end;
     }
-    feedback.next=end;
     stream.count+=uint32_t(triangles);
     scene.used+=uint32_t(triangles);
     ++scene.draws;

@@ -1,6 +1,6 @@
 # sotr-native
 
-An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4 and FSR 4.1.2 INT8 upscaling, frame generation, AMD Anti-Lag 2, ray-traced shadows and CORTAO to the game’s own menus.
+An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4 and FSR 4.1.2 upscaling (INT8 and Lite), frame generation, AMD Anti-Lag 2, ray-traced shadows and CORTAO to the game’s own menus.
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version.
 
@@ -71,7 +71,7 @@ cmake --build build -j4
 
 CMake builds only the required [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) components and generates `build/ffx/ffx_shader_blobs.cpp` using [ETI Yami](https://github.com/sergen213/etiyami). [OpenUnderworld](https://github.com/sergen213/openunderworld) supplies the Anti-Lag helper and Daniel Isheden’s [CORTAO](https://github.com/theagentd/CORTAO). You don’t need to build either game.
 
-FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) native provider. The build reads the [AMD SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0) Vulkan upscaler DLL as data, verifies its hash and embeds the Full INT8 shaders and model in `sotr-native.so`. No Windows DLL, Wine or Proton is needed at runtime.
+FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) native provider. The build reads the [AMD SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0) Vulkan upscaler DLL as data, verifies its hash and embeds the Full INT8 and Lite shaders and models in `sotr-native.so`. No Windows DLL, Wine or Proton is needed at runtime.
 
 For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk` and `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
@@ -115,13 +115,13 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 
 | In-game menu | What to expect |
 | --- | --- |
-| **Display**, below AMD FidelityFX CAS | Select **TAA**, then choose **Off**, **FSR 3.1.4** or **FSR 4.1.2 INT8**. Both upscalers use **FSR Quality** instead of the resolution modifier. **Native AA** renders at full resolution. |
+| **Display**, below AMD FidelityFX CAS | Select **TAA**, then choose **Off**, **FSR 3.1.4**, **FSR 4.1.2 INT8** or **FSR 4.1.2 Lite**. Lite is AMD’s smaller network: faster than INT8, with slightly less detail. All upscalers use **FSR Quality** instead of the resolution modifier. **Native AA** renders at full resolution. |
 | **Display → Frame Generation** | Enabling it turns on FSR. Turning off FSR turns off frame generation. Menus and loading screens don’t use generated frames. |
 | **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
 | **Graphics → Ambient Occlusion** | Choose **CORTAO** for screen-space contact shading or **BTAO** for the original effect. Neither requires hardware ray tracing. |
 
-FSR 3.1.4 remains the default. FSR 4.1.2 INT8 needs Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
+FSR 3.1.4 remains the default. Both FSR 4.1.2 choices need Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
 
 On supported hardware, ray-traced shadows start at **High**. Frame generation, Anti-Lag and CORTAO start off. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
 

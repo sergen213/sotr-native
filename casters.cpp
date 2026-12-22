@@ -72,8 +72,196 @@ DepthTap depthTap(Words code, size_t body, uint32_t entry, uint32_t output, uint
     return {};
 }
 
-std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation) {
+// What a pass-through geometry shader must forward from a vertex shader.
+struct Interface {
+    struct Varying { uint32_t location; char kind; };
+    std::vector<Varying> varyings;
+    uint32_t position{}, instance{}, uv{}; // Zero: gl_Position, first instance, no UV.
+};
+constexpr uint32_t word(uint32_t count, uint32_t op) { return count << SpvWordCountShift | op; }
+
+// Store triangle N of instance I at address + (I * perInstance + N) * stride,
+// the same tightly packed layout as transform feedback, in any order.
+std::vector<uint32_t> captureGeometry(const Interface& io, uint32_t pushOffset) {
+    std::vector<uint32_t> head{SpvMagicNumber, 0x10500, 0, 0, 0}, marks, types, body;
+    uint32_t bound = 1;
+    auto emit = [](std::vector<uint32_t>& out, uint32_t op, std::initializer_list<uint32_t> args) {
+        out.push_back(word(uint32_t(args.size()) + 1, op));
+        out.insert(out.end(), args);
+    };
+    auto declare = [&](uint32_t op, std::initializer_list<uint32_t> args) {
+        const auto id = bound++;
+        types.push_back(word(uint32_t(args.size()) + 2, op));
+        types.push_back(id);
+        types.insert(types.end(), args);
+        return id;
+    };
+    auto constant = [&](uint32_t type, uint32_t value) {
+        const auto id = bound++;
+        emit(types, SpvOpConstant, {type, id, value});
+        return id;
+    };
+    std::vector<uint32_t> interfaces;
+    auto variable = [&](uint32_t type, SpvStorageClass storage) {
+        const auto pointer = declare(SpvOpTypePointer, {uint32_t(storage), type}), id = bound++;
+        emit(types, SpvOpVariable, {pointer, id, uint32_t(storage)});
+        interfaces.push_back(id);
+        return id;
+    };
+    auto value = [&](uint32_t op, uint32_t type, std::initializer_list<uint32_t> args) {
+        const auto id = bound++;
+        body.push_back(word(uint32_t(args.size()) + 3, op));
+        body.insert(body.end(), {type, id});
+        body.insert(body.end(), args);
+        return id;
+    };
+    const auto none = declare(SpvOpTypeVoid, {}), signature = declare(SpvOpTypeFunction, {none});
+    const auto boolean = declare(SpvOpTypeBool, {}), f32 = declare(SpvOpTypeFloat, {32});
+    const auto u32 = declare(SpvOpTypeInt, {32, 0}), i32 = declare(SpvOpTypeInt, {32, 1});
+    const auto vec4 = declare(SpvOpTypeVector, {f32, 4});
+    const auto uvec4 = declare(SpvOpTypeVector, {u32, 4}), ivec4 = declare(SpvOpTypeVector, {i32, 4});
+    uint32_t number[7];
+    for (uint32_t i = 0; i < std::size(number); ++i) number[i] = constant(u32, i);
+    const auto rows = declare(SpvOpTypeRuntimeArray, {vec4}), buffer = declare(SpvOpTypeStruct, {rows});
+    const auto address = declare(SpvOpTypePointer, {SpvStorageClassPhysicalStorageBuffer, buffer});
+    const auto row = declare(SpvOpTypePointer, {SpvStorageClassPhysicalStorageBuffer, vec4});
+    emit(marks, SpvOpDecorate, {rows, SpvDecorationArrayStride, 16});
+    emit(marks, SpvOpDecorate, {buffer, SpvDecorationBlock});
+    emit(marks, SpvOpMemberDecorate, {buffer, 0, SpvDecorationOffset, 0});
+    const auto block = declare(SpvOpTypeStruct, {address, u32, u32});
+    emit(marks, SpvOpDecorate, {block, SpvDecorationBlock});
+    const uint32_t offsets[] = {offsetof(CapturePush, address), offsetof(CapturePush, perInstance),
+                                offsetof(CapturePush, firstInstance)};
+    for (uint32_t i = 0; i < std::size(offsets); ++i)
+        emit(marks, SpvOpMemberDecorate, {block, i, SpvDecorationOffset, pushOffset + offsets[i]});
+    const auto push = variable(block, SpvStorageClassPushConstant);
+    const auto pushAddress = declare(SpvOpTypePointer, {SpvStorageClassPushConstant, address});
+    const auto pushWord = declare(SpvOpTypePointer, {SpvStorageClassPushConstant, u32});
+    const auto inVec4 = declare(SpvOpTypePointer, {SpvStorageClassInput, vec4});
+    const auto outVec4 = declare(SpvOpTypePointer, {SpvStorageClassOutput, vec4});
+
+    auto perVertex = [&] {
+        const auto type = declare(SpvOpTypeStruct, {vec4});
+        emit(marks, SpvOpDecorate, {type, SpvDecorationBlock});
+        emit(marks, SpvOpMemberDecorate, {type, 0, SpvDecorationBuiltIn, SpvBuiltInPosition});
+        return type;
+    };
+    auto located = [&](uint32_t type, SpvStorageClass storage, uint32_t location, bool flat) {
+        const auto id = variable(type, storage);
+        emit(marks, SpvOpDecorate, {id, SpvDecorationLocation, location});
+        if (flat) emit(marks, SpvOpDecorate, {id, SpvDecorationFlat});
+        return id;
+    };
+    const auto glIn = variable(declare(SpvOpTypeArray, {perVertex(), number[3]}), SpvStorageClassInput);
+    const auto glOut = variable(perVertex(), SpvStorageClassOutput);
+    const auto primitive = variable(i32, SpvStorageClassInput);
+    emit(marks, SpvOpDecorate, {primitive, SpvDecorationBuiltIn, SpvBuiltInPrimitiveId});
+    const auto vec4s = declare(SpvOpTypeArray, {vec4, number[3]});
+    const auto position = io.position ? located(vec4s, SpvStorageClassInput, io.position, false) : 0;
+    const auto instance = io.instance
+        ? located(declare(SpvOpTypeArray, {i32, number[3]}), SpvStorageClassInput, io.instance, false) : 0;
+    const auto inInt = declare(SpvOpTypePointer, {SpvStorageClassInput, i32});
+    struct Pass { uint32_t type, pointer, in, out; };
+    std::vector<Pass> passes;
+    uint32_t uv = 0;
+    for (const auto& v : io.varyings) {
+        const auto type = v.kind == 'f' ? vec4 : v.kind == 'i' ? ivec4 : uvec4;
+        const auto array = v.kind == 'f' ? vec4s : declare(SpvOpTypeArray, {type, number[3]});
+        const auto pointer = v.kind == 'f' ? inVec4 : declare(SpvOpTypePointer, {SpvStorageClassInput, type});
+        passes.push_back({type, pointer, located(array, SpvStorageClassInput, v.location, false),
+                          located(type, SpvStorageClassOutput, v.location, v.kind != 'f')});
+        if (v.location == io.uv) uv = passes.back().in;
+    }
+
+    const auto main = bound++;
+    emit(body, SpvOpFunction, {none, main, SpvFunctionControlMaskNone, signature});
+    emit(body, SpvOpLabel, {bound++});
+    auto pushed = [&](uint32_t member) {
+        return value(SpvOpLoad, u32, {value(SpvOpAccessChain, pushWord, {push, number[member]})});
+    };
+    const auto perInstance = pushed(1);
+    const auto captured = value(SpvOpINotEqual, boolean, {perInstance, number[0]});
+    const auto store = bound++, raster = bound++;
+    emit(body, SpvOpSelectionMerge, {raster, SpvSelectionControlMaskNone});
+    emit(body, SpvOpBranchConditional, {captured, store, raster});
+    emit(body, SpvOpLabel, {store});
+    auto triangle = value(SpvOpBitcast, u32, {value(SpvOpLoad, i32, {primitive})});
+    if (instance) {
+        const auto index = value(SpvOpBitcast, u32,
+            {value(SpvOpLoad, i32, {value(SpvOpAccessChain, inInt, {instance, number[0]})})});
+        const auto relative = value(SpvOpISub, u32, {index, pushed(2)});
+        triangle = value(SpvOpIAdd, u32, {value(SpvOpIMul, u32, {relative, perInstance}), triangle});
+    }
+    const auto first = value(SpvOpIMul, u32, {triangle, number[uv ? 6 : 3]});
+    const auto target = value(SpvOpLoad, address, {value(SpvOpAccessChain, pushAddress, {push, number[0]})});
+    auto loadPosition = [&](uint32_t i) {
+        return value(SpvOpLoad, vec4, {value(SpvOpAccessChain, inVec4, {glIn, number[i], number[0]})});
+    };
+    auto write = [&](uint32_t offset, uint32_t data) {
+        const auto index = value(SpvOpIAdd, u32, {first, number[offset]});
+        const auto pointer = value(SpvOpAccessChain, row, {target, number[0], index});
+        emit(body, SpvOpStore, {pointer, data, SpvMemoryAccessAlignedMask, 16});
+    };
+    for (uint32_t i = 0; i < 3; ++i) {
+        write(uv ? 2 * i : i, position ? value(SpvOpLoad, vec4, {value(SpvOpAccessChain, inVec4, {position, number[i]})})
+                                       : loadPosition(i));
+        if (uv) write(2 * i + 1, value(SpvOpLoad, vec4, {value(SpvOpAccessChain, inVec4, {uv, number[i]})}));
+    }
+    emit(body, SpvOpBranch, {raster});
+    emit(body, SpvOpLabel, {raster});
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto clip = loadPosition(i);
+        const auto pointer = value(SpvOpAccessChain, outVec4, {glOut, number[0]});
+        emit(body, SpvOpStore, {pointer, clip});
+        for (const auto& p : passes) {
+            const auto data = value(SpvOpLoad, p.type, {value(SpvOpAccessChain, p.pointer, {p.in, number[i]})});
+            emit(body, SpvOpStore, {p.out, data});
+        }
+        emit(body, SpvOpEmitVertex, {});
+    }
+    emit(body, SpvOpReturn, {});
+    emit(body, SpvOpFunctionEnd, {});
+
+    head[3] = bound;
+    emit(head, SpvOpCapability, {SpvCapabilityGeometry});
+    emit(head, SpvOpCapability, {SpvCapabilityPhysicalStorageBufferAddresses});
+    emit(head, SpvOpMemoryModel, {SpvAddressingModelPhysicalStorageBuffer64, SpvMemoryModelGLSL450});
+    head.insert(head.end(), {word(uint32_t(interfaces.size()) + 5, SpvOpEntryPoint), SpvExecutionModelGeometry, main,
+                             0x6e69616d, 0}); // "main"
+    head.insert(head.end(), interfaces.begin(), interfaces.end());
+    for (auto mode : {SpvExecutionModeTriangles, SpvExecutionModeOutputTriangleStrip})
+        emit(head, SpvOpExecutionMode, {main, uint32_t(mode)});
+    emit(head, SpvOpExecutionMode, {main, SpvExecutionModeInvocations, 1});
+    emit(head, SpvOpExecutionMode, {main, SpvExecutionModeOutputVertices, 3});
+    for (const auto* part : {&marks, &types, &body}) head.insert(head.end(), part->begin(), part->end());
+    return head;
+}
+
+// The instructions of main before its first real one are all variables.
+size_t mainStart(Words code, size_t body, uint32_t entry) {
+    auto words = code.subspan(body);
+    bool main = false, label = false;
+    while (!words.empty()) {
+        const auto start = code.size() - words.size();
+        const auto inst = nextInstruction(words);
+        if (inst.empty()) return 0;
+        const auto op = inst[0] & SpvOpCodeMask;
+        if (op == SpvOpFunction) main = inst[2] == entry;
+        else if (main && op == SpvOpLabel) label = true;
+        else if (main && label && op != SpvOpVariable) return start;
+    }
+    return 0;
+}
+
+// With an interface, leave the outputs for a geometry shader to store.
+// Otherwise capture them with transform feedback.
+std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation, Interface* io = nullptr) {
     const bool cutout = uvLocation != 0;
+    struct Output { uint32_t id, type; };
+    std::unordered_map<uint32_t, uint32_t> located;
+    std::unordered_map<uint32_t, char> vectors, outputs;
+    std::vector<Output> written;
+    uint32_t intType = 0, instance = 0, instanceType = 0, inputInt = 0, members = 0;
     // Feral emits one entry point per module. For gl_PerVertex, follow the
     // decorated struct through its Output pointer to the interface variable.
     auto words = code.subspan(headerWords);
@@ -95,8 +283,26 @@ std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation) {
         }
         if (op == SpvOpExtInstImport && inst.size() == 6 && !std::memcmp(&inst[2], "GLSL.std.450", 13))
             glsl = inst[1];
-        if (op == SpvOpDecorate && inst.size() == 4 && inst[2] == SpvDecorationLocation)
+        if (op == SpvOpDecorate && inst.size() == 4 && inst[2] == SpvDecorationLocation) {
             nextLocation = std::max(nextLocation, inst[3] + 1);
+            located[inst[1]] = inst[3];
+        }
+        if (io) {
+            if (op == SpvOpDecorate && inst.size() >= 3 && inst[2] == SpvDecorationComponent) return {};
+            if (op == SpvOpDecorate && inst.size() == 4 && inst[2] == SpvDecorationBuiltIn &&
+                inst[3] == SpvBuiltInInstanceIndex) instance = inst[1];
+            if (op == SpvOpTypeInt && inst[2] == 32 && inst[3]) intType = inst[1];
+            if (op == SpvOpTypeStruct && inst[1] == target) members = uint32_t(inst.size()) - 2;
+            if (op == SpvOpTypeVector && inst[3] == 4)
+                vectors[inst[1]] = inst[2] == scalar ? 'f' : inst[2] == intType ? 'i' : inst[2] == uintType ? 'u' : 0;
+            if (op == SpvOpTypePointer && inst[2] == SpvStorageClassOutput) {
+                auto kind = vectors.find(inst[3]);
+                if (kind != vectors.end()) outputs[inst[1]] = kind->second;
+            }
+            if (op == SpvOpTypePointer && inst[2] == SpvStorageClassInput && inst[3] == intType) inputInt = inst[1];
+            if (op == SpvOpVariable && inst[2] == instance) instanceType = inst[1];
+            if (op == SpvOpVariable && inst[3] == SpvStorageClassOutput) written.push_back({inst[2], inst[1]});
+        }
         if (op == SpvOpCapability && inst.size() == 2 && inst[1] == SpvCapabilityTransformFeedback) return {};
         if (op == SpvOpEntryPoint) {
             if (entry || inst.size() < 4 || inst[1] != SpvExecutionModelVertex) return {};
@@ -152,6 +358,26 @@ std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation) {
 
     const auto tap = depthTap(code, body, entry, output, vecPointer, glsl, two, one);
     const bool restore = block && !member && boolean && tap.position && tap.z && nextLocation < 16;
+    size_t start = 0;
+    if (io) {
+        if (!block || members != 1 || nextLocation + 2 > 16) return {};
+        for (const auto& o : written) {
+            if (o.id == output) continue;
+            const auto location = located.find(o.id);
+            const auto kind = outputs.find(o.type);
+            if (location == located.end() || kind == outputs.end() || !kind->second) return {};
+            io->varyings.push_back({location->second, kind->second});
+        }
+        if (instance) {
+            start = mainStart(code, body, entry);
+            if (!start || !inputInt || instanceType != inputInt) return {};
+            io->instance = std::max(nextLocation, 1u) + restore;
+        }
+        // Zero means gl_Position, so a restored position never uses location 0.
+        nextLocation = std::max(nextLocation, 1u);
+        if (restore) io->position = nextLocation;
+        io->uv = uvLocation;
+    }
     const uint32_t pos = restore ? code[3] : output;
     // Keep all original instructions in order, including the raster position.
     std::vector<uint32_t> result;
@@ -162,27 +388,49 @@ std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation) {
         cursor = end;
     };
     copyTo(headerWords);
-    result.insert(result.end(), {2u << SpvWordCountShift | SpvOpCapability, SpvCapabilityTransformFeedback});
+    const size_t entryAt = entryStart + (io ? 0 : 2);
+    if (!io) result.insert(result.end(), {2u << SpvWordCountShift | SpvOpCapability, SpvCapabilityTransformFeedback});
     copyTo(entryEnd);
     if (restore) {
         result[3] += 6;
-        result[entryStart + 2] += 1u << SpvWordCountShift;
+        result[entryAt] += 1u << SpvWordCountShift;
         result.push_back(pos);
     }
-    result.insert(result.end(), {3u << SpvWordCountShift | SpvOpExecutionMode, entry, SpvExecutionModeXfb});
+    const uint32_t instanceOut = result[3];
+    if (io && instance) {
+        result[3] += 3;
+        result[entryAt] += 1u << SpvWordCountShift;
+        result.push_back(instanceOut);
+    }
+    if (!io) result.insert(result.end(), {3u << SpvWordCountShift | SpvOpExecutionMode, entry, SpvExecutionModeXfb});
     copyTo(decoration);
     constexpr uint32_t decorate = 4u << SpvWordCountShift | SpvOpDecorate;
-    result.insert(result.end(), {decorate, pos, SpvDecorationXfbBuffer, 0,
-                                 decorate, pos, SpvDecorationXfbStride, cutout ? 32u : 16u});
-    if (cutout)
+    if (io) {
+        if (restore) result.insert(result.end(), {decorate, pos, SpvDecorationLocation, nextLocation});
+        if (instance) result.insert(result.end(), {decorate, instanceOut, SpvDecorationLocation, io->instance});
+        copyTo(body);
+        if (restore)
+            result.insert(result.end(), {4u << SpvWordCountShift | SpvOpVariable, vecPointer, pos, SpvStorageClassOutput});
+        if (instance) {
+            result.insert(result.end(), {word(4, SpvOpTypePointer), instanceOut+1, SpvStorageClassOutput, intType,
+                                         word(4, SpvOpVariable), instanceOut+1, instanceOut, SpvStorageClassOutput});
+            copyTo(start);
+            result.insert(result.end(), {word(4, SpvOpLoad), intType, instanceOut+2, instance,
+                                         word(3, SpvOpStore), instanceOut, instanceOut+2});
+        }
+    } else result.insert(result.end(), {decorate, pos, SpvDecorationXfbBuffer, 0,
+                                        decorate, pos, SpvDecorationXfbStride, cutout ? 32u : 16u});
+    if (cutout && !io)
         result.insert(result.end(), {decorate, uv, SpvDecorationXfbBuffer, 0,
                                      decorate, uv, SpvDecorationXfbStride, 32,
                                      decorate, uv, SpvDecorationOffset, 16});
     if (restore) {
-        result.insert(result.end(), {decorate, pos, SpvDecorationOffset, 0,
-                                     decorate, pos, SpvDecorationLocation, nextLocation});
-        copyTo(body);
-        result.insert(result.end(), {4u << SpvWordCountShift | SpvOpVariable, vecPointer, pos, SpvStorageClassOutput});
+        if (!io) {
+            result.insert(result.end(), {decorate, pos, SpvDecorationOffset, 0,
+                                         decorate, pos, SpvDecorationLocation, nextLocation});
+            copyTo(body);
+            result.insert(result.end(), {4u << SpvWordCountShift | SpvOpVariable, vecPointer, pos, SpvStorageClassOutput});
+        }
         copyTo(tap.at);
         // Only substitute the saturated depth. Keep perspective lights and
         // the game's own raster and depth-test outputs untouched.
@@ -193,6 +441,8 @@ std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation) {
             6u << SpvWordCountShift | SpvOpSelect, scalar, pos+4, pos+3, tap.z, pos+2,
             6u << SpvWordCountShift | SpvOpCompositeInsert, vec4, pos+5, pos+4, pos+1, 2,
             3u << SpvWordCountShift | SpvOpStore, pos, pos+5});
+    } else if (io) {
+        // The geometry shader reads gl_Position itself.
     } else if (block) {
         result.insert(result.end(), {5u << SpvWordCountShift | SpvOpMemberDecorate, target, member, SpvDecorationOffset, 0});
     } else {
@@ -206,26 +456,40 @@ struct Vertex {
     explicit Vertex(Words code) : source(code.begin(), code.end()) {}
     ~Vertex() {
         for (auto module : modules) if (module) vkDestroyShaderModule(device, module, nullptr);
+        for (auto module : directModules) if (module) vkDestroyShaderModule(device, module, nullptr);
     }
 
-    VkShaderModule variant(CasterMaterial material) {
-        const unsigned location = material == CasterMaterial::LayeredDetail || material == CasterMaterial::LayeredTerrain
-                                  ? 2 : unsigned(textured(material));
-        auto& module = modules[location];
-        std::call_once(init[location], [&] {
-            auto patched = capturePosition(source, location);
-            if (patched.empty()) return;
-            VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            info.codeSize = patched.size() * sizeof(uint32_t);
-            info.pCode = patched.data();
-            if (vkCreateShaderModule(device, &info, nullptr, &module) != VK_SUCCESS) module = {};
-        });
-        return module;
+    static unsigned uvLocation(CasterMaterial material) {
+        return material == CasterMaterial::LayeredDetail || material == CasterMaterial::LayeredTerrain
+               ? 2 : unsigned(textured(material));
     }
-    std::once_flag init[3];
+    static VkShaderModule compile(VkDevice device, const std::vector<uint32_t>& code) {
+        if (code.empty()) return {};
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize = code.size() * sizeof(uint32_t);
+        info.pCode = code.data();
+        VkShaderModule module{};
+        return vkCreateShaderModule(device, &info, nullptr, &module) == VK_SUCCESS ? module : VkShaderModule{};
+    }
+    VkShaderModule variant(CasterMaterial material) {
+        const unsigned location = uvLocation(material);
+        std::call_once(init[location], [&] { modules[location] = compile(device, capturePosition(source, location)); });
+        return modules[location];
+    }
+    // Null when the shader has outputs that the geometry shader cannot forward.
+    const Interface* directVariant(CasterMaterial material, VkShaderModule& module) {
+        const unsigned location = uvLocation(material);
+        std::call_once(directInit[location], [&] {
+            directModules[location] = compile(device, capturePosition(source, location, &interfaces[location]));
+        });
+        module = directModules[location];
+        return module ? &interfaces[location] : nullptr;
+    }
+    std::once_flag init[3], directInit[3];
     std::vector<uint32_t> source;
     VkDevice device{};
-    VkShaderModule modules[3]{};
+    VkShaderModule modules[3]{}, directModules[3]{};
+    Interface interfaces[3];
 };
 
 struct Caster { VkDevice device; CasterPipeline feedback; };
@@ -233,6 +497,7 @@ std::mutex mutex;
 std::unordered_map<VkShaderModule, std::shared_ptr<Vertex>> vertices;
 std::unordered_map<VkShaderModule, CasterMaterial> fragments;
 std::unordered_map<VkPipeline, Caster> casters;
+std::unordered_map<VkPipelineLayout, VkPushConstantRange> layouts;
 
 bool eligible(const VkGraphicsPipelineCreateInfo& info) {
     if (!info.renderPass || (info.stageCount != 1 && info.stageCount != 2) ||
@@ -259,6 +524,16 @@ bool eligible(const VkGraphicsPipelineCreateInfo& info) {
            (!info.pColorBlendState || !info.pColorBlendState->attachmentCount);
 }
 } // namespace
+
+void rememberCasterLayout(VkPipelineLayout layout, const VkPushConstantRange& range) {
+    std::lock_guard guard(mutex);
+    layouts[layout] = range;
+}
+
+void forgetCasterLayout(VkPipelineLayout layout) {
+    std::lock_guard guard(mutex);
+    layouts.erase(layout);
+}
 
 void rememberCasterShader(VkShaderModule module, const VkShaderModuleCreateInfo& info, uint64_t hash) {
     if (!module || !info.pCode || info.codeSize % sizeof(uint32_t)) return;
@@ -316,8 +591,13 @@ void trackCasterPipeline(const Device& gpu, VkPipeline original, const VkGraphic
     auto stage = info.pStages[vs];
     CasterMaterial material = CasterMaterial::Opaque;
     std::shared_ptr<Vertex> vertex;
+    CasterPipeline feedback;
     {
         std::lock_guard guard(mutex);
+        if (auto layout = layouts.find(info.layout); layout != layouts.end()) {
+            feedback.direct = layout->first;
+            feedback.range = layout->second;
+        }
         if (info.stageCount == 2) {
             const auto& fs = info.pStages[1 - vs];
             if (fs.stage != VK_SHADER_STAGE_FRAGMENT_BIT) return;
@@ -334,19 +614,37 @@ void trackCasterPipeline(const Device& gpu, VkPipeline original, const VkGraphic
     // Only solid streams have a fixed 48-byte triangle and no UV ranges.
     if (restart && (material != CasterMaterial::Opaque ||
                     info.pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)) return;
-    stage.module = vertex->variant(material);
-    if (!stage.module) return;
     // Capture the assembled vertices during the original shadow draw.
     // Retain its fragment shader (including alpha discard), depth and culling.
-    VkPipelineShaderStageCreateInfo stages[2];
+    VkPipelineShaderStageCreateInfo stages[3];
     std::copy_n(info.pStages, info.stageCount, stages);
-    stages[vs] = stage;
     variant.pStages = stages;
-    VkPipeline pipeline{};
-    if (vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &variant, nullptr, &pipeline) != VK_SUCCESS) return;
+    feedback.material = material;
+    feedback.strip = info.pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    feedback.restart = restart;
+    // Only feedback counts the triangles that a restarted strip leaves out.
+    const auto* io = feedback.direct && !restart ? vertex->directVariant(material, stages[vs].module) : nullptr;
+    if (io) {
+        auto& gs = stages[variant.stageCount++];
+        gs = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        gs.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+        gs.module = Vertex::compile(gpu.device, captureGeometry(*io, feedback.range.offset));
+        gs.pName = "main";
+        feedback.instanced = io->instance != 0;
+        const bool built = gs.module && vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &variant, nullptr,
+                                                                  &feedback.pipeline) == VK_SUCCESS;
+        vkDestroyShaderModule(gpu.device, gs.module, nullptr);
+        if (!built) feedback.pipeline = {};
+        variant.stageCount = info.stageCount;
+    }
+    if (!feedback.pipeline) {
+        feedback.direct = {};
+        stages[vs].module = vertex->variant(material);
+        if (!stages[vs].module || vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &variant, nullptr,
+                                                            &feedback.pipeline) != VK_SUCCESS) return;
+    }
     std::lock_guard guard(mutex);
-    const bool strip = info.pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    casters.emplace(original, Caster{gpu.device, {pipeline, material, strip, restart}});
+    casters.emplace(original, Caster{gpu.device, feedback});
 }
 
 CasterPipeline casterPipeline(VkPipeline original) {
@@ -372,6 +670,7 @@ void destroyCasters() {
     for (const auto& [original, caster] : casters)
         vkDestroyPipeline(caster.device, caster.feedback.pipeline, nullptr);
     casters.clear();
+    layouts.clear();
     vertices.clear();
     fragments.clear();
 }

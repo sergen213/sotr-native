@@ -7,23 +7,24 @@
 #include "src/fsr4up.cpp"
 
 namespace sotr {
-static_assert(FFX_UPSCALER_VERSION == FFX_UPSCALER_MAKE_VERSION(4, 1, 2) && NET_COUNT == 1 && NET_I8 == 0);
+static_assert(FFX_UPSCALER_VERSION == FFX_UPSCALER_MAKE_VERSION(4, 1, 2) && NET_COUNT == 2);
 
 Fsr4::~Fsr4() {
     if (context) ffxDestroyContext(&context, nullptr);
 }
 
-int Fsr4::create(const Device& device, VkExtent2D render, VkExtent2D display) {
+int Fsr4::create(const Device& device, VkExtent2D render, VkExtent2D display, bool lite) {
+    const GenNetId net = lite ? NET_LITE : NET_I8;
     // The provider selects its largest tensor allocation even for out-of-range sizes.
-    const auto& bucket = *bucket_for(GEN_NETS[NET_I8], display.width, display.height);
+    const auto& bucket = *bucket_for(GEN_NETS[net], display.width, display.height);
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(device.physical, &props);
     if (display.width > bucket.max_w || display.height > bucket.max_h ||
         bucket.scratch > props.limits.maxStorageBufferRange) return FFX_API_RETURN_NO_PROVIDER;
 
-    ffxCreateBackendVKDesc backend{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK},
-                                   {device.device, device.physical, device.deviceProc}};
-    ffxCreateContextDescUpscaleVersion version{{FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION, &backend.header},
+    LayerBackend backend{{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK},
+                          {device.device, device.physical, device.deviceProc}}, net};
+    ffxCreateContextDescUpscaleVersion version{{FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION, &backend.desc.header},
                                                FFX_UPSCALER_VERSION};
     ffxCreateContextDescUpscale up{{FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &version.header}};
     up.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;

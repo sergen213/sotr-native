@@ -42,7 +42,7 @@ Settings readSettings() {
         if (std::fscanf(in, " anti_lag=%u", &savedAntiLag) == 1) antiLag = savedAntiLag == 1;
         const bool cortao = std::fscanf(in, " cortao=%u", &savedCortao) == 1 && savedCortao == 1;
         std::fclose(in);
-         if (parsed >= 3 && fsr <= 2 && generation <= unsigned(fsr != 0) && shadows <= 1) {
+         if (parsed >= 3 && fsr <= 3 && generation <= unsigned(fsr != 0) && shadows <= 1) {
             if (parsed < 5 || scale.quality < 200 || scale.quality > 1000 ||
                 scale.restore < 200 || scale.restore > 1000) scale = {};
             if (parsed < 6 || level < 1 || level > 3) level = 2;
@@ -98,7 +98,7 @@ void disableFsr4() { fsr4Failed = true; }
 unsigned upscaler() {
     if (!supported(Upscaling)) return 0;
     unsigned mode = requested().flags.load() & fsrMask;
-    return mode == 2 && !fsr4Supported() ? 1 : mode;
+    return mode >= 2 && !fsr4Supported() ? 1 : mode;
 }
 bool supported(Feature f) {
     return (available.load() & bit(f)) != 0;
@@ -122,7 +122,7 @@ void select(Feature f, unsigned choice, RenderScale scale) {
     unsigned mask = bit(f), limit = 1;
     if (f == Upscaling) {
         mask = fsrMask;
-        limit = fsr4Supported() ? 2 : 1;
+        limit = fsr4Supported() ? 3 : 1;
     } else if (f == SunShadows) {
         mask = shadowMask;
         limit = 3;

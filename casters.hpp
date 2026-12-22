@@ -22,12 +22,27 @@ struct Cutout : CutoutMaterial {
     // Only populated for mixed batches; never copied into the material table.
     float cutoffs[maxDraws];
 };
+// Transform feedback keeps primitives in order, which serializes the vertex
+// batches of RDNA3 even while inactive. Every draw's output range is known in
+// advance, so a geometry shader can store its triangles by index instead.
+struct CapturePush {
+    VkDeviceAddress address{};
+    uint32_t perInstance{}; // Zero leaves the draw uncaptured.
+    uint32_t firstInstance{};
+};
 struct CasterPipeline {
     VkPipeline pipeline{};
     CasterMaterial material{};
-    bool strip{}, restart{};
+    bool strip{}, restart{}, instanced{};
+    VkPipelineLayout direct{}; // Set only for the geometry shader path.
+    VkPushConstantRange range{};
+    void push(VkCommandBuffer cb,const CapturePush& capture) const {
+        vkCmdPushConstants(cb,direct,range.stageFlags,range.offset,sizeof(capture),&capture);
+    }
 };
 
+void rememberCasterLayout(VkPipelineLayout, const VkPushConstantRange&);
+void forgetCasterLayout(VkPipelineLayout);
 void rememberCasterShader(VkShaderModule, const VkShaderModuleCreateInfo&, uint64_t hash);
 void forgetCasterShader(VkShaderModule);
 void trackCasterPipeline(const Device&, VkPipeline, const VkGraphicsPipelineCreateInfo&);
@@ -50,7 +65,8 @@ struct FeedbackStream {
         limit=0;
     }
 };
-bool beginStream(VkCommandBuffer, FeedbackStream&, uint64_t triangles, const Cutout* cutout, bool restart);
+bool beginStream(VkCommandBuffer, FeedbackStream&, const CasterPipeline&, uint64_t triangles, uint32_t instances,
+                 uint32_t firstInstance, const Cutout* cutout, bool restart);
 void endCasters(VkCommandBuffer);
 bool buildScene(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
 bool buildReceivers(const Device&, VkCommandBuffer, uint64_t frame, ShadowFrame&);

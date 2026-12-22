@@ -20,26 +20,41 @@
 -    std::vector<VkImageView> views[RING];
  
      bool initialised = false;   // (our images out of UNDEFINED, the uploads done)
-@@ -407,5 +406,4 @@
+@@ -379,10 +378,12 @@
+     ok = ok && c.vk.CreateShaderModule(c.device, &si, nullptr, &module) == VK_SUCCESS;
+     if (ok) {
+-        // (AMD's DLL builds the FSR 4 passes for 32-wide subgroups, and the others as the driver likes: traced)
++        // AMD's DLL requires 32-wide subgroups for every FSR 4 pass. The INT8 passes give the same bits at any width, and
++        // RADV's default of 64 is up to a third faster except here: pass 11, and Full INT8's postpass at 4K.
++        const bool narrow = strstr(m.entry, "_pass11") || (c.net == &GEN_NETS[NET_I8] && strstr(m.entry, "_postpass"));
+         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+         sub.requiredSubgroupSize = 32;
+         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+-        ci.stage.pNext = strncmp(m.entry, "fsr4_", 5) == 0 ? &sub : nullptr;
++        ci.stage.pNext = narrow ? &sub : nullptr;
+         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = module, ci.stage.pName = m.entry;
+         ci.layout = p.layout;
+@@ -407,5 +408,4 @@
      }
      for (uint32_t s = 0; s < RING; s++) {
 -        for (VkImageView v : c->views[s]) c->vk.DestroyImageView(c->device, v, nullptr);
          if (c->pools[s]) c->vk.DestroyDescriptorPool(c->device, c->pools[s], nullptr);
      }
-@@ -470,4 +468,5 @@
+@@ -470,4 +470,5 @@
  
  // ---------------------------------------------------------------- the device's support
 +#ifndef SOTR_FULL_INT8
  /// The Vulkan loader's physical device functions (the process has the loader: the caller made a device)
  struct Loader {
-@@ -694,4 +693,6 @@
+@@ -694,4 +695,6 @@
  }
  
 +#endif
 +
  const ffxApiHeader* find(const ffxApiHeader* h, uint64_t type) {
      for (; h; h = h->pNext)
-@@ -781,5 +782,12 @@
+@@ -781,5 +784,17 @@
  }
  
 -ffxReturnCode_t dispatch_upscale(Context& c, const ffxDispatchDescUpscale& d) {
@@ -49,11 +64,16 @@
 +    VkImageView color, depth, motion, output;
 +};
 +
++struct LayerBackend {
++    ffxCreateBackendVKDesc desc;
++    GenNetId net;
++};
++
 +ffxReturnCode_t dispatch_upscale(Context& c, const LayerUpscale& layer) {
 +    const auto& d = layer.desc;
      VkCommandBuffer cb = (VkCommandBuffer)d.commandList;
      if (!cb || !d.color.resource || !d.depth.resource || !d.motionVectors.resource || !d.output.resource) {
-@@ -804,23 +812,16 @@
+@@ -804,23 +819,16 @@
      const uint32_t slot = c.slot;
      c.slot = (c.slot + 1) % RING;
 -    for (VkImageView v : c.views[slot]) c.vk.DestroyImageView(c.device, v, nullptr);
@@ -84,7 +104,7 @@
 +    if (!color.view || !depth.view || !motion.view || !output.view) return FFX_API_RETURN_ERROR_PARAMETER;
  
      // what the caller wrote before made visible to the passes (AMD's DLL always starts with a barrier, whatever the
-@@ -833,6 +834,5 @@
+@@ -833,6 +841,5 @@
                                  0, nullptr, 0, nullptr);
      }
 -    std::vector<Ext*> callers = {&color, &depth, &motion, &output};
@@ -92,14 +112,14 @@
 +    Ext* callers[] = {&color, &depth, &motion, &output};
      for (Ext* e : callers)
          if (e->layout != VK_IMAGE_LAYOUT_GENERAL) r.layout(e->image, e->layout, VK_IMAGE_LAYOUT_GENERAL);
-@@ -905,5 +905,5 @@
+@@ -905,5 +912,5 @@
      b.image[RES_AUTOEXP] = c.autoexp.view, b.image[RES_SPD_ATOMIC] = c.spd_atomic.view, b.image[RES_SPD_MIP5] = c.spd_mip5.view;
      b.image[RES_COLOR] = color.view, b.image[RES_DEPTH] = depth.view, b.image[RES_MOTION] = motion.view;
 -    b.image[RES_EXPOSURE] = exposure.view ? exposure.view : c.exposure1.view;
 +    b.image[RES_EXPOSURE] = c.exposure1.view;
      b.image[RES_MLSR_OUT] = d.enableSharpening ? c.rcas_tmp.view : output.view;
      b.image[RES_DEBUG_VIS] = c.debug_vis.view;
-@@ -1029,11 +1029,6 @@
+@@ -1029,11 +1036,6 @@
              return FFX_API_RETURN_NO_PROVIDER;
          }
 -    // (AMD's DLL answers NO_PROVIDER for 4.1.2 on a device that cannot run it: traced on an iGPU without cooperative matrices)
@@ -109,11 +129,11 @@
 -        say(true, "no FSR 4.1.2 on this device: it lacks %s", missing.c_str());
 -        return FFX_API_RETURN_NO_PROVIDER;
 -    }
-+    // The layer checked and enabled this network's features when creating the device.
-+    constexpr int net = NET_I8;
++    // The layer checked and enabled both networks' features when creating the device.
++    const int net = ((const LayerBackend*)be)->net;
      void* mem = memCb && memCb->alloc ? memCb->alloc(memCb->pUserData, sizeof(Context)) : ::operator new(sizeof(Context), std::nothrow);
      if (!mem) return FFX_API_RETURN_ERROR_MEMORY;
-@@ -1046,8 +1041,6 @@
+@@ -1046,8 +1048,6 @@
      DEVICE_FUNCS(LOAD)
  #undef LOAD
 -    // (the physical device's memory types: through the loader, which the process has, since the caller made a device)
@@ -124,26 +144,26 @@
 +    const auto gpdmp = vkGetPhysicalDeviceMemoryProperties;
      if (!loaded || !gpdmp) {
          say(true, "the device's functions are not all there");
-@@ -1069,5 +1062,4 @@
+@@ -1069,5 +1069,4 @@
      ok = ok && make_image(*c, c->history, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
      ok = ok && make_image(*c, c->reprojected, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
 -    ok = ok && make_image(*c, c->rcas_tmp, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
      ok = ok && make_image(*c, c->autoexp, VK_FORMAT_R32_SFLOAT, 2, 1);
      ok = ok && make_image(*c, c->exposure1, VK_FORMAT_R32G32_SFLOAT, 1, 1);
-@@ -1112,5 +1104,5 @@
+@@ -1112,5 +1111,5 @@
          return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
      }
 -    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, how.c_str(),
 +    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, c->net->amd_name,
          c->bucket->max_w, c->bucket->max_h);
      *context = (ffxContext)c;
-@@ -1126,4 +1118,5 @@
+@@ -1126,4 +1125,5 @@
  }
  
 +#ifndef SOTR_FULL_INT8
  ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) {
      if (!desc) return FFX_API_RETURN_ERROR_PARAMETER;
-@@ -1256,3 +1249,4 @@
+@@ -1256,3 +1256,4 @@
  }
  
 +#endif
@@ -153,8 +173,8 @@
 @@ -56,4 +56,6 @@
                       'inits': [init_blob(net[k], n + ' ' + k) for k in ('initializer', 'initializer_ultra')],
                       'buckets': [dict(b, presets=[b['standard'], b['ultra']]) for b in net['buckets']]})
-+    # Only ship Full INT8. Keep both presets, all output sizes and the shared passes.
-+    nets = [net for net in nets if net['name'] == 'i8']
++    # Only ship Full INT8 and Lite. Keep both presets, all output sizes and the shared passes.
++    nets = [net for net in nets if net['name'] in ('i8', 'lite')]
      by_sha = {}
      for off, csize, blob in streams(d):
 @@ -65,5 +67,5 @@
