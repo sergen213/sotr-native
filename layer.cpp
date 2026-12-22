@@ -1331,7 +1331,11 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
     queries.hostQueryReset=VK_TRUE;
     const bool probe=visibilityWanted() && !base && (v12 ? v12->hostQueryReset :
         enableFeature(config,queries,&VkPhysicalDeviceHostQueryResetFeatures::hostQueryReset));
+    VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+    conditional.conditionalRendering=VK_TRUE;
     if(probe){
+        if(add(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME))
+            enableFeature(config,conditional,&VkPhysicalDeviceConditionalRenderingFeaturesEXT::conditionalRendering);
         core.occlusionQueryPrecise=core.pipelineStatisticsQuery=VK_TRUE;
         config.pEnabledFeatures=&core;
     }

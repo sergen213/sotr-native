@@ -72,11 +72,15 @@ struct Recording {
     int32_t scissor[4]{};
     uint32_t pass{}, target{}, queries{};
     Set bound[sets], compute;
-    uint32_t push[4]{};
+    uint32_t push[4]{}, geometry{};
     VkIndexType indexType{};
     VkBuffer depth{};
     Depth depthData;
 };
+// Probe modes: 1 queries, 2 a timestamp per draw, then the price of culling
+// without culling anything. Those only time whole passes, in turns.
+enum Mode : uint32_t { Off, Queries, Times, Plain, PredicateAll, PredicateHeavy, QueryAll, QueryHeavy, Modes };
+constexpr uint32_t heavyTriangles = 2000, turn = 24;
 struct Attachment { uint64_t image{}; uint32_t layer{}, width{}, height{}, format{}; };
 
 Device gpu;
@@ -94,6 +98,9 @@ std::vector<Depth> freeDepth;
 uint32_t visibleMemory = UINT32_MAX, deviceTypes, cachedMemory;
 std::unordered_map<VkPipeline, Pipe> pipelines;
 std::unordered_map<VkRenderPass, uint32_t> passes;
+std::unordered_map<uint32_t, uint32_t> geometry; // 1 writes depth, 2 shades what is equal to it.
+VkBuffer always{};
+std::atomic<uint32_t> nextPredicate{};
 std::unordered_map<VkFramebuffer, uint32_t> targets;
 std::unordered_map<VkImage, Attachment> images;
 std::unordered_map<VkImageView, Attachment> views;
@@ -178,7 +185,7 @@ Event& event(Recording& r, uint32_t kind) {
     return e;
 }
 void stamp(Recording& r, VkCommandBuffer cb, Event& e, uint32_t end) {
-    if (r.mode != 2) return;
+    if (r.mode < Times || (r.mode > Times && e.kind != PassBegin && e.kind != PassEnd)) return;
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r.blocks.back().times, (e.index % blockDraws) * 2 + end);
     e.flags |= Timed;
 }
@@ -330,11 +337,29 @@ void copyDepth(Recording& r, VkCommandBuffer cb) {
     r.depth = d.buffer;
     r.depthData = d;
 }
+// The predicate is always true and no query result is used: only their cost shows.
+template <class Draw> void price(Recording& r, VkCommandBuffer cb, uint32_t triangles, Draw draw) {
+    const bool wanted = triangles >= (r.mode == PredicateHeavy || r.mode == QueryHeavy ? heavyTriangles : 1);
+    if (wanted && r.geometry == 2 && (r.mode == PredicateAll || r.mode == PredicateHeavy) && always) {
+        VkConditionalRenderingBeginInfoEXT info{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};
+        info.buffer = always;
+        info.offset = nextPredicate++ % 16384 * 4;
+        vkCmdBeginConditionalRenderingEXT(cb, &info);
+        draw();
+        vkCmdEndConditionalRenderingEXT(cb);
+    } else if (wanted && r.geometry == 1 && r.mode >= QueryAll && !r.queries) {
+        const auto slot = event(r, DrawIndexed).index % blockDraws;
+        next.CmdBeginQuery(cb, r.blocks.back().occlusion, slot, 0);
+        draw();
+        next.CmdEndQuery(cb, r.blocks.back().occlusion, slot);
+    } else draw();
+}
 template <class Draw>
 void measure(VkCommandBuffer cb, uint32_t kind, uint32_t first, uint32_t count, uint32_t instances, int32_t offset,
              uint32_t firstInstance, Draw draw) {
     auto* r = recording(cb);
     if (!r) return draw();
+    if (r->mode > Times) return price(*r, cb, kind == DrawIndexed ? count / 3 * instances : 0, draw);
     auto& e = event(*r, kind);
     e.vs = r->pipe.vs; e.fs = r->pipe.fs; e.state = r->pipe.state; e.topology = r->pipe.topology; e.stride = r->pipe.stride;
     std::copy_n(r->vb, 2, e.vb); std::copy_n(r->vbOffset, 2, e.vbOffset);
@@ -460,6 +485,10 @@ VKAPI_ATTR VkResult VKAPI_CALL createRenderPass(VkDevice d, const VkRenderPassCr
     if (r) return r;
     std::lock_guard guard(mutex);
     const auto id = passes[*out] = ++passCount;
+    if (i->attachmentCount == 3 && i->pAttachments[0].format == VK_FORMAT_R8G8B8A8_UNORM && i->pAttachments[1].format == VK_FORMAT_R16G16B16A16_UINT)
+        geometry[id] = 1;
+    if (i->attachmentCount == 4 && i->pAttachments[0].format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && i->pAttachments[2].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+        geometry[id] = 2;
     std::fprintf(text, "PASS %u subpasses %u attachments", id, i->subpassCount);
     for (uint32_t j = 0; j < i->attachmentCount; ++j) {
         const auto& t = i->pAttachments[j];
@@ -523,9 +552,12 @@ VKAPI_ATTR void VKAPI_CALL cmdBeginRenderPass(VkCommandBuffer cb, const VkRender
             std::lock_guard guard(mutex);
             r->pass = passes[i->renderPass];
             r->target = targets[i->framebuffer];
+            const auto it = geometry.find(r->pass);
+            r->geometry = it == geometry.end() ? 0 : it->second;
         }
         auto& e = event(*r, PassBegin);
         e.count = contents;
+        e.first = r->mode;
         e.scissor[2] = i->renderArea.extent.width;
         e.scissor[3] = i->renderArea.extent.height;
         stamp(*r, cb, e, 0);
@@ -568,7 +600,7 @@ VKAPI_ATTR void VKAPI_CALL cmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b
 }
 template <class Run> void compute(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z, Run run) {
     auto* r = recording(cb);
-    if (!r) return run();
+    if (!r || r->mode > Times) return run();
     auto& e = event(*r, Dispatch);
     e.vs = r->cs; e.first = x; e.count = y; e.instances = z;
     stamp(*r, cb, e, 0);
@@ -576,7 +608,7 @@ template <class Run> void compute(VkCommandBuffer cb, uint32_t x, uint32_t y, ui
     stamp(*r, cb, e, 1);
 }
 VKAPI_ATTR void VKAPI_CALL cmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
-    if (auto* r = recording(cb); r && r->cs == cameraMotion) copyDepth(*r, cb);
+    if (auto* r = recording(cb); r && r->mode <= Times && r->cs == cameraMotion) copyDepth(*r, cb);
     compute(cb, x, y, z, [&] { next.CmdDispatch(cb, x, y, z); });
 }
 VKAPI_ATTR void VKAPI_CALL cmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) {
@@ -714,7 +746,7 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue q, uint32_t n, const VkSubmit
     return next.QueueSubmit(q, n, s, f);
 }
 bool collect(Recording& r) { // mutex held
-    if (r.mode == 1 || r.mode == 2) {
+    {
         std::vector<uint64_t> a(blockDraws * 2), b(blockDraws * (statistics + 1)), c(blockDraws * 4);
         for (size_t k = 0; k < r.blocks.size(); ++k) {
             const auto n = std::min<uint32_t>(blockDraws, r.used - uint32_t(k) * blockDraws);
@@ -763,7 +795,15 @@ VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue q, const VkPresentInfoKHR* i
     const auto r = next.QueuePresentKHR(q, i);
     std::lock_guard guard(mutex);
     const auto now = Clock::now();
+    static const bool prices = setting("SOTR_VISIBILITY_PRICE", 0) > 0;
     const auto f = ++frame;
+    if (prices) {
+        if (now - origin >= std::chrono::duration<double>(start)) probing = Plain + f / turn % (Modes - Plain);
+        if (f % 240 == 0) {
+            std::fprintf(text, "BURST frame %u at %.3f clock 0\n", f, std::chrono::duration<double>(now - origin).count());
+            std::fflush(events); std::fflush(text);
+        }
+    } else
     if (f < burstEnd) probing = 1 + (f - burstStart) / 2 % 2;
     else if (probing) {
         probing = 0;
@@ -855,6 +895,24 @@ void installVisibility(const Device& d) {
         if (t.propertyFlags == (host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) cachedMemory = i;
     }
     std::thread(measureMeshes).detach();
+    if (vkCmdBeginConditionalRenderingEXT && visibleMemory != UINT32_MAX) {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = 65536;
+        info.usage = VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+        VkMemoryRequirements needs;
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkDeviceMemory where{};
+        void* data{};
+        if (next.CreateBuffer(gpu.device, &info, nullptr, &always) == VK_SUCCESS) {
+            vkGetBufferMemoryRequirements(gpu.device, always, &needs);
+            alloc.allocationSize = needs.size;
+            alloc.memoryTypeIndex = visibleMemory;
+            if (next.AllocateMemory(gpu.device, &alloc, nullptr, &where) || next.BindBufferMemory(gpu.device, always, where, 0) ||
+                next.MapMemory(gpu.device, where, 0, VK_WHOLE_SIZE, 0, &data)) always = {};
+            else std::fill_n(static_cast<uint32_t*>(data), 16384, 1u);
+        }
+    }
+    std::fprintf(text, "PREDICATES %d\n", always != VK_NULL_HANDLE);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(gpu.physical, &props);
     std::fprintf(text, "EVENT %zu PERIOD %f\n", sizeof(Event), props.limits.timestampPeriod);
