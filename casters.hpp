@@ -30,12 +30,23 @@ struct CapturePush {
     uint32_t perInstance{}; // Zero leaves the draw uncaptured.
     uint32_t firstInstance{};
 };
+// A vertex shader whose position is light * (world * p - camera) and nothing
+// else. Bindings are packed, so they differ between shaders.
+struct RigidShader {
+    static constexpr uint32_t none = ~0u;
+    struct Slot { uint32_t set = none, binding{}; };
+    Slot vertices[3], scale; // Pulled vertex streams, texture coordinate scales.
+    uint32_t world = none, view = none; // Set 0: WorldBuffer and SceneBuffer.
+    uint64_t hash{};
+    explicit operator bool() const { return world != none; }
+};
 struct CasterPipeline {
     VkPipeline pipeline{};
     CasterMaterial material{};
     bool strip{}, restart{}, instanced{};
     VkPipelineLayout direct{}; // Set only for the geometry shader path.
     VkPushConstantRange range{};
+    RigidShader rigid;
     void push(VkCommandBuffer cb,const CapturePush& capture) const {
         vkCmdPushConstants(cb,direct,range.stageFlags,range.offset,sizeof(capture),&capture);
     }
@@ -65,8 +76,11 @@ struct FeedbackStream {
         limit=0;
     }
 };
+struct RigidDraw;
 bool beginStream(VkCommandBuffer, FeedbackStream&, const CasterPipeline&, uint64_t triangles, uint32_t instances,
-                 uint32_t firstInstance, const Cutout* cutout, bool restart);
+                 uint32_t firstInstance, const Cutout* cutout, bool restart, const RigidDraw*);
+// True when a cached mesh already represents every instance of the draw.
+bool drawCached(VkCommandBuffer, const RigidDraw&, const Cutout*);
 void endCasters(VkCommandBuffer);
 bool buildScene(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
 bool buildReceivers(const Device&, VkCommandBuffer, uint64_t frame, ShadowFrame&);

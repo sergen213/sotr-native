@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <unistd.h>
 
@@ -31,28 +32,33 @@ bool optIn(const char* name) {
     return value && value[0] == '1' && value[1] == '\0';
 }
 Settings readSettings() {
-    unsigned antiLag = optIn("SOTR_ANTILAG");
+    // Pacing the extra present can reduce even the total frame rate.
+    unsigned fsr = 1, generation = optIn("SOTR_FG"), shadows = 1, level = 0, antiLag = optIn("SOTR_ANTILAG");
+    unsigned cortao = 0, adaptive = 0, diagnostics = 0;
+    RenderScale scale{0, 0};
+    const struct { const char* key; unsigned& value; } fields[] = {
+        {"fsr", fsr}, {"generation", generation}, {"shadows", shadows}, {"quality", scale.quality}, {"restore", scale.restore},
+        {"shadow_quality", level}, {"anti_lag", antiLag}, {"cortao", cortao}, {"adaptive_rays", adaptive}, {"diagnostics", diagnostics}};
     auto file = settingsFile();
     if (auto* in = std::fopen(file.c_str(), "r")) {
-        unsigned fsr, generation, shadows, level;
-        RenderScale scale;
-        int parsed = std::fscanf(in, "fsr=%u generation=%u shadows=%u quality=%u restore=%u shadow_quality=%u",
-                                &fsr, &generation, &shadows, &scale.quality, &scale.restore, &level);
-        unsigned savedAntiLag, savedCortao;
-        if (std::fscanf(in, " anti_lag=%u", &savedAntiLag) == 1) antiLag = savedAntiLag == 1;
-        const bool cortao = std::fscanf(in, " cortao=%u", &savedCortao) == 1 && savedCortao == 1;
+        char key[32];
+        unsigned value;
+        while (std::fscanf(in, " %31[a-z_]=%u", key, &value) == 2)
+            for (auto& field : fields)
+                if (!std::strcmp(field.key, key)) field.value = value;
         std::fclose(in);
-         if (parsed >= 3 && fsr <= 3 && generation <= unsigned(fsr != 0) && shadows <= 1) {
-            if (parsed < 5 || scale.quality < 200 || scale.quality > 1000 ||
-                scale.restore < 200 || scale.restore > 1000) scale = {};
-            if (parsed < 6 || level < 1 || level > 3) level = 2;
-            return {fsr * bit(Upscaling) | generation * bit(Generation) |
-                    (shadows ? level : 0u) * bit(SunShadows) | antiLag * bit(AntiLag) | cortao * bit(Cortao), scale};
-        }
     }
-    // Pacing the extra present can reduce even the total frame rate.
-     return {bit(Upscaling) | 2u * bit(SunShadows) | optIn("SOTR_FG") * bit(Generation) |
-            antiLag * bit(AntiLag), {}};
+    if (fsr > 3 || generation > unsigned(fsr != 0) || shadows > 1) {
+        fsr = shadows = 1;
+        generation = optIn("SOTR_FG");
+        cortao = adaptive = diagnostics = level = 0;
+        scale = {0, 0};
+    }
+    if (scale.quality < 200 || scale.quality > 1000 || scale.restore < 200 || scale.restore > 1000) scale = {};
+    if (level < 1 || level > 3) level = 2;
+    return {fsr * bit(Upscaling) | generation * bit(Generation) | (shadows ? level : 0u) * bit(SunShadows) |
+            (antiLag == 1) * bit(AntiLag) | (cortao == 1) * bit(Cortao) | (adaptive == 1) * bit(AdaptiveRays) |
+            (diagnostics == 1) * bit(Diagnostics), scale};
 }
 Settings& requested() {
     static Settings settings = readSettings();
@@ -68,10 +74,12 @@ bool save(unsigned flags, RenderScale scale) {
     int fd = mkstemp(temporary.data());
     if (fd < 0) return false;
     const unsigned level = shadowLevel(flags);
-    bool written = dprintf(fd, "fsr=%u\ngeneration=%u\nshadows=%u\nquality=%u\nrestore=%u\nshadow_quality=%u\nanti_lag=%u\ncortao=%u\n",
+    bool written = dprintf(fd, "fsr=%u\ngeneration=%u\nshadows=%u\nquality=%u\nrestore=%u\nshadow_quality=%u\nanti_lag=%u\ncortao=%u\n"
+                             "adaptive_rays=%u\ndiagnostics=%u\n",
                             flags & fsrMask, unsigned(bool(flags & bit(Generation))),
                            unsigned(level != 0), scale.quality, scale.restore, level, unsigned(bool(flags & bit(AntiLag))),
-                           unsigned(bool(flags & bit(Cortao)))) > 0;
+                           unsigned(bool(flags & bit(Cortao))), unsigned(bool(flags & bit(AdaptiveRays))),
+                           unsigned(bool(flags & bit(Diagnostics)))) > 0;
     if (close(fd) == 0 && written && rename(temporary.c_str(), path.c_str()) == 0) return true;
     unlink(temporary.c_str());
     return false;
@@ -82,14 +90,15 @@ void update(unsigned value, RenderScale scale) {
         settings.scale.restore == scale.restore) return;
     settings.scale = scale;
     if (!save(value, scale)) std::perror("[SOTR] Saving graphics options");
-    std::fprintf(stderr, "[SOTR] Graphics: FSR=%u FG=%d RT=%u Anti-Lag=%d CORTAO=%d\n",
-                  upscaler(), selected(Generation), shadowQuality(), selected(AntiLag), selected(Cortao));
+    std::fprintf(stderr, "[SOTR] Graphics: FSR=%u FG=%d RT=%u Anti-Lag=%d CORTAO=%d Adaptive=%d Diagnostics=%d\n",
+                  upscaler(), selected(Generation), shadowQuality(), selected(AntiLag), selected(Cortao),
+                  selected(AdaptiveRays), selected(Diagnostics));
 }
 }
 
 void configureGraphics(bool fsr, bool generation, bool shadows, bool antiLag, bool cortao, bool fsr4) {
     available = fsr * bit(Upscaling) | (fsr && fsr4) * fsr4Bit | (fsr && generation) * bit(Generation) |
-                shadows * bit(SunShadows) | antiLag * bit(AntiLag) | cortao * bit(Cortao);
+                shadows * (bit(SunShadows) | bit(AdaptiveRays)) | antiLag * bit(AntiLag) | cortao * bit(Cortao) | bit(Diagnostics);
 }
 bool fsr4Supported() {
     return (available.load() & fsr4Bit) && !fsr4Failed.load();

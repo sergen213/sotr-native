@@ -1,4 +1,5 @@
 #include "cortao.hpp"
+#include "profile.hpp"
 #include "cortao_prepass.comp.h"
 #include "cortao_main.comp.h"
 #include "cortao_table.h"
@@ -182,6 +183,7 @@ bool cortao(const Device& gpu, VkCommandBuffer cmd, const Image& depth, const Im
                              0, 1, &barrier, 0, nullptr, 0, nullptr);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+        if (profileLevel()) profileEffect(cmd, pass == ao.passes[0] ? "companion: CORTAO depth chain" : "companion: CORTAO");
     }
     return true;
 }

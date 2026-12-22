@@ -1,7 +1,8 @@
-#include "casters.hpp"
+#include "geometry.hpp"
 #include "cortao.hpp"
 #include "menu.hpp"
 #include "visibility.hpp"
+#include "profile.hpp"
 #include <atomic>
 #include <algorithm>
 #include <array>
@@ -76,7 +77,12 @@ struct Command {
     bool casting{};
     uint32_t activeQueries{};
     uint64_t cs{}, ps{};
-    BoundSet computeSet{}, graphics[2]{};
+    BoundSet computeSet{}, graphics[3]{};
+    VkBuffer indexBuffer{};
+    VkDeviceSize indexOffset{};
+    VkIndexType indexType{};
+    uint32_t strides[2]{};
+    bool capturing{}; // The caster variant is bound instead of the game's pipeline.
     VkFramebuffer framebuffer{};
     VkRenderPass pass{};
     bool nativeResolve{};
@@ -138,6 +144,7 @@ struct Resources {
     std::unordered_map<VkCommandBuffer,VkCommandPool> commandPools;
     uint64_t nextRecording{};
     std::unordered_map<VkShaderModule,uint64_t> modules;
+    std::unordered_map<VkShaderModule,uint64_t> hashes; // Every module, for diagnostics.
     std::unordered_map<VkPipeline,uint64_t> pipelines;
     std::unordered_map<VkQueue,uint32_t> queues;
     struct Projection {
@@ -361,6 +368,7 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
         b.srcAccessMask=b.dstAccessMask;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     }
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,2,barriers);
+    if(profileLevel())profileEffect(cb,"companion: upscaled output copy");
     ready=false;displayed=true;
     if(++scaled==1 || scaled%600==0)std::fprintf(stderr,"[SOTR] FSR outputs %lu\n",scaled);
     return true;
@@ -482,11 +490,55 @@ void cmdDispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){
         // Never shade the whole display just to overwrite it with FSR.
         if(cmd.cs==scale && fsr && cmd.computeSet.set && onScale(cb,cmd))return;
         vkCmdDispatch(cb,x,y,z);
+        if(profileLevel())profileDispatch(cb,x,y,z);
         if(cmd.cs==taa && fsr && cmd.computeSet.set)onTaa(cb,cmd,x,y);
         else if((cmd.cs==viewPass || cmd.cs==depthPass) && fsr)
             rememberProjection(cmd.computeSet,cmd.cs==viewPass?1:0,x,y);
         else if(cmd.cs==spot && rt && cmd.computeSet.set)onSpot(cb,cmd,x,y);
-    }else vkCmdDispatch(cb,x,y,z);
+    }else {
+        vkCmdDispatch(cb,x,y,z);
+        if(profileLevel())profileDispatch(cb,x,y,z);
+    }
+}
+void cmdDispatchIndirect(VkCommandBuffer cb,VkBuffer buffer,VkDeviceSize offset){
+    vkCmdDispatchIndirect(cb,buffer,offset);
+    if(profileLevel())profileDispatch(cb,0,0,0);
+}
+// Diagnostics only. Sizes are estimates: four bytes per texel.
+uint64_t regionBytes(uint32_t count,const VkImageCopy* r){
+    uint64_t n=0;
+    for(uint32_t i=0;i<count;++i)n+=4ull*r[i].extent.width*r[i].extent.height*r[i].extent.depth*r[i].dstSubresource.layerCount;
+    return n;
+}
+uint64_t regionBytes(uint32_t count,const VkBufferImageCopy* r){
+    uint64_t n=0;
+    for(uint32_t i=0;i<count;++i)n+=4ull*r[i].imageExtent.width*r[i].imageExtent.height*r[i].imageExtent.depth*r[i].imageSubresource.layerCount;
+    return n;
+}
+void cmdCopyImage(VkCommandBuffer cb,VkImage src,VkImageLayout from,VkImage dst,VkImageLayout to,uint32_t count,const VkImageCopy* regions){
+    vkCmdCopyImage(cb,src,from,dst,to,count,regions);
+    if(profileLevel())profileTransfer(cb,"copy image",regionBytes(count,regions));
+}
+void cmdCopyBuffer(VkCommandBuffer cb,VkBuffer src,VkBuffer dst,uint32_t count,const VkBufferCopy* regions){
+    for(uint32_t i=0;i<count;++i)noteBufferWrite(dst,regions[i].dstOffset,regions[i].size);
+    vkCmdCopyBuffer(cb,src,dst,count,regions);
+    if(!profileLevel())return;
+    uint64_t n=0;
+    for(uint32_t i=0;i<count;++i)n+=regions[i].size;
+    profileTransfer(cb,"copy buffer",n);
+}
+void cmdCopyBufferToImage(VkCommandBuffer cb,VkBuffer src,VkImage dst,VkImageLayout to,uint32_t count,const VkBufferImageCopy* regions){
+    vkCmdCopyBufferToImage(cb,src,dst,to,count,regions);
+    if(profileLevel())profileTransfer(cb,"upload image",regionBytes(count,regions));
+}
+void cmdBlitImage(VkCommandBuffer cb,VkImage src,VkImageLayout from,VkImage dst,VkImageLayout to,uint32_t count,const VkImageBlit* regions,VkFilter filter){
+    vkCmdBlitImage(cb,src,from,dst,to,count,regions,filter);
+    if(profileLevel())profileTransfer(cb,"blit image",0);
+}
+void cmdPipelineBarrier(VkCommandBuffer cb,VkPipelineStageFlags src,VkPipelineStageFlags dst,VkDependencyFlags flags,uint32_t n,const VkMemoryBarrier* memory,
+                        uint32_t buffers,const VkBufferMemoryBarrier* bufferList,uint32_t images,const VkImageMemoryBarrier* imageList){
+    vkCmdPipelineBarrier(cb,src,dst,flags,n,memory,buffers,bufferList,images,imageList);
+    if(profileLevel())profileBarrier(cb,images,imageList);
 }
 void cmdBeginQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index,VkQueryControlFlags flags){
     auto& cmd=commands[cb];
@@ -568,16 +620,95 @@ bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cu
     if(dual)return bind(out.image,5) && bind(out.mask,material==M::Layered?3:4);
     return bind(out.image,fade || material==M::FadeAlpha?4:3);
 }
+void cmdBindIndexBuffer(VkCommandBuffer cb,VkBuffer buffer,VkDeviceSize offset,VkIndexType type){
+    auto& cmd=commands[cb];
+    cmd.indexBuffer=buffer;
+    cmd.indexOffset=offset;
+    cmd.indexType=type;
+    vkCmdBindIndexBuffer(cb,buffer,offset,type);
+}
+// The game's vertex shaders pull their streams with the strides from here.
+void cmdPushConstants(VkCommandBuffer cb,VkPipelineLayout layout,VkShaderStageFlags stages,uint32_t offset,uint32_t size,const void* data){
+    if((stages&VK_SHADER_STAGE_VERTEX_BIT) && offset<sizeof(Command::strides))
+        std::memcpy(reinterpret_cast<char*>(commands[cb].strides)+offset,data,std::min<size_t>(size,sizeof(Command::strides)-offset));
+    vkCmdPushConstants(cb,layout,stages,offset,size,data);
+}
+void cmdUpdateBuffer(VkCommandBuffer cb,VkBuffer target,VkDeviceSize offset,VkDeviceSize size,const void* data){
+    noteBufferWrite(target,offset,size);
+    vkCmdUpdateBuffer(cb,target,offset,size,data);
+}
+void cmdFillBuffer(VkCommandBuffer cb,VkBuffer target,VkDeviceSize offset,VkDeviceSize size,uint32_t value){
+    noteBufferWrite(target,offset,size);
+    vkCmdFillBuffer(cb,target,offset,size,value);
+}
+// Identify a rigid draw by its sources and place it. Geometry that the CPU
+// writes through a mapping can change unseen, so it never qualifies.
+bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t first,int32_t vertexOffset,bool textured,RigidDraw& out){
+    const auto& shader=cmd.caster.rigid;
+    if(!shader || !cmd.indexBuffer || (cmd.indexType!=VK_INDEX_TYPE_UINT16 && cmd.indexType!=VK_INDEX_TYPE_UINT32))return false;
+    auto& key=out.key;
+    key={};
+    key.shader=shader.hash;
+    key.index=cmd.indexBuffer;
+    key.indexOffset=cmd.indexOffset;
+    key.indexType=cmd.indexType;
+    key.first=first;
+    key.count=count;
+    key.vertexOffset=vertexOffset;
+    key.cutout=textured;
+    std::copy_n(cmd.strides,2,key.strides);
+    const VkDeviceSize width=cmd.indexType==VK_INDEX_TYPE_UINT16?2:4;
+    out.written=lastBufferWrite(key.index,key.indexOffset+first*width,count*width);
+    const unsigned char *world,*view;
+    {
+        std::lock_guard guard(resources.mutex);
+        std::optional<Bindings> sets[3];
+        auto bound=[&](RigidShader::Slot slot) -> VkDescriptorBufferInfo {
+            if(slot.set>=std::size(sets) || slot.binding>=std::size(Bindings{}.buffers))return {};
+            const auto& set=cmd.graphics[slot.set];
+            auto& data=sets[slot.set];
+            if(!data)data=resources.sets.find(set.set);
+            return data && data->dynamicCount==set.count?buffer(set,*data,slot.binding):VkDescriptorBufferInfo{};
+        };
+        auto mapped=[&](VkBuffer b){ return resources.maps.contains(lookup(resources.buffers,b).memory); };
+        if(mapped(key.index))return false;
+        for(unsigned i=0;i<std::size(shader.vertices);++i) {
+            if(shader.vertices[i].set==RigidShader::none)continue;
+            const auto info=bound(shader.vertices[i]);
+            if(!info.buffer || mapped(info.buffer))return false;
+            key.vertices[i]=info.buffer;
+            key.offsets[i]=info.offset;
+            out.written=std::max(out.written,lastBufferWrite(info.buffer,info.offset,info.range));
+        }
+        if(textured && shader.scale.set!=RigidShader::none) {
+            const auto info=bound(shader.scale);
+            if(const auto data=mappedUniform(info,sizeof(key.scales)))std::memcpy(key.scales,data,sizeof(key.scales));
+            else {
+                if(!info.buffer || mapped(info.buffer))return false;
+                key.scale=info.buffer;
+                key.scaleOffset=info.offset;
+                out.written=std::max(out.written,lastBufferWrite(info.buffer,info.offset,sizeof(key.scales)));
+            }
+        }
+        world=mappedUniform(bound({0,shader.world}),16*(8*(instances-1)+12));
+        view=mappedUniform(bound({0,shader.view}),64*16);
+    }
+    if(!world || !view)return false;
+    float light[4][4],camera[3],object[4][4];
+    std::memcpy(light,world,sizeof(light));
+    std::memcpy(camera,view+63*16,sizeof(camera));
+    out.toClip.resize(instances);
+    for(uint32_t i=0;i<instances;++i) {
+        std::memcpy(object,world+16*(8*i+8),sizeof(object));
+        if(!objectToClip(light,camera,object,out.toClip[i]))return false;
+    }
+    return true;
+}
 template<class Draw>
-void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t firstInstance,bool indexed,Draw draw){
+void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t first,int32_t vertexOffset,uint32_t firstInstance,bool indexed,Draw draw){
     auto& cmd=commands[cb];
     if(!cmd.casting || !count || !instances)return draw();
-    if(!cmd.caster.pipeline && !cmd.activeQueries) {
-        cmd.caster=casterPipeline(cmd.graphicsPipe);
-        // This variant preserves rasterization and alpha testing even when
-        // feedback is inactive. Leave it bound for the whole draw batch.
-        if(cmd.caster.pipeline)vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.caster.pipeline);
-    }
+    if(!cmd.caster.pipeline && !cmd.activeQueries)cmd.caster=casterPipeline(cmd.graphicsPipe);
     const auto material=cmd.caster.material;
     const uint64_t triangles=cmd.caster.strip?count-std::min(count,2u):count/3;
     Cutout cutout;
@@ -590,12 +721,27 @@ void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t f
         // The alternate LOD owns this draw. Keep its original raster pass.
         cmd.stream.end(cb);
     } else {
+        thread_local RigidDraw rigid;
+        const bool cacheable=indexed && getRigid(cmd,count,instances,first,vertexOffset,textured(material),rigid);
+        const auto* alpha=textured(material)?&cutout:nullptr;
+        if(cacheable && drawCached(cb,rigid,alpha)) {
+            if(cmd.capturing) {
+                cmd.stream.end(cb);
+                vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.graphicsPipe);
+                cmd.capturing=false;
+            }
+            return draw();
+        }
+        // This variant preserves rasterization and alpha testing even when
+        // feedback is inactive. Leave it bound until a cached draw.
+        if(!cmd.capturing)vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.caster.pipeline);
+        cmd.capturing=true;
         captured=beginStream(cb,cmd.stream,cmd.caster,triangles,instances,firstInstance,
-                             textured(material)?&cutout:nullptr,indexed && cmd.caster.restart);
+                             alpha,indexed && cmd.caster.restart,cacheable?&rigid:nullptr);
         if(!captured)cmd.stream.end(cb);
     }
     // Push constants outlive a draw. Never repeat the previous one's range.
-    if(!captured && cmd.caster.direct)cmd.caster.push(cb,{});
+    if(!captured && cmd.capturing && cmd.caster.direct)cmd.caster.push(cb,{});
     draw();
     if(cmd.stream.counter)cmd.stream.end(cb);
 }
@@ -605,16 +751,19 @@ void indirectDraw(VkCommandBuffer cb,Args... args) {
     auto& cmd=commands[cb];
     if(cmd.casting) {
         cmd.stream.end(cb);
-        if(cmd.caster.direct)cmd.caster.push(cb,{});
+        if(cmd.capturing && cmd.caster.direct)cmd.caster.push(cb,{});
         skipCaster(cb);
     }
     fn(cb,args...);
+    if(profileLevel())profileIndirectDraw(cb);
 }
 void cmdDrawIndexed(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t first,int32_t offset,uint32_t base){
-    captureDraw(cb,count,instances,base,true,[&]{vkCmdDrawIndexed(cb,count,instances,first,offset,base);});
+    captureDraw(cb,count,instances,first,offset,base,true,[&]{vkCmdDrawIndexed(cb,count,instances,first,offset,base);});
+    if(profileLevel())profileDraw(cb,count,instances);
 }
 void cmdDraw(VkCommandBuffer cb,uint32_t vertices,uint32_t instances,uint32_t first,uint32_t base){
-    captureDraw(cb,vertices,instances,base,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
+    captureDraw(cb,vertices,instances,first,0,base,false,[&]{vkCmdDraw(cb,vertices,instances,first,base);});
+    if(profileLevel())profileDraw(cb,vertices,instances);
     if(!active || (vertices!=3 && vertices!=4))return;
     auto& cmd=commands[cb];
     if(fsr && cmd.ps==resolve) cmd.nativeResolve=true;
@@ -641,11 +790,11 @@ void cmdEndRenderPass(VkCommandBuffer cb){
     auto& cmd=commands[cb];
     cmd.stream.end(cb);
     vkCmdEndRenderPass(cb);
+    if(profileLevel())profileRenderEnd(cb);
     if(cmd.casting){
-        if(cmd.caster.pipeline) {
-            vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.graphicsPipe);
-            cmd.caster={};
-        }
+        if(cmd.capturing)vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,cmd.graphicsPipe);
+        cmd.capturing=false;
+        cmd.caster={};
         endCasters(cb);
         cmd.casting=false;
     }
@@ -690,10 +839,13 @@ void destroyCommandPool(VkDevice d,VkCommandPool pool,const VkAllocationCallback
 }
 VkResult beginCommandBuffer(VkCommandBuffer cb,const VkCommandBufferBeginInfo* info){
     commands[cb]={};
-    return vkBeginCommandBuffer(cb,info);
+    const auto result=vkBeginCommandBuffer(cb,info);
+    if(profileLevel() && result==VK_SUCCESS)profileBegin(cb,*info);
+    return result;
 }
 VkResult endCommandBuffer(VkCommandBuffer cb){
     commands.erase(cb);
+    if(profileLevel())profileEnd(cb);
     return vkEndCommandBuffer(cb);
 }
 void cmdBeginRenderPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* info,VkSubpassContents contents){
@@ -713,6 +865,7 @@ void cmdBeginRenderPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* info,VkS
         if(target.sunDepth)cmd.casting=beginCasters(gpu,cb,target.image,target.layer,clear,contents);
         if(target.mask && contents==VK_SUBPASS_CONTENTS_INLINE)cmd.shadowArea=info->renderArea;
     }
+    if(profileLevel())profileRenderBegin(cb,info->framebuffer);
     vkCmdBeginRenderPass(cb,info,contents);
 }
 // Most pipeline binds are unrelated to a full-screen pass. Cache hits and
@@ -736,22 +889,25 @@ void cmdBindPipeline(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeline pip
     }else if(point==VK_PIPELINE_BIND_POINT_GRAPHICS){
         cmd.stream.end(cb);
         cmd.caster={};
+        cmd.capturing=false;
         cmd.graphicsPipe=pipeline;
         cmd.ps=cmd.casting?0:shaderFor(pipeline);
     }
     vkCmdBindPipeline(cb,point,pipeline);
+    if(profileLevel())profileBind(cb,point,pipeline);
 }
 void cmdBindDescriptorSets(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipelineLayout layout,
                            uint32_t first,uint32_t count,const VkDescriptorSet* sets,
                            uint32_t dynamicCount,const uint32_t* offsets){
     vkCmdBindDescriptorSets(cb,point,layout,first,count,sets,dynamicCount,offsets);
-    if(first>=2 || !count)return;
+    if(profileLevel())profileCount(cb,Counter::DescriptorBinds,count);
+    if(first>=3 || !count)return;
     auto& cmd=commands[cb];
     bool compute=point==VK_PIPELINE_BIND_POINT_COMPUTE;
     if(compute && first!=0)return;
     // The sole set always consumes all offsets, without a metadata lookup.
     unsigned index=0;
-    for(unsigned j=0;j<count && first+j<(compute?1u:2u);j++){
+    for(unsigned j=0;j<count && first+j<(compute?1u:3u);j++){
         auto& dst=compute?cmd.computeSet:cmd.graphics[first+j];
         unsigned n=dynamicCount-index;
         if(n && j+1!=count){
@@ -806,6 +962,7 @@ const Template* templateFor(VkDescriptorUpdateTemplate handle) {
 }
 void updateDescriptorSetWithTemplate(VkDevice d,VkDescriptorSet set,VkDescriptorUpdateTemplate t,const void* src){
     vkUpdateDescriptorSetWithTemplate(d,set,t,src);
+    if(profileLevel())profileCount(Counter::DescriptorUpdates);
     const auto* layout=templateFor(t);
     if(!layout)return;
     resources.sets.write(set,[&](Bindings& b){
@@ -890,6 +1047,9 @@ VkResult createFramebuffer(VkDevice d,const VkFramebufferCreateInfo* i,const VkA
     if(!r && i->attachmentCount && i->pAttachments){
         std::lock_guard guard(resources.mutex);
         auto v=lookup(resources.views,i->pAttachments[0]);
+        std::vector<Image> attachments(i->attachmentCount);
+        for(uint32_t j=0;j<i->attachmentCount;++j)attachments[j]=lookup(resources.views,i->pAttachments[j]).image;
+        profileFramebuffer(*out,attachments.data(),i->attachmentCount,v.layer);
         auto& target=resources.targets[*out];
         target={v.image.image,v.layer,v.sunDepth && i->layers==1 && i->attachmentCount==1};
         if(v.sunMask && i->layers==1 && i->attachmentCount==2){
@@ -921,6 +1081,7 @@ VkResult createBuffer(VkDevice d,const VkBufferCreateInfo* i,const VkAllocationC
     auto source=*i;
     if(gpu.cutouts && (i->usage&VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))source.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     auto r=vkCreateBuffer(d,&source,a,out);
+    if(!r && rtAvailable)rememberGeometryBuffer(*out,i->size);
     if(!r && (i->usage&(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))) {
         std::lock_guard guard(resources.mutex);
         resources.buffers[*out].size=i->size;
@@ -956,6 +1117,7 @@ VkResult createShaderModule(VkDevice d,const VkShaderModuleCreateInfo* i,const V
         uint64_t hash=14695981039346656037ull;
         for(size_t j=0;j<i->codeSize/4;j++)hash=(hash^i->pCode[j])*1099511628211ull;
         if(rtAvailable)rememberCasterShader(*out,*i,hash);
+        {std::lock_guard guard(resources.mutex);resources.hashes[*out]=hash;}
         if(hash==taa || hash==scale || hash==resolve || hash==composite || hash==layeredComposite ||
            hash==sun || hash==spot || hash==viewPass || hash==depthPass || hash==btao || trace){
             std::lock_guard guard(resources.mutex);resources.modules[*out]=hash;
@@ -994,8 +1156,12 @@ VkResult createGraphicsPipelines(VkDevice d,VkPipelineCache cache,uint32_t count
     if(!r)for(unsigned i=0;i<count;i++){
         if(rtAvailable)trackCasterPipeline(gpu,out[i],infos[i]);
         std::lock_guard guard(resources.mutex);
+        const auto assembly=infos[i].pInputAssemblyState;
+        const bool strip=assembly && assembly->topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        profilePipeline(out[i],0,strip);
         for(unsigned j=0;j<infos[i].stageCount;j++){
             if(infos[i].pStages[j].stage!=VK_SHADER_STAGE_FRAGMENT_BIT)continue;
+            profilePipeline(out[i],lookup(resources.hashes,infos[i].pStages[j].module),strip);
             auto id=lookup(resources.modules,infos[i].pStages[j].module);
             if(id){
                 resources.pipelines[out[i]]=id;
@@ -1010,6 +1176,7 @@ VkResult createComputePipelines(VkDevice d,VkPipelineCache cache,uint32_t count,
     if(!r){
         std::lock_guard guard(resources.mutex);
         for(unsigned i=0;i<count;i++){
+            profilePipeline(out[i],lookup(resources.hashes,infos[i].stage.module),false);
             auto id=lookup(resources.modules,infos[i].stage.module);
             if(id){
                 resources.pipelines[out[i]]=id;
@@ -1024,13 +1191,14 @@ void destroy##type(VkDevice d,Vk##type obj,const VkAllocationCallbacks* a){ \
     { std::lock_guard guard(resources.mutex); resources.field.erase(obj); } \
     extra; vkDestroy##type(d,obj,a); \
 }
-DESTROY(ShaderModule,modules,if(rtAvailable)forgetCasterShader(obj))
+DESTROY(ShaderModule,modules,{std::lock_guard guard(resources.mutex);resources.hashes.erase(obj);} if(rtAvailable)forgetCasterShader(obj))
 void destroyPipeline(VkDevice d,VkPipeline obj,const VkAllocationCallbacks* a){
     {
         std::lock_guard guard(resources.mutex);
         if(resources.pipelines.erase(obj))pipelineVersion.fetch_add(1,std::memory_order_release);
     }
     if(rtAvailable)forgetCasterPipeline(obj);
+    forgetProfilePipeline(obj);
     vkDestroyPipeline(d,obj,a);
 }
 void destroyFramebuffer(VkDevice d,VkFramebuffer fb,const VkAllocationCallbacks* a){
@@ -1041,13 +1209,14 @@ void destroyFramebuffer(VkDevice d,VkFramebuffer fb,const VkAllocationCallbacks*
         if(node)mask=node.mapped().mask;
     }
     if(mask)vkDestroyImageView(d,mask,nullptr);
+    forgetProfileFramebuffer(fb);
     vkDestroyFramebuffer(d,fb,a);
 }
 DESTROY(RenderPass,layouts,{std::lock_guard guard(resources.mutex);resources.sunLayouts.erase(obj);resources.atlasClears.erase(obj);})
 DESTROY(Sampler,samplers,)
 DESTROY(ImageView,views,)
 DESTROY(Image,images,{std::lock_guard guard(resources.mutex);resources.shadowImages.erase(obj);})
-DESTROY(Buffer,buffers,)
+DESTROY(Buffer,buffers,if(rtAvailable)forgetGeometryBuffer(obj))
 DESTROY(DescriptorUpdateTemplate,templates,templateVersion.fetch_add(1,std::memory_order_release))
 #undef DESTROY
 
@@ -1128,6 +1297,7 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
             result=status;
         }
     }
+    profileFrame(gpu,q,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,displayed && output.generated.image});
     output={};ready=displayed=false;
     outputConsumed.notify_one();
     return result;
@@ -1138,6 +1308,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         if(swapchain)resetEffects();
         else destroyShadows();
         swapchain={};
+        destroyProfile();
         destroyCasters();
         removeInputHook();
         removeMenu();
@@ -1289,6 +1460,10 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         config.pEnabledFeatures=&core;
     }
     gpu.geometry=gpu.geometry && core.geometryShader && core.vertexPipelineStoresAndAtomics;
+    if(!base && std::getenv("SOTR_PROFILE") && features.features.pipelineStatisticsQuery){
+        core.pipelineStatisticsQuery=VK_TRUE;
+        config.pEnabledFeatures=&core;
+    }
     pushLimit=props.limits.maxPushConstantsSize;
     // Only set 0 is pushed. The sampler array in set 1 still counts toward stage limits.
     VkPhysicalDevicePushDescriptorPropertiesKHR descriptors{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
@@ -1385,7 +1560,17 @@ PFN_vkVoidFunction route(const char* n){
     INDIRECT(CmdDrawIndexedIndirectCount);
     INDIRECT(CmdDrawIndexedIndirectCountKHR);
 #undef INDIRECT
+    PROC(CmdBindIndexBuffer,cmdBindIndexBuffer);
+    PROC(CmdPushConstants,cmdPushConstants);
+    PROC(CmdUpdateBuffer,cmdUpdateBuffer);
+    PROC(CmdFillBuffer,cmdFillBuffer);
     PROC(CmdDispatch,cmdDispatch);
+    PROC(CmdDispatchIndirect,cmdDispatchIndirect);
+    PROC(CmdCopyImage,cmdCopyImage);
+    PROC(CmdCopyBuffer,cmdCopyBuffer);
+    PROC(CmdCopyBufferToImage,cmdCopyBufferToImage);
+    PROC(CmdBlitImage,cmdBlitImage);
+    PROC(CmdPipelineBarrier,cmdPipelineBarrier);
     PROC(CreateShaderModule,createShaderModule);
     PROC(CreateComputePipelines,createComputePipelines);
     PROC(CreateGraphicsPipelines,createGraphicsPipelines);

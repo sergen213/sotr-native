@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -452,8 +453,53 @@ std::vector<uint32_t> capturePosition(Words code, unsigned uvLocation, Interface
     return result;
 }
 
+// Feral keeps the D3D slot names. Accept only shaders that cannot see anything
+// but vertices, WorldBuffer (b0), the camera row of SceneBuffer (b2) and the
+// stream scales (b3): no palettes, time, textures or material constants.
+RigidShader rigidShader(Words code) {
+    RigidShader result;
+    std::unordered_map<uint32_t, std::string_view> names;
+    std::unordered_map<uint32_t, uint32_t> sets, bindings, constants, pointees;
+    std::unordered_map<uint32_t, uint32_t> blocks;
+    bool placed = false;
+    auto words = code.subspan(headerWords);
+    while (!words.empty()) {
+        const auto inst = nextInstruction(words);
+        if (inst.empty()) return {};
+        const auto op = inst[0] & SpvOpCodeMask;
+        if (op == SpvOpName) names[inst[1]] = reinterpret_cast<const char*>(&inst[2]);
+        else if (op == SpvOpDecorate && inst[2] == SpvDecorationDescriptorSet) sets[inst[1]] = inst[3];
+        else if (op == SpvOpDecorate && inst[2] == SpvDecorationBinding) bindings[inst[1]] = inst[3];
+        else if (op == SpvOpConstant) constants[inst[2]] = inst[3];
+        else if (op == SpvOpTypePointer) pointees[inst[1]] = inst[3];
+        else if (op == SpvOpVariable && (inst[3] == SpvStorageClassUniformConstant || inst[3] == SpvStorageClassUniform ||
+                                         inst[3] == SpvStorageClassStorageBuffer)) {
+            const auto name = names[pointees[inst[1]]];
+            const RigidShader::Slot slot{sets[inst[2]], bindings[inst[2]]};
+            if (name == "cb_vs0" && !slot.set) result.world = slot.binding;
+            else if (name == "cb_vs2" && !slot.set) result.view = slot.binding;
+            else if (name == "cb_vs3") result.scale = slot;
+            else if (name.size() == 10 && name.starts_with("vertex") && name.ends_with("_vs") && name[6] >= '0' && name[6] <= '2')
+                result.vertices[name[6] - '0'] = slot;
+            else return {};
+            blocks[inst[2]] = name == "cb_vs0" ? 0 : name == "cb_vs2" ? 2 : 3;
+        } else if (const auto block = inst.size() > 3 && (op == SpvOpAccessChain || op == SpvOpInBoundsAccessChain || op == SpvOpLoad)
+                       ? blocks.find(inst[3]) : blocks.end(); block != blocks.end()) {
+            if (op == SpvOpLoad || inst.size() < 6) return {};
+            const auto row = constants.find(inst[5]);
+            if (block->second == 0) {
+                // Rows 0-3 are the light's matrix. World is indexed by instance.
+                if (row == constants.end()) placed = true;
+                else if (row->second > 3) return {};
+            } else if (block->second == 2 && (row == constants.end() || (row->second != 63 && row->second != 93))) return {};
+        }
+    }
+    if (!placed || result.view == RigidShader::none || result.vertices[0].set == RigidShader::none) return {};
+    return result;
+}
+
 struct Vertex {
-    explicit Vertex(Words code) : source(code.begin(), code.end()) {}
+    Vertex(Words code, uint64_t hash) : source(code.begin(), code.end()), rigid(rigidShader(code)) { rigid.hash = hash; }
     ~Vertex() {
         for (auto module : modules) if (module) vkDestroyShaderModule(device, module, nullptr);
         for (auto module : directModules) if (module) vkDestroyShaderModule(device, module, nullptr);
@@ -487,6 +533,7 @@ struct Vertex {
     }
     std::once_flag init[3], directInit[3];
     std::vector<uint32_t> source;
+    RigidShader rigid;
     VkDevice device{};
     VkShaderModule modules[3]{}, directModules[3]{};
     Interface interfaces[3];
@@ -561,7 +608,7 @@ void rememberCasterShader(VkShaderModule module, const VkShaderModuleCreateInfo&
         fragments.emplace(module, material);
         return;
     }
-    auto vertex = std::make_shared<Vertex>(code);
+    auto vertex = std::make_shared<Vertex>(code, hash);
     std::lock_guard guard(mutex);
     vertices.emplace(module, std::move(vertex));
 }
@@ -631,6 +678,8 @@ void trackCasterPipeline(const Device& gpu, VkPipeline original, const VkGraphic
         gs.module = Vertex::compile(gpu.device, captureGeometry(*io, feedback.range.offset));
         gs.pName = "main";
         feedback.instanced = io->instance != 0;
+        // A saturated light-facing depth has lost the plane it came from.
+        if (io->position && feedback.instanced) feedback.rigid = vertex->rigid;
         const bool built = gs.module && vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &variant, nullptr,
                                                                   &feedback.pipeline) == VK_SUCCESS;
         vkDestroyShaderModule(gpu.device, gs.module, nullptr);

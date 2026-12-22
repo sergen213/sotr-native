@@ -1,5 +1,6 @@
 #include "casters.hpp"
 #include "menu.hpp"
+#include "profile.hpp"
 #include "shadow_trace.comp.h"
 #include "shadow_cutout.comp.h"
 #include "local_trace.comp.h"
@@ -299,6 +300,8 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     pass.previous = serial;
     pass.size = size;
     pass.quality = quality;
+    static constexpr const char* passNames[] = {"companion: sun rays", "companion: shadow filter reduce",
+        "companion: shadow filter blur", "companion: shadow filter resolve", "companion: shadow filter history"};
     // Commit only after all workgroups have finished reading the previous frame.
     const int lastStage = capture.history ? 4 : 3;
     for (capture.stage = 0; capture.stage <= lastStage; ++capture.stage) {
@@ -312,6 +315,7 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
         const unsigned group = capture.stage == 1 || capture.stage == 2 ? 16 : 8;
         vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(capture), &capture);
         vkCmdDispatch(cmd, (frame.mask.size.width + group - 1) / group, (frame.mask.size.height + group - 1) / group, 1);
+        if (profileLevel()) profileEffect(cmd, passNames[capture.stage]);
     }
     transition(cmd, frame, true);
     if (++pass.recorded == 1 || pass.recorded % 600 == 0)
@@ -339,6 +343,7 @@ void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& fra
     const auto params = captureFor(frame, quality == 3 ? 13 : quality == 2 ? 5 : 1);
     vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
     vkCmdDispatch(cmd, (frame.mask.size.width + 7) / 8, (frame.mask.size.height + 7) / 8, 1);
+    if (profileLevel()) profileEffect(cmd, "companion: local light rays");
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 1, &visibility, 0, nullptr, 0, nullptr);
     if (++pass.recorded == 1 || pass.recorded % 2400 == 0)

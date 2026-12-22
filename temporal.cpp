@@ -1,6 +1,7 @@
 #include "render.hpp"
 #include "fsr4.hpp"
 #include "menu.hpp"
+#include "profile.hpp"
 #include "prepare.comp.h"
 #include "prepare_direct.comp.h"
 #include <bit>
@@ -372,6 +373,7 @@ struct Temporal {
         of.backbufferTransferFunction = sceneTransfer;
         of.minMaxLuminance = {0.f, 80.f};
         check(ffxOpticalflowContextDispatch(flow.get(), &of), "dispatch optical flow");
+        if (profileLevel()) profileEffect(static_cast<VkCommandBuffer>(up.commandList), "companion: optical flow");
 
         FfxFrameInterpolationDispatchDescription fi{};
         fi.commandList = up.commandList;
@@ -410,6 +412,7 @@ struct Temporal {
         FfxFsr3UpscalerDispatchDescription up{};
         up.commandList = ffxGetCommandListVK(cmd);
         const auto& preparedColor = prepareInputs(cmd, frame);
+        if (profileLevel()) profileEffect(cmd, "companion: upscaler inputs");
         const auto now = Clock::now();
         const bool reset = !history || frame.serial != lastSerial + 1 || frame.camera.reversed != lastReversed;
         up.depth = depth.resource;
@@ -441,9 +444,11 @@ struct Temporal {
             check(ffxFsr3UpscalerContextDispatch(scaler.get(), &up), "dispatch FSR 3.1 upscaler");
             if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
         }
+        if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : "companion: FSR 3");
         // Re-enabling FG after a menu must seed both histories without presenting that first midpoint.
         const bool resetGeneration = reset || !lastGenerated;
         if (frame.generate) interpolate(up, frame.serial, resetGeneration);
+        if (frame.generate && profileLevel()) profileEffect(cmd, "companion: frame interpolation");
 
         // onScale and captureHud issue the transfer-read and compute-read barriers at first use.
         history = true;
