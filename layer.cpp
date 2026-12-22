@@ -1448,6 +1448,13 @@ Image boundImage(VkDescriptorSet set,unsigned binding){
     std::lock_guard guard(resources.mutex);
     return image(*it,binding);
 }
+uint64_t boundTextures(VkDescriptorSet set){
+    const auto it=resources.sets.find(set);
+    uint64_t hash=14695981039346656037ull;
+    if(it)for(const auto& i:it->images)
+        for(uint64_t v:{uint64_t(i.imageView),uint64_t(i.sampler)})hash=(hash^v)*1099511628211ull;
+    return hash;
+}
 uint32_t dynamicOffsets(VkDescriptorSet set){
     const auto it=resources.sets.find(set);
     return it?it->dynamicCount:0;

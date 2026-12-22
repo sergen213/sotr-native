@@ -11,4 +11,5 @@ PFN_vkVoidFunction visibilityProc(const char*);
 VkDescriptorBufferInfo boundBuffer(VkDescriptorSet, unsigned binding, uint32_t count, const uint32_t* offsets);
 Image boundImage(VkDescriptorSet, unsigned binding);
 uint32_t dynamicOffsets(VkDescriptorSet);
+uint64_t boundTextures(VkDescriptorSet);
 }

@@ -46,6 +46,7 @@ struct Event {
     uint64_t constants; // Offset in constants.bin plus one.
     uint32_t constantBytes, flags;
     uint64_t mesh, vertices;
+    uint64_t pipeline, textures;
 };
 enum Flags : uint32_t { Queried = 1, Timed = 2, GameQuery = 4, Skinned = 8, Unplaced = 16 };
 
@@ -54,7 +55,7 @@ struct Block {
 };
 // Bindings are packed, so the slot a program's buffer had in D3D is only in its name.
 struct Program { uint64_t hash{}; int8_t world = -1, scene = -1, vertexSet = -1; bool skinned{}; };
-struct Pipe { uint64_t vs{}, fs{}; uint32_t state{}, topology{}, stride{}; Program program; };
+struct Pipe { uint64_t handle{}, vs{}, fs{}; uint32_t state{}, topology{}, stride{}; Program program; };
 constexpr uint32_t sets = 5;
 struct Set { VkDescriptorSet handle{}; uint32_t count{}, offsets[16]{}; };
 struct Depth { VkBuffer buffer{}; VkDeviceMemory memory{}; const void* data{}; VkExtent2D size{}; };
@@ -72,14 +73,15 @@ struct Recording {
     int32_t scissor[4]{};
     uint32_t pass{}, target{}, queries{};
     Set bound[sets], compute;
-    uint32_t push[4]{}, geometry{};
+    uint32_t push[4]{}, geometry{}, skipped{}, skippedTriangles{}, draws{};
+    Clock::time_point began{};
     VkIndexType indexType{};
     VkBuffer depth{};
     Depth depthData;
 };
 // Probe modes: 1 queries, 2 a timestamp per draw, then the price of culling
 // without culling anything. Those only time whole passes, in turns.
-enum Mode : uint32_t { Off, Queries, Times, Plain, PredicateAll, PredicateHeavy, QueryAll, QueryHeavy, Modes };
+enum Mode : uint32_t { Off, Queries, Times, Plain, PredicateAll, PredicateHeavy, QueryAll, QueryHeavy, Modes, Keep, Skip };
 constexpr uint32_t heavyTriangles = 2000, turn = 24;
 struct Attachment { uint64_t image{}; uint32_t layer{}, width{}, height{}, format{}; };
 
@@ -101,6 +103,12 @@ std::unordered_map<VkRenderPass, uint32_t> passes;
 std::unordered_map<uint32_t, uint32_t> geometry; // 1 writes depth, 2 shades what is equal to it.
 VkBuffer always{};
 std::atomic<uint32_t> nextPredicate{};
+// Experiment only: what the frame would cost without the draws that were hidden
+// a moment ago. It answers how large the gain can get, and is wrong for pictures.
+using Seen = std::unordered_map<uint64_t, bool>;
+std::atomic<std::shared_ptr<const Seen>> seen;
+Seen learning;
+int prices{};
 std::unordered_map<VkFramebuffer, uint32_t> targets;
 std::unordered_map<VkImage, Attachment> images;
 std::unordered_map<VkImageView, Attachment> views;
@@ -253,7 +261,7 @@ void place(Recording& r, Event& e) {
         id = (id ^ v) * 1099511628211ull, id ^= id >> 29;
     e.mesh = id;
     e.stride = r.push[0];
-    if (!measured.insert(id).second) return;
+    if (prices || !measured.insert(id).second) return;
     meshes.push_back({id, indices + start, vertices, e.count, r.push[0] * 4, e.vertexOffset, wide, vertexSize});
     work.notify_one();
 }
@@ -337,6 +345,34 @@ void copyDepth(Recording& r, VkCommandBuffer cb) {
     r.depth = d.buffer;
     r.depthData = d;
 }
+// One mesh range at one World: the engine regroups instances every pass and frame.
+template <class Use> void identities(const Event& e, const unsigned char* placed, Use use) {
+    if (!e.mesh || !placed) return;
+    if (e.flags & Skinned) return use(e.mesh);
+    for (uint32_t i = 0; i * 128 + 80 < e.constantBytes; ++i) {
+        uint64_t id = e.mesh, row;
+        for (int k = 0; k < 8; ++k) {
+            std::memcpy(&row, placed + 80 + i * 128 + k * 8, 8);
+            id = (id ^ row) * 1099511628211ull, id ^= id >> 29;
+        }
+        use(id);
+    }
+}
+bool hidden(Recording& r, const Event& draw) {
+    auto e = draw;
+    const auto kept = r.constants.size();
+    place(r, e);
+    bool any = false, all = true;
+    static thread_local std::shared_ptr<const Seen> table;
+    table = seen.load();
+    if (table && e.constants) identities(e, &r.constants[kept], [&](uint64_t id) {
+        const auto it = table->find(id);
+        any = true;
+        all = all && it != table->end() && !it->second;
+    });
+    r.constants.resize(kept);
+    return any && all;
+}
 // The predicate is always true and no query result is used: only their cost shows.
 template <class Draw> void price(Recording& r, VkCommandBuffer cb, uint32_t triangles, Draw draw) {
     const bool wanted = triangles >= (r.mode == PredicateHeavy || r.mode == QueryHeavy ? heavyTriangles : 1);
@@ -359,6 +395,19 @@ void measure(VkCommandBuffer cb, uint32_t kind, uint32_t first, uint32_t count, 
              uint32_t firstInstance, Draw draw) {
     auto* r = recording(cb);
     if (!r) return draw();
+    if (r->mode == Keep || r->mode == Skip) {
+        if (!r->geometry) return draw();
+        ++r->draws;
+        Event e{};
+        e.kind = kind; e.first = first; e.count = count; e.instances = instances; e.vertexOffset = offset;
+        // Look it up in both variants, so that only the draw itself differs.
+        if (kind == DrawIndexed && hidden(*r, e)) {
+            ++r->skipped;
+            r->skippedTriangles += count / 3 * instances;
+            if (r->mode == Skip) return;
+        }
+        return draw();
+    }
     if (r->mode > Times) return price(*r, cb, kind == DrawIndexed ? count / 3 * instances : 0, draw);
     auto& e = event(*r, kind);
     e.vs = r->pipe.vs; e.fs = r->pipe.fs; e.state = r->pipe.state; e.topology = r->pipe.topology; e.stride = r->pipe.stride;
@@ -367,6 +416,10 @@ void measure(VkCommandBuffer cb, uint32_t kind, uint32_t first, uint32_t count, 
     e.first = first; e.count = count; e.instances = instances; e.vertexOffset = offset; e.firstInstance = firstInstance;
     std::copy_n(r->viewport, 6, e.viewport); std::copy_n(r->scissor, 4, e.scissor);
     if (count > 4) place(*r, e);
+    if (r->geometry) {
+        e.pipeline = r->pipe.handle;
+        for (const auto& set : r->bound) if (set.handle) e.textures = (e.textures ^ boundTextures(set.handle)) * 1099511628211ull;
+    }
     const auto slot = e.index % blockDraws;
     const auto block = r->blocks.back();
     const bool query = r->mode == 1 && !r->queries;
@@ -571,6 +624,8 @@ VKAPI_ATTR void VKAPI_CALL cmdEndRenderPass(VkCommandBuffer cb) {
     auto* r = recording(cb);
     if (!r) return next.CmdEndRenderPass(cb);
     auto& e = event(*r, PassEnd);
+    e.first = r->skipped; e.count = r->skippedTriangles; e.instances = r->draws;
+    r->skipped = r->skippedTriangles = r->draws = 0;
     stamp(*r, cb, e, 0);
     next.CmdEndRenderPass(cb);
     stamp(*r, cb, e, 1);
@@ -583,7 +638,7 @@ VKAPI_ATTR void VKAPI_CALL cmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoi
         const auto it = pipelines.find(p);
         const auto pipe = it == pipelines.end() ? Pipe{} : it->second;
         if (point == VK_PIPELINE_BIND_POINT_COMPUTE) r->cs = pipe.vs;
-        else r->pipe = pipe;
+        else r->pipe = pipe, r->pipe.handle = uint64_t(p);
     }
 }
 VKAPI_ATTR void VKAPI_CALL cmdDraw(VkCommandBuffer cb, uint32_t n, uint32_t instances, uint32_t first, uint32_t base) {
@@ -608,7 +663,7 @@ template <class Run> void compute(VkCommandBuffer cb, uint32_t x, uint32_t y, ui
     stamp(*r, cb, e, 1);
 }
 VKAPI_ATTR void VKAPI_CALL cmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
-    if (auto* r = recording(cb); r && r->mode <= Times && r->cs == cameraMotion) copyDepth(*r, cb);
+    if (auto* r = recording(cb); r && !prices && r->mode <= Times && r->cs == cameraMotion) copyDepth(*r, cb);
     compute(cb, x, y, z, [&] { next.CmdDispatch(cb, x, y, z); });
 }
 VKAPI_ATTR void VKAPI_CALL cmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) {
@@ -770,6 +825,11 @@ bool collect(Recording& r) { // mutex held
             }
         }
     }
+    if (prices == 2 && r.mode == Queries) for (const auto& e : r.events) {
+        const auto pass = geometry.find(e.pass);
+        if (e.kind != DrawIndexed || !e.constants || !(e.flags & Queried) || pass == geometry.end() || pass->second != 2) continue;
+        identities(e, &r.constants[e.constants - 1], [&](uint64_t id) { learning[id] |= e.samples != 0; });
+    }
     for (auto& e : r.events) {
         e.frame = r.frame;
         e.order = r.order;
@@ -795,10 +855,12 @@ VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue q, const VkPresentInfoKHR* i
     const auto r = next.QueuePresentKHR(q, i);
     std::lock_guard guard(mutex);
     const auto now = Clock::now();
-    static const bool prices = setting("SOTR_VISIBILITY_PRICE", 0) > 0;
     const auto f = ++frame;
     if (prices) {
-        if (now - origin >= std::chrono::duration<double>(start)) probing = Plain + f / turn % (Modes - Plain);
+        const uint32_t phase = f % 28, swap = f / 28 % 2;
+        if (now - origin < std::chrono::duration<double>(start)) probing = Off;
+        else if (prices == 1) probing = Plain + f / turn % (Modes - Plain);
+        else probing = phase < 2 ? Queries : phase < 8 ? Off : (phase < 18) == !swap ? Keep : Skip;
         if (f % 240 == 0) {
             std::fprintf(text, "BURST frame %u at %.3f clock 0\n", f, std::chrono::duration<double>(now - origin).count());
             std::fflush(events); std::fflush(text);
@@ -823,6 +885,7 @@ VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue q, const VkPresentInfoKHR* i
         retire(*p);
         return true;
     });
+    if (prices == 2 && f % 28 == 7) seen.store(std::make_shared<const Seen>(std::move(learning))), learning = {};
     return r;
 }
 } // namespace
@@ -832,6 +895,7 @@ bool visibilityWanted() { return folder && *folder; }
 void installVisibility(const Device& d) {
     if (!visibilityWanted()) return;
     gpu = d;
+    prices = int(setting("SOTR_VISIBILITY_PRICE", 0));
     const std::string root = folder;
     mkdir(folder, 0755);
     mkdir((root + "/spirv").c_str(), 0755);
