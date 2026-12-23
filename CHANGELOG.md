@@ -9,12 +9,12 @@
 - FSR 4.1.2 INT8 finishes about 3% sooner at 1080p, 4K and 8K output.
 - The companion needs about a fifth of its earlier processor time.
 - The game's own anti-aliasing no longer runs underneath FSR.
+- Ray-traced shadows need about 1.4 GB less video memory at 4K.
 - Cards with 6 GB of video memory keep FSR and ray-traced shadows in video memory instead of slowing down for the whole session.
 
 ### Better picture
 
 - Ray-traced shadows are closer to the reference, flicker less and no longer trail behind leaves and moving characters.
-- Shadow casters are no longer dropped in crowded places such as the Cozumel market.
 
 ### Added
 

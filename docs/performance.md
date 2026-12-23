@@ -21,6 +21,7 @@ Each number is the GPU time of a whole frame with the change on, compared with t
 | **Shadow filter that measures its noise** (`shadow_filter.comp`) | The old filter always kept up to 82% of the last frame, so leaves and moving shadows trailed | Old shadows count only as far as noise explains the difference; narrow edges get a narrow blur | 0 | Error against 128 rays per pixel -32%, flicker -31%, shimmer on still shadows -49% on Ultra; High -4% on average |
 | **FSR 4 border passes run beside the network** (`fsr4up.patch`) | Eleven small passes each waited for the big pass before them | They touch other memory, so they overlap at exactly 1080p, 4K and 8K | -0.06 ms | None |
 | **Room for the companion on small cards** (`residency.cpp`) | The game fills the video memory up to its budget and cannot know what the companion needs next. On 6 GB, FSR and the shadow scene ended up in system memory for the whole session | The budget the game reads leaves that share out | Simulated 6 GB card: 9 to 111 FPS (1% low 7 to 82). 8 and 24 GB: no change | None; one longer frame (69 to 157 ms) at a scene change of the benchmark on 6 GB |
+| **Shared memory for ray tracing** (`memory.cpp`, `scene.cpp`, `shadows.cpp`) | The shadow scene reserved 3.2 GB for the worst case: two capture areas, scratch memory and ray lists of their own | One capture area, one scratch area that the builds, the ray lists and the filter use one after another, and small per-frame areas the processor writes into. Blocks grow and shrink on a background thread | 1.4 GB less video memory at 4K (process in the market: 9.2 to 7.9 GB), same FPS | None. In the most crowded scenes the nearest shadow layers still have a limit, as before; beyond it the game's own shadow map fills in |
 | **No disk sleep during play** (`disk.cpp`, desktop cards only) | An SSD that falls into deep sleep needs 33 ms for the next read, and the game waits for some reads | One 4 KB read per second keeps it awake | 0 instead of 2 to 3 such waits per run | None |
 | **One timeline semaphore** (`completion.cpp`) | Three separate fence rings and one or two empty submits per frame | One counter tells everybody which frame the GPU has finished | 0 FPS, fewer submits, simpler code | None |
 | **Precise barriers** (`sync.hpp`) | Broad "wait for everything" barriers | Every companion barrier names what it waits for, through synchronization2 where available | 0: the driver already did the same | None |
@@ -77,6 +78,14 @@ Real and generated images already alternate evenly: with FSR 4, Ultra and a 160 
 | Show the real image as soon as it is ready | 93 to 101 real FPS with ray tracing off, but gaps of 5.3 and 4.6 ms instead of 5.4 and 5.4 |
 | Cut the frame exactly around the ray tracing work | 71.1 and 70.4 to 70.3 and 69.6 real FPS |
 | Write the generated image straight to the screen image | The copy costs only 0.05 ms |
+
+**Memory**
+
+| Idea | Result |
+|---|---|
+| Trace every caster of the crowded night market | 7% slower there, no visible difference in 4K crops |
+| Ray lists for every lamp, so that lamps overlap | At most 0.15 ms, 114 MB per lamp |
+| Share FSR 4's work memory too | 79 MB, but FSR would restart at every change |
 
 **CPU**
 
