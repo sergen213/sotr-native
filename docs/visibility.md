@@ -124,4 +124,4 @@ Rules that keep it exact:
 
 ## Probe
 
-The code behind the camera draw numbers is not part of the layer. It is on branch `opt/visibility-probe`.
+The code behind the camera draw numbers is not part of the layer.
