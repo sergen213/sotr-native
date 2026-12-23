@@ -6,6 +6,7 @@
 #include "menu.hpp"
 #include "sun_mask.hpp"
 #include "profile.hpp"
+#include "residency.hpp"
 #include "sync.hpp"
 #include "tracking.hpp"
 #include <atomic>
@@ -1440,6 +1441,11 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
     antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
     const bool preciseBarriers=enabled("SOTR_SYNC2") && sync2Known && (wantFsr4 || add(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) &&
         (v13 ? v13->synchronization2 : enableFeature(config,sync2,&VkPhysicalDeviceSynchronization2Features::synchronization2));
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT priority{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&priority};
+    if(props.apiVersion>=VK_API_VERSION_1_1 && advertised(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME))vkGetPhysicalDeviceFeatures2(ph,&query);
+    const bool priorities=priority.memoryPriority && enableFeature(config,priority,&VkPhysicalDeviceMemoryPriorityFeaturesEXT::memoryPriority) &&
+                          add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
     config.ppEnabledExtensionNames=names.data();
     config.enabledExtensionCount=names.size();
     auto r=create(ph,&config,a,out);
@@ -1451,6 +1457,7 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         openCompletion(*out,timelineAvailable);
         std::fprintf(stderr,"[SOTR] Frame completion: %s\n",timelineAvailable ? "timeline semaphore" : "fences");
         pipelineBarrier2=!preciseBarriers?nullptr:vkCmdPipelineBarrier2KHR?vkCmdPipelineBarrier2KHR:vkCmdPipelineBarrier2;
+        trackMemory(gpu,priorities);
     }
     return r;
 }
@@ -1537,6 +1544,10 @@ PFN_vkVoidFunction instanceProc(VkInstance i,const char* n){
     PROC(GetInstanceProcAddr,instanceProc);
     PROC(CreateInstance,createInstance);
     PROC(CreateDevice,createDevice);
+    if(active){
+        PROC(GetPhysicalDeviceMemoryProperties2,memoryProperties2);
+        PROC(GetPhysicalDeviceMemoryProperties2KHR,memoryProperties2);
+    }
     if(auto hook=route(n))return hook;
     return nextInstance?nextInstance(i,n):nullptr;
 }
