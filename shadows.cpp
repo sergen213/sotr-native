@@ -6,14 +6,18 @@
 #include "local_trace.comp.h"
 #include "local_cutout.comp.h"
 #include "shadow_filter.comp.h"
-#include "shadow_trace_list.comp.h"
-#include "shadow_cutout_list.comp.h"
+#include "shadow_refine.comp.h"
+#include "shadow_refine_cutout.comp.h"
+#include "shadow_refine_list.comp.h"
+#include "shadow_refine_cutout_list.comp.h"
 #include "shadow_extra.comp.h"
 #include "shadow_extra_cutout.comp.h"
 #include "shadow_gather.comp.h"
 #include "shadow_gather_cutout.comp.h"
 #include "local_trace_list.comp.h"
 #include "local_cutout_list.comp.h"
+#include "local_overflow.comp.h"
+#include "local_overflow_cutout.comp.h"
 #include "local_disk.comp.h"
 #include "local_disk_cutout.comp.h"
 #include "local_gather.comp.h"
@@ -58,7 +62,8 @@ struct ShadowPass {
     VkDescriptorSetLayout set{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{}, filter{};
-    VkPipeline rays{}, gather{}; // Only with ray lists.
+    VkPipeline refine{}; // Second half of the sun's first dispatch.
+    VkPipeline rays{}, overflow{}, gather{}; // Only with ray lists.
     std::atomic<bool> ready{}, disabled{}; // Set by the compiler thread.
     uint64_t recorded{}, previous{};
     VkExtent2D size{};
@@ -234,7 +239,9 @@ void release(ShadowPass& pass) {
     if (pass.device) {
         vkDestroyPipeline(pass.device, pass.pipeline, nullptr);
         vkDestroyPipeline(pass.device, pass.filter, nullptr);
+        vkDestroyPipeline(pass.device, pass.refine, nullptr);
         vkDestroyPipeline(pass.device, pass.rays, nullptr);
+        vkDestroyPipeline(pass.device, pass.overflow, nullptr);
         vkDestroyPipeline(pass.device, pass.gather, nullptr);
         vkDestroyPipelineLayout(pass.device, pass.layout, nullptr);
         vkDestroyDescriptorSetLayout(pass.device, pass.set, nullptr);
@@ -295,10 +302,13 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
         result = local ? choose(local_disk_cutout, local_disk, pass.rays) : choose(shadow_extra_cutout, shadow_extra, pass.rays);
         if (result == VK_SUCCESS)
             result = local ? choose(local_gather_cutout, local_gather, pass.gather) : choose(shadow_gather_cutout, shadow_gather, pass.gather);
+        if (result == VK_SUCCESS)
+            result = local ? choose(local_overflow_cutout, local_overflow, pass.overflow) : choose(shadow_refine_cutout, shadow_refine, pass.overflow);
         if (result != VK_SUCCESS) return result;
     }
     if (local) return listed ? choose(local_cutout_list, local_trace_list, pass.pipeline) : choose(local_cutout, local_trace, pass.pipeline);
-    result = listed ? choose(shadow_cutout_list, shadow_trace_list, pass.pipeline) : choose(shadow_cutout, shadow_trace, pass.pipeline);
+    result = listed ? choose(shadow_refine_cutout_list, shadow_refine_list, pass.refine) : choose(shadow_refine_cutout, shadow_refine, pass.refine);
+    if (result == VK_SUCCESS) result = choose(shadow_cutout, shadow_trace, pass.pipeline);
     return result == VK_SUCCESS ? compile(shadow_filter, pass.filter) : result;
 }
 
@@ -371,7 +381,7 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
             writes[count++].pBufferInfo = i == 2 && !records ? &sunRays : &lists.parts[i];
         }
         // An earlier light may still read its arguments and records.
-        constexpr uint32_t arguments[12]{0, 1, 1, 0, 0, 1, 1, 0};
+        const uint32_t arguments[16]{0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, (frame.mask.size.height + 7) / 8, 1, 0};
         VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 1, &order, 0, nullptr, 0, nullptr);
@@ -387,19 +397,26 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
     return true;
 }
 
-// Descriptors and push constants of the first dispatch stay bound: all three share a layout.
-void traceLists(VkCommandBuffer cmd, const ShadowPass& pass, const char* raysName, const char* gatherName) {
+// The shadow passes share one layout. Descriptors and push constants stay bound.
+void nextPass(VkCommandBuffer cmd, VkPipeline pipeline, bool indirect = false) {
     VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
-                          VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &order, 0, nullptr, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.rays);
+                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (indirect) {
+        order.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stage, 0, 1, &order, 0, nullptr, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+}
+void traceLists(VkCommandBuffer cmd, const ShadowPass& pass, const char* raysName, const char* gatherName) {
+    nextPass(cmd, pass.rays, true);
     vkCmdDispatchIndirect(cmd, lists.buffer, 0);
+    // What did not fit writes other pixels than the lists.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.overflow);
+    vkCmdDispatchIndirect(cmd, lists.buffer, 12 * sizeof(uint32_t));
     if (profileLevel()) profileEffect(cmd, raysName);
-    order.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &order, 0, nullptr, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.gather);
+    nextPass(cmd, pass.gather);
     vkCmdDispatchIndirect(cmd, lists.buffer, 4 * sizeof(uint32_t));
     if (profileLevel()) profileEffect(cmd, gatherName);
 }
@@ -475,18 +492,16 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     // Commit only after all workgroups have finished reading the previous frame.
     const int lastStage = capture.history ? 4 : 3;
     for (capture.stage = 0; capture.stage <= lastStage; ++capture.stage) {
-        if (capture.stage) {
-            const VkMemoryBarrier samples{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
-                                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 1, &samples, 0, nullptr, 0, nullptr);
-            if (capture.stage == 1) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.filter);
-        }
+        if (capture.stage) nextPass(cmd, pass.filter);
         const unsigned group = capture.stage == 1 || capture.stage == 2 ? 16 : 8;
         vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(capture), &capture);
         vkCmdDispatch(cmd, (frame.mask.size.width + group - 1) / group, (frame.mask.size.height + group - 1) / group, 1);
         if (profileLevel()) profileEffect(cmd, passNames[capture.stage]);
-        if (listed && !capture.stage) traceLists(cmd, pass, "companion: sun extra rays", "companion: sun gather");
+        if (capture.stage) continue;
+        nextPass(cmd, pass.refine);
+        vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+        if (profileLevel()) profileEffect(cmd, "companion: sun refine");
+        if (listed) traceLists(cmd, pass, "companion: sun extra rays", "companion: sun gather");
     }
     transition(cmd, frame, true);
     if (++state.recorded == 1 || state.recorded % 600 == 0)

@@ -4,8 +4,15 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_shader_image_load_formatted : require
+#extension GL_KHR_memory_scope_semantics : require
 
 layout(local_size_x = 8, local_size_y = 8) in;
+// LISTS: penumbra tiles only list their rays. Without the code to trace them here, and without
+// shared memory beside the traversal stacks, a third more waves run at once.
+// OVERFLOW: trace in place what the lists had no room for.
+#if !defined(LISTS) || defined(OVERFLOW)
+#define IN_PLACE 1
+#endif
 #include "local_rays.glsl"
 #include "receiver.glsl"
 
@@ -64,18 +71,17 @@ bool projectCasterRay(out vec3 origin, vec3 segment, float radius) {
     return false;
 }
 
+#ifdef IN_PLACE
 // Keep the centre hit per invocation. A clear tile has no penumbra to
 // resolve; tracing 13 long secondary rays there stalls bright outdoor views.
 shared uint edge;
-#ifdef LISTS
-shared uint wanted, listed;
-#endif
 // Neighbours on one surface split the light disk: each traces a quarter and
 // borrows the rest. Never trace a missing quarter instead. A single such
 // lane would hold up its entire tile and cost as much as not sharing.
 shared vec4 diskOrigin[64]; // Zero w: this lane has nothing to lend.
 shared uint diskHits[64];
 const uint unknownHit = 256u;
+#endif
 ivec3 dst;
 uint base;
 vec3 origin, dir, axis;
@@ -176,6 +182,7 @@ void aimDisk() {
     vec3 u = normalize(cross(dir, up));
     lightDisk = mat3(toScene * u, toScene * cross(dir, u), toScene * dir);
 }
+#ifdef IN_PLACE
 float diskRay(uint k) { return contact(origin, diskDirection(k, slope, lightDisk), start, stop); }
 // Lane k of each 2x2 quad owns every fourth ray.
 uint traceQuarter(uint k) {
@@ -192,8 +199,7 @@ uint traceQuarter(uint k) {
 #endif
     return hits;
 }
-
-#ifdef LISTS
+#else
 // Rays of one projection. The centre, if any, comes first.
 uint emittedDisks = 0u, emittedRays = 0u;
 uint emit(bool centre, uint first, uint step) {
@@ -252,59 +258,92 @@ void enqueue(uint slot, uint id, bool shares, uint quarter) {
 }
 #endif
 
-void main() {
-    if (gl_LocalInvocationIndex == 0u) edge = 0u;
-#ifdef LISTS
-    if (gl_LocalInvocationIndex == 0u) wanted = listed = 0u;
+// A uniformly blocked XFB tile needs just its centre hits. A native
+// penumbra or mixed tile needs the rest of the light disk.
+uint tileNeeds() {
+    if (spacing != 0) return occlusion > 0.0 || original < 1.0 ? 3u : 0u;
+    return original > fade && original < 1.0 ? 3u : occlusion > 0.0 ? 1u : 2u;
+}
+float remaining = 1.0, deltaLight = 0.0;
+// Blend in this projection. True: the next one overlaps it and needs rays.
+bool settle(int samples) {
+    float blocked = occlusion / float(samples);
+    float visibility = spacing == 0 ? mix(1.0, fade, blocked) : min(1.0, 1.0 - blocked + fade);
+    bool canLight = spacing == 0 && completeRay;
+#ifdef CUTOUTS
+    canLight = canLight && !unknownMask;
+    unknownMask = false;
 #endif
-    barrier();
+    if (visibility < original || canLight)
+        deltaLight += remaining * projectionWeight * (visibility - original);
+    remaining *= 1.0 - projectionWeight;
+    return remaining != 0.0 && available != 0u && projectCasterRay(origin, dir * stop, slope * stop);
+}
+
+#ifndef IN_PLACE
+// Wait for the tile and see what it wrote to its slot.
+void shareTile() { controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease); }
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), corner = pixel - ivec2(gl_LocalInvocationID.xy), size = imageSize(mask).xy;
+    const uint tile = uint(corner.y * size.x + corner.x);
+    if (gl_LocalInvocationIndex == 0u) slots[tile] = 0u;
+    shareTile();
     centerSample();
     if (activeReceiver) {
-        // A uniformly blocked XFB tile needs just its centre hits. A native
-        // penumbra or mixed tile needs the rest of the light disk.
-        if (spacing == 0) {
-            uint coverage = occlusion > 0.0 ? 1u : 2u;
-            if (original > fade && original < 1.0) coverage = 3u;
-            atomicOr(edge, coverage);
-        } else if (occlusion > 0.0 || original < 1.0) {
-            atomicOr(edge, 3u);
-        }
+        // Lanes with either need, all lanes and their projections.
+        const uint needs = tileNeeds();
+        atomicAdd(slots[tile], (needs & 1u) | (needs >> 1u) << 7u | 1u << 14u | (1u + uint(bitCount(available))) << 21u);
     }
+    // All lanes, including out-of-bounds and sky pixels, reach every barrier.
+    shareTile();
+    const uint sum = slots[tile];
+    const bool blockedTile = (sum & 127u) != 0u, mixedTile = blockedTile && (sum >> 7u & 127u) != 0u;
+    if (mixedTile) {
+        // Reserve for the whole tile: neighbours must not mix both paths.
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            uint projections = sum >> 21u, count = sum >> 14u & 127u;
+            uint lights = projections * uint(rays);
+            uint a = atomicAdd(reserved[0], count) + count;
+            uint b = atomicAdd(reserved[1], projections) + projections;
+            uint r = atomicAdd(reserved[2], lights) + lights;
+            if (a > uint(receivers.length()) || b > uint(disks.length()) || r > uint(list.length())) {
+                atomicAdd(reserved[0], -count);
+                atomicAdd(reserved[1], -projections);
+                atomicAdd(reserved[2], -lights);
+                atomicMax(overflowArgs.x, gl_NumWorkGroups.x);
+                slots[tile] = tileOverflow;
+            }
+        }
+        shareTile();
+        const bool listed = slots[tile] != tileOverflow;
+        barrier();
+        if (!listed) return;
+        const uint slot = activeReceiver ? atomicAdd(receiverArgs.w, 1u) : ~0u, id = uint(pixel.y * size.x + pixel.x);
+        if (all(lessThan(pixel, size))) slots[id] = slot + 1u;
+        if (activeReceiver) enqueue(slot, id, spacing == 0 && slope > 0.0, uint((pixel.x & 1) | ((pixel.y & 1) << 1)));
+        return;
+    }
+    if (!activeReceiver || !(blockedTile || completeRay || projectionWeight != 1.0)) return;
+    while (settle(1)) occlusion = contact(origin, toScene * dir, start, stop);
+    if (deltaLight != 0.0) imageStore(mask, dst, vec4(original + confidence * deltaLight));
+}
+#else
+void main() {
+#ifdef OVERFLOW
+    const ivec2 corner = ivec2(gl_WorkGroupID.xy) * 8;
+    if (slots[corner.y * imageSize(mask).x + corner.x] != tileOverflow) return;
+#endif
+    if (gl_LocalInvocationIndex == 0u) edge = 0u;
+    barrier();
+    centerSample();
+    if (activeReceiver) atomicOr(edge, tileNeeds());
     // All lanes, including out-of-bounds and sky pixels, reach every barrier.
     barrier();
     const uint lane = gl_LocalInvocationIndex;
     const ivec2 at = ivec2(gl_LocalInvocationID.xy);
     bool needed = activeReceiver && ((edge & 1u) != 0u || completeRay || projectionWeight != 1.0);
     bool shares = needed && spacing == 0 && slope > 0.0 && edge == 3u;
-#ifdef LISTS
-    if (edge == 3u) {
-        // Reserve for the whole tile: neighbours must not mix both paths.
-        if (needed) atomicAdd(wanted, 1u + uint(bitCount(available)) + 65536u);
-        barrier();
-        if (lane == 0u && wanted != 0u) {
-            uint projections = wanted & 65535u, count = wanted >> 16u;
-            uint lights = projections * uint(rays);
-            uint a = atomicAdd(reserved[0], count) + count;
-            uint b = atomicAdd(reserved[1], projections) + projections;
-            uint r = atomicAdd(reserved[2], lights) + lights;
-            if (a <= uint(receivers.length()) && b <= uint(disks.length()) && r <= uint(list.length())) listed = 1u;
-            else {
-                atomicAdd(reserved[0], -count);
-                atomicAdd(reserved[1], -projections);
-                atomicAdd(reserved[2], -lights);
-            }
-        }
-        barrier();
-        if (listed != 0u) {
-            const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-            uint id = uint(pixel.y * imageSize(mask).x + pixel.x);
-            uint slot = needed ? atomicAdd(receiverArgs.w, 1u) : ~0u;
-            if (all(lessThan(pixel, imageSize(mask).xy))) slots[id] = slot + 1u;
-            if (needed) enqueue(slot, id, shares, uint((at.x & 1) | ((at.y & 1) << 1)));
-            return;
-        }
-    }
-#endif
     diskOrigin[lane] = shares ? vec4(viewOrigin, float(cascade + 1u)) : vec4(0);
     if (shares) {
         aimDisk();
@@ -315,7 +354,6 @@ void main() {
 
     // A hard winner switch moves a box across the receiver when the next
     // caster LOD disagrees. Only trace another projection in the overlap.
-    float remaining = 1.0, deltaLight = 0.0;
     for (;;) {
         int samples = 1;
         if (shares) {
@@ -344,18 +382,9 @@ void main() {
             for (uint k = 0u; k + 1u < uint(rays); ++k) occlusion += diskRay(k);
             samples = rays;
         }
-        float blocked = occlusion / float(samples);
-        float visibility = spacing == 0 ? mix(1.0, fade, blocked) : min(1.0, 1.0 - blocked + fade);
-        bool canLight = spacing == 0 && completeRay;
-#ifdef CUTOUTS
-        canLight = canLight && !unknownMask;
-        unknownMask = false;
-#endif
-        if (visibility < original || canLight)
-            deltaLight += remaining * projectionWeight * (visibility - original);
-        remaining *= 1.0 - projectionWeight;
-        if (remaining == 0.0 || available == 0u || !projectCasterRay(origin, dir * stop, slope * stop)) break;
+        if (!settle(samples)) break;
         occlusion = contact(origin, toScene * dir, start, stop);
     }
     if (deltaLight != 0.0) imageStore(mask, dst, vec4(original + confidence * deltaLight));
 }
+#endif

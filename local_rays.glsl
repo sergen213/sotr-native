@@ -74,15 +74,19 @@ struct Disk {
     vec3 dir;
     float mip;
 };
-layout(binding = 9, std430) buffer Work {
+layout(binding = 9, std430) coherent buffer Work {
     uvec4 rayArgs, receiverArgs; // Indirect dispatch, then the number of entries.
     uint reserved[3], diskCount;
-    uint slots[]; // Receiver of each pixel in a listed tile, plus one.
+    uvec4 overflowArgs; // Tiles without room in the lists are traced in place.
+    // Receiver of each pixel in a listed tile, plus one. The first pixel of a tile first adds up
+    // what the tile needs, and keeps tileOverflow if the lists have no room.
+    uint slots[];
 };
 layout(binding = 10, std430) buffer Receivers { Receiver receivers[]; };
 layout(binding = 11, std430) buffer Disks { Disk disks[]; };
 // Disk and ray number, replaced by the contact. A set sign marks an unknown mask.
 layout(binding = 12, std430) buffer Rays { uint list[]; };
+const uint tileOverflow = ~0u;
 #endif
 const uint centreRay = 15u;
 // Contacts on the camera-depth grid are short. The light disk is narrower than
