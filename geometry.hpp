@@ -2,6 +2,7 @@
 #include "affine.hpp"
 #include "casters.hpp"
 #include <array>
+#include <cstring>
 #include <vector>
 
 namespace sotr {
@@ -21,10 +22,22 @@ struct LightView {
 struct RigidDraw {
     MeshKey key;
     LightView view;
-    std::vector<std::array<float, 16>> world; // One per instance, like toClip.
+    uint64_t axes{}; // Hash of the light's directions and scale.
     uint64_t written{}; // The last frame in which any of the source ranges changed.
-    std::vector<Affine> toClip; // One per instance.
+    // One per instance, with its hash.
+    std::vector<std::array<float, 16>> world;
+    std::vector<uint64_t> placement;
 };
+inline uint64_t mix(const void* data, size_t bytes, uint64_t h = 0x9e3779b97f4a7c15u) {
+    for (size_t i = 0; i + 8 <= bytes; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, static_cast<const char*>(data) + i, sizeof(w));
+        h = (h ^ w) * 0x9e3779b97f4a7c15u;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
 // Frames in which the game wrote into its vertex, index and constant pools.
 void rememberGeometryBuffer(VkBuffer, VkDeviceSize size);
 void forgetGeometryBuffer(VkBuffer);
@@ -65,15 +78,14 @@ struct Placement {
     Affine fromClip;
 };
 CachedMesh* findMesh(const RigidDraw&, uint64_t frame);
-// Place an instance in a cascade. False if it lies too far outside to matter.
-bool place(const CachedMesh&, const std::array<float, 16>& world, const LightView&, uint32_t layer, Placement&);
-// A moving object, or one at the edge of a cascade that sways with the camera,
-// would change a merged structure again and again.
-bool atRest(const Placement&, uint32_t layer, uint64_t frame);
+// Where an instance belongs. A moving object, or one at the edge of a cascade
+// that sways with the camera, would change a merged structure again and again.
+enum class Place { Outside, Restless, Tile };
+Place place(const CachedMesh&, const RigidDraw&, uint32_t instance, uint32_t layer, uint64_t frame, Placement&);
 // The draw's first instance was captured at this offset of the scene buffer.
 bool offerMesh(const RigidDraw&, uint64_t frame, VkDeviceSize vertices, uint32_t triangles);
 bool wantsCheck(const CachedMesh&, uint64_t frame);
-void checkMesh(const MeshKey&, CachedMesh&, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame);
+bool checkMesh(const RigidDraw&, CachedMesh&, VkDeviceSize fresh, uint64_t frame);
 // Appends the instances of one cascade. False if they cannot hold every mesh.
 bool mergeMeshes(uint32_t layer, const LightView&, uint64_t frame, const std::vector<Placement>&,
                  std::vector<VkAccelerationStructureInstanceKHR>&);

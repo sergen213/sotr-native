@@ -842,14 +842,14 @@ Reuse drawCached(VkCommandBuffer cb,const RigidDraw& draw) {
     // the merged structures. The batch is then captured as well: the copies
     // coincide, so tracing both changes nothing.
     size_t still=0;
-    for(const auto& world:draw.world) {
+    for(uint32_t i=0;i<draw.world.size();++i) {
         Placement p;
-        if(place(*mesh,world,draw.view,pass->layer,p)) {
-            if(!atRest(p,pass->layer,pass->frame))continue;
+        const auto where=place(*mesh,draw,i,pass->layer,pass->frame,p);
+        if(where==Place::Tile) {
             placed.meshes.push_back(p);
             ++scene.placedCount;
         }
-        ++still;
+        still+=where!=Place::Restless;
     }
     if(!still)return Reuse::None;
     pass->drew=true;
@@ -923,11 +923,9 @@ bool beginStream(VkCommandBuffer cb,FeedbackStream& feedback,const CasterPipelin
     bool whole=abOff();
     if(source && cacheMeshes) {
         if(auto* mesh=findMesh(*source,pass->frame)) {
-            if(mesh->triangles==perInstance && wantsCheck(*mesh,pass->frame)) {
-                checkMesh(source->key,*mesh,compose(source->toClip.front(),mesh->fromClip),offset,pass->frame);
-                whole=true;
-            }
-        } else if(perInstance>=minCached)whole=offerMesh(*source,pass->frame,offset,uint32_t(perInstance));
+            if(mesh->triangles==perInstance && wantsCheck(*mesh,pass->frame))
+                whole|=checkMesh(*source,*mesh,offset,pass->frame);
+        } else if(perInstance>=minCached)whole|=offerMesh(*source,pass->frame,offset,uint32_t(perInstance));
     }
     const CapturePush push{scene.address+offset,uint32_t(perInstance),firstInstance,whole};
     if(!caster.direct) {

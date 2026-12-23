@@ -1,0 +1,76 @@
+#version 460
+// Finish the pixels whose disk rays went through the list, exactly as the loop in local_trace.comp.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 64) in;
+#define LISTS 1
+#include "local_rays.glsl"
+Receiver r;
+bool unknown;
+float ray(uint i) {
+    unknown = unknown || (list[i] & 0x80000000u) != 0u;
+    return uintBitsToFloat(list[i] & 0x7fffffffu);
+}
+// Rays that a neighbour traced for this projection. Only the first one has no centre ray in its list.
+uint quarterOf(uint index, uint layer) {
+    const uint info = receivers[index].info, count = adaptive != 0u ? (info >> 8) & 3u : 1u;
+    for (uint p = 0u; p < count; ++p)
+        if (((info >> (10u + 2u * p)) & 3u) == layer) return receivers[index].first[p] + min(p, 1u);
+    return ~0u;
+}
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= receiverArgs.w) return;
+    r = receivers[slot];
+    const int width = imageSize(mask).x;
+    const ivec2 pixel = ivec2(int(r.id) % width, int(r.id) / width), at = pixel & 7;
+    unknown = (r.info & 4u) != 0u;
+    float occlusion = r.occlusion, remaining = 1.0, deltaLight = 0.0;
+    const uint count = (r.info >> 8) & 3u;
+    for (uint p = 0u; p < count; ++p) {
+        int samples = 1;
+        uint first = r.first[p];
+        if (p != 0u) occlusion = ray(first++);
+        if ((r.info & 1u) != 0u && (p == 0u || adaptive != 0u)) {
+            // Per quarter, the nearest neighbour with the same projection.
+            const uint layer = (r.info >> (10u + 2u * p)) & 3u;
+            vec4 nearest = vec4(r.reuse);
+            uvec4 mates = uvec4(~0u);
+            for (int y = max(0, at.y - 1); y <= min(7, at.y + 1); ++y)
+                for (int x = max(0, at.x - 1); x <= min(7, at.x + 1); ++x) {
+                    ivec2 q = pixel - at + ivec2(x, y);
+                    if (q.x >= width || q.y >= imageSize(mask).y) continue;
+                    uint mate = slots[q.y * width + q.x];
+                    if (mate == 0u) continue;
+                    vec4 disk = receivers[mate - 1u].disk;
+                    int k = (x & 1) | ((y & 1) << 1);
+                    float apart = distance(disk.xyz, r.disk.xyz);
+                    if (disk.w == 0.0 || apart >= nearest[k]) continue;
+                    uint quarter = quarterOf(mate - 1u, layer);
+                    if (quarter == ~0u) continue;
+                    nearest[k] = apart;
+                    mates[k] = quarter;
+                }
+            for (int k = 0; k < 4; ++k) {
+                if (mates[k] == ~0u) continue;
+                for (uint i = 0u; i < uint(rays - 1) / 4u; ++i) occlusion += ray(mates[k] + i);
+                samples += (rays - 1) / 4;
+            }
+        } else if ((r.info & 2u) != 0u) {
+            const uint disk = (uint(rays) - 1u) / diskStep();
+            for (uint k = 0u; k < disk; ++k) occlusion += ray(first + k);
+            samples += int(disk);
+        }
+        float blocked = occlusion / float(samples);
+        float visibility = spacing == 0 ? mix(1.0, r.fade, blocked) : min(1.0, 1.0 - blocked + r.fade);
+        bool canLight = spacing == 0 && (r.info & (8u << p)) != 0u && !unknown;
+        unknown = false;
+        if (visibility < r.original || canLight)
+            deltaLight += remaining * r.weight[p] * (visibility - r.original);
+        remaining *= 1.0 - r.weight[p];
+    }
+    if (deltaLight != 0.0)
+        imageStore(mask, ivec3(pixel, floatBitsToInt(light[4].w)), vec4(r.original + r.confidence * deltaLight));
+}

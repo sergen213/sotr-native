@@ -71,15 +71,7 @@ constexpr uint64_t steady = 30;
 constexpr uint32_t shortestRest = 8, longestRest = 1024;
 
 struct KeyHash {
-    size_t operator()(const MeshKey& key) const {
-        uint64_t words[sizeof(MeshKey) / 8], h = 0x9e3779b97f4a7c15u;
-        std::memcpy(words, &key, sizeof(key));
-        for (auto w : words) {
-            h = (h ^ w) * 0x9e3779b97f4a7c15u;
-            h ^= h >> 32;
-        }
-        return h;
-    }
+    size_t operator()(const MeshKey& key) const { return mix(&key, sizeof(key)); }
 };
 class Arena {
     std::map<VkDeviceSize, VkDeviceSize> holes;
@@ -178,7 +170,12 @@ struct Meshes {
     std::unordered_map<MeshKey, CachedMesh, KeyHash> entries;
     std::unordered_set<MeshKey, KeyHash> rejected;
     std::unordered_map<uint64_t, Tile> tiles;
-    struct Rest { uint64_t first, last; uint32_t needed; bool member; };
+    struct Rest {
+        uint64_t first, last, axes, tile;
+        uint32_t needed;
+        bool member;
+        double at[2], reach[2]; // The box in the light's axes, in cascade half widths.
+    };
     std::unordered_map<uint64_t, Rest> rests[shadowCascades];
     struct { uint64_t now, before; } drawn[shadowCascades]{}; // The layer's own last two frames.
     std::vector<Offer> offers;
@@ -525,73 +522,82 @@ CachedMesh* findMesh(const RigidDraw& draw, uint64_t frame) {
     m.used = std::max(m.used, frame);
     return m.bounded ? &m : nullptr;
 }
-bool place(const CachedMesh& mesh, const std::array<float, 16>& world, const LightView& view, uint32_t layer, Placement& out) {
-    uint64_t words[8], h = mesh.id * 0x9e3779b97f4a7c15u;
-    std::memcpy(words, world.data(), sizeof(words));
-    for (auto w : words) {
-        h = (h ^ w) * 0x9e3779b97f4a7c15u;
-        h ^= h >> 32;
-    }
-    // The box in the light's axes, in units of this cascade's half width.
-    Affine placed;
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 4; ++j) placed.m[i][j] = world[4 * j + i];
-    placed = compose(placed, mesh.fromClip);
-    double at[2], reach[2];
-    for (int k = 0; k < 2; ++k) {
-        at[k] = reach[k] = 0;
-        for (int j = 0; j < 4; ++j) {
-            const double m = view.light[0][k] * placed.m[0][j] + view.light[1][k] * placed.m[1][j] + view.light[2][k] * placed.m[2][j];
-            at[k] += j < 3 ? m * mesh.center[j] : m;
-            if (j < 3) reach[k] += std::abs(m) * mesh.extent[j];
-        }
-        const double camera = view.light[3][k] - view.light[0][k] * view.camera[0] - view.light[1][k] * view.camera[1] -
-                              view.light[2][k] * view.camera[2];
-        if (std::abs(at[k] + camera) - reach[k] > 4) return false; // As in the capture shader.
-    }
-    // Tiles are fixed in the world, so the moving camera does not reshuffle
-    // them. Four span the cascade: larger ones change more often while it moves,
-    // smaller ones overlap and slow the rays. Large meshes get wider tiles, as
-    // one of them would ruin the structure of the small ones around it.
-    const double size = std::max({4 * reach[0], 4 * reach[1], 1.0});
-    const int level = std::min(15, int(std::ceil(std::log2(size))));
-    uint64_t tile = uint64_t(layer + 1) << 4 | uint64_t(level);
-    for (int k = 0; k < 2; ++k)
-        tile = tile << 28 | (uint64_t(int64_t(std::floor(std::ldexp(at[k], 1 - level)))) & 0xfffffff);
-    out = {h, tile, mesh.vertices, mesh.triangles, world, mesh.fromClip};
-    return true;
+static bool firstToClip(const RigidDraw& draw, Affine& out) {
+    float world[4][4];
+    std::memcpy(world, draw.world.front().data(), sizeof(world));
+    return objectToClip(draw.view.light, draw.view.camera, world, out);
 }
-bool atRest(const Placement& p, uint32_t layer, uint64_t frame) {
+Place place(const CachedMesh& mesh, const RigidDraw& draw, uint32_t instance, uint32_t layer, uint64_t frame, Placement& out) {
     auto& drawn = meshes.drawn[layer];
     if (drawn.now != frame) drawn = {frame, drawn.now};
-    const auto [it, added] = meshes.rests[layer].try_emplace(p.identity, Meshes::Rest{frame, frame, shortestRest, false});
-    auto& rest = it->second;
+    const auto& world = draw.world[instance];
+    const auto identity = mix(&mesh.id, sizeof(mesh.id), draw.placement[instance]);
+    auto& rest = meshes.rests[layer][identity];
+    const auto& light = draw.view.light;
+    if (!rest.needed || rest.axes != draw.axes) {
+        Affine placed;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j) placed.m[i][j] = world[4 * j + i];
+        placed = compose(placed, mesh.fromClip);
+        for (int k = 0; k < 2; ++k) {
+            rest.at[k] = rest.reach[k] = 0;
+            for (int j = 0; j < 4; ++j) {
+                const double m = light[0][k] * placed.m[0][j] + light[1][k] * placed.m[1][j] + light[2][k] * placed.m[2][j];
+                rest.at[k] += j < 3 ? m * mesh.center[j] : m;
+                if (j < 3) rest.reach[k] += std::abs(m) * mesh.extent[j];
+            }
+        }
+        // Tiles are fixed in the world, so the moving camera does not reshuffle
+        // them. Four span the cascade: larger ones change more often while it moves,
+        // smaller ones overlap and slow the rays. Large meshes get wider tiles, as
+        // one of them would ruin the structure of the small ones around it.
+        const double size = std::max({4 * rest.reach[0], 4 * rest.reach[1], 1.0});
+        const int level = std::min(15, int(std::ceil(std::log2(size))));
+        rest.tile = uint64_t(layer + 1) << 4 | uint64_t(level);
+        for (int k = 0; k < 2; ++k)
+            rest.tile = rest.tile << 28 | (uint64_t(int64_t(std::floor(std::ldexp(rest.at[k], 1 - level)))) & 0xfffffff);
+        if (!rest.needed) rest.needed = shortestRest;
+        rest.axes = draw.axes;
+        rest.first = rest.last = frame;
+        rest.member = false;
+    }
     if (rest.last < drawn.before) {
         rest.first = frame;
         rest.member = false;
         rest.needed = std::min(2 * rest.needed, longestRest);
     }
     rest.last = frame;
+    for (int k = 0; k < 2; ++k) {
+        const auto* eye = draw.view.camera;
+        const double camera = light[3][k] - light[0][k] * eye[0] - light[1][k] * eye[1] - light[2][k] * eye[2];
+        if (std::abs(rest.at[k] + camera) - rest.reach[k] > 4) return Place::Outside; // As in the capture shader.
+    }
     // A tile takes new members only now and then, all at once. The far cascade
     // sees every other frame, hence the halved count.
-    if (!rest.member && rest.first + rest.needed <= frame) rest.member = (frame / 2 + p.tile) % 16 == 0;
-    return rest.member;
+    if (!rest.member && rest.first + rest.needed <= frame) rest.member = (frame / 2 + rest.tile) % 16 == 0;
+    if (!rest.member) return Place::Restless;
+    out = {identity, rest.tile, mesh.vertices, mesh.triangles, world, mesh.fromClip};
+    return Place::Tile;
 }
 bool offerMesh(const RigidDraw& draw, uint64_t frame, VkDeviceSize vertices, uint32_t triangles) {
     if (!meshes.device || !meshes.unbounded.empty() || triangles > maxTriangles || draw.written >= frame || frame - draw.written < settled ||
         meshes.entries.contains(draw.key) || meshes.rejected.contains(draw.key)) return false;
     Offer offer{draw.key, {}, vertices, triangles};
-    if (!invert(draw.toClip.front(), offer.fromClip)) return false;
+    Affine toClip;
+    if (!firstToClip(draw, toClip) || !invert(toClip, offer.fromClip)) return false;
     meshes.offers.push_back(offer);
     return true;
 }
 bool wantsCheck(const CachedMesh& m, uint64_t frame) {
     return meshes.checkFrame < frame && (!m.checked || m.checked + recheck < frame);
 }
-void checkMesh(const MeshKey& key, CachedMesh& m, const Affine& toFresh, VkDeviceSize fresh, uint64_t frame) {
+bool checkMesh(const RigidDraw& draw, CachedMesh& m, VkDeviceSize fresh, uint64_t frame) {
+    Affine toFresh;
+    if (!firstToClip(draw, toFresh)) return false;
+    toFresh = compose(toFresh, m.fromClip);
     meshes.checkFrame = m.checked = frame;
     if (!++meshes.serial) ++meshes.serial;
-    meshes.checks[meshes.serial % checkSlots] = {key, m.id};
+    meshes.checks[meshes.serial % checkSlots] = {draw.key, m.id};
     auto& p = meshes.queued;
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 4; ++j) p.row[i][j] = float(toFresh.m[i][j]);
@@ -600,6 +606,7 @@ void checkMesh(const MeshKey& key, CachedMesh& m, const Affine& toFresh, VkDevic
     p.failures = meshes.failureAddress;
     p.vertices = 3 * m.triangles;
     p.serial = meshes.serial;
+    return true;
 }
 bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const std::vector<Placement>& placements,
                  std::vector<VkAccelerationStructureInstanceKHR>& instances) {
