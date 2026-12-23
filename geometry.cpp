@@ -136,10 +136,8 @@ struct Structure {
     VkDeviceSize offset{}, bytes{};
 };
 struct Tile : Structure {
-    uint32_t layer{};
     Contents built, now;
-    // Built in the light clip space of that frame. Rays then run along an axis
-    // and cross far fewer boxes than in the axes of the world.
+    // Built in the light clip space of that frame, like the captured streams.
     Affine toWorld{};
     uint64_t seen{}, changed{};
     bool optimized{};
@@ -271,18 +269,18 @@ bool createChecks() {
     layout.pPushConstantRanges = &range;
     if (vkCreatePipelineLayout(device, &layout, nullptr, &meshes.checkLayout) != VK_SUCCESS) return false;
     auto compile = [&](const auto& code, VkPipeline& pipeline) {
-    VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    module.codeSize = sizeof(code);
-    module.pCode = code;
-    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    ci.layout = meshes.checkLayout;
-    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    ci.stage.pName = "main";
-    if (vkCreateShaderModule(device, &module, nullptr, &ci.stage.module) != VK_SUCCESS) return false;
-    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
-    vkDestroyShaderModule(device, ci.stage.module, nullptr);
-    return result == VK_SUCCESS;
+        VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module.codeSize = sizeof(code);
+        module.pCode = code;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.layout = meshes.checkLayout;
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.pName = "main";
+        if (vkCreateShaderModule(device, &module, nullptr, &ci.stage.module) != VK_SUCCESS) return false;
+        const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+        vkDestroyShaderModule(device, ci.stage.module, nullptr);
+        return result == VK_SUCCESS;
     };
     if (!compile(mesh_check, meshes.check) || !compile(mesh_bounds, meshes.bounds)) return false;
     VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -615,7 +613,6 @@ bool mergeMeshes(uint32_t layer, const LightView& view, uint64_t frame, const st
         auto& tile = meshes.tiles[id];
         if (tile.seen != frame) {
             tile.seen = frame;
-            tile.layer = layer;
             tile.now = {};
             tile.members.clear();
             touched.push_back(id);
