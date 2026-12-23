@@ -12,7 +12,7 @@ namespace sotr {
 namespace {
 constexpr VkDeviceSize MiB = 1ull << 20;
 // The game notices a full card about half a second late, and memory it frees comes back later still.
-constexpr VkDeviceSize margin = 512 * MiB;
+constexpr VkDeviceSize margin = 1024 * MiB;
 constexpr unsigned settledQueries = 600;
 
 struct {
@@ -46,7 +46,7 @@ constexpr VkDeviceSize expected(VkDeviceSize heap, uint64_t outputPixels, bool s
 constexpr VkDeviceSize hidden(VkDeviceSize budget, VkDeviceSize want, VkDeviceSize have) {
     return std::min(margin + (want > have ? want - have : 0), budget / 3);
 }
-static_assert(hidden(6144 * MiB, 900 * MiB, 0) == 1412 * MiB);
+static_assert(hidden(6144 * MiB, 900 * MiB, 0) == 1924 * MiB);
 static_assert(hidden(6144 * MiB, 900 * MiB, 1000 * MiB) == margin);
 static_assert(hidden(1536 * MiB, 900 * MiB, 0) == 512 * MiB);
 
