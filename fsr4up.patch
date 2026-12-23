@@ -77,12 +77,18 @@
 +    void barrier() { sotr::barrier(cb, sotr::computeWrite, sotr::computeRead | sotr::computeWrite); }
  };
  
-@@ -729,4 +718,5 @@
+@@ -729,9 +718,10 @@
  struct Bindings {
      VkImageView image[RES_COUNT]{};
 +    VkImageLayout color_layout{};   // (the caller's: only sampled, so it stays as it is)
      VkBuffer buffer[RES_COUNT]{};
      VkDeviceSize offset[RES_COUNT]{}, range[RES_COUNT]{};
+ };
+ 
+-bool run(Recorder& r, uint16_t module, const Bindings& b, const uint32_t groups[3]) {
++bool run(Recorder& r, uint16_t module, const Bindings& b, const uint32_t groups[3], bool overlap = false) {
+     Pipe* p = pipe(r.c, module);
+     if (!p) return false;
 @@ -759,5 +749,5 @@
              }
              w[i].descriptorType = g.kind == KIND_SAMPLED ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -90,6 +96,13 @@
 +            ii[i] = {VK_NULL_HANDLE, b.image[g.res], g.res == RES_COLOR ? b.color_layout : VK_IMAGE_LAYOUT_GENERAL}, w[i].pImageInfo = &ii[i];
              break;
          case KIND_UBO:
+@@ -773,5 +763,5 @@
+     }
+     r.c.vk.UpdateDescriptorSets(r.c.device, m.bind_count, w, 0, nullptr);
+-    if (!r.first) r.barrier();
++    if (!r.first && !overlap) r.barrier();
+     r.first = false;
+     r.c.vk.CmdBindPipeline(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
 @@ -781,5 +771,17 @@
  }
  
@@ -183,7 +196,21 @@
 +    b.image[RES_EXPOSURE] = c.exposure1.view;
      b.image[RES_MLSR_OUT] = d.enableSharpening ? c.rcas_tmp.view : output.view;
      b.image[RES_DEBUG_VIS] = c.debug_vis.view;
-@@ -977,13 +968,4 @@
+@@ -934,7 +925,11 @@
+     pass_groups(preset.groups[0], GEN_MODULES[pre], W, H, tensors, g);
+     ok = ok && run(r, pre, b, g);
++    // A border pass zeroes the rim around what the network pass before it writes. It touches nothing that pass reads, and at
++    // a network's largest size nothing it writes either, so both can run at once. A smaller image may spill into the rim.
++    const bool full = W == c.bucket->max_w && H == c.bucket->max_h;
+     for (int place = 0; place < net.passes && ok; place++) {
+-        pass_groups(preset.groups[1 + place], GEN_MODULES[preset.model[place]], W, H, tensors, g);
+-        ok = run(r, preset.model[place], b, g);
++        const GenModule& m = GEN_MODULES[preset.model[place]];
++        pass_groups(preset.groups[1 + place], m, W, H, tensors, g);
++        ok = run(r, preset.model[place], b, g, full && place > 0 && m.post_tensor >= 0);
+     }
+     const uint16_t post = preset.postpass[postpass_key(cf, df)];
+@@ -977,13 +972,4 @@
          ok = run(r, GEN_DEBUG, b, g);
      }
 -    {   // (the output, and anything else written, made visible to whatever the caller records next)
@@ -197,7 +224,7 @@
 -        if (e->layout != VK_IMAGE_LAYOUT_GENERAL) r.layout(e->image, VK_IMAGE_LAYOUT_GENERAL, e->layout);
      c.frames++;
      return ok ? FFX_API_RETURN_OK : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
-@@ -1029,11 +1011,6 @@
+@@ -1029,11 +1015,6 @@
              return FFX_API_RETURN_NO_PROVIDER;
          }
 -    // (AMD's DLL answers NO_PROVIDER for 4.1.2 on a device that cannot run it: traced on an iGPU without cooperative matrices)
@@ -211,7 +238,7 @@
 +    const int net = ((const LayerBackend*)be)->net;
      void* mem = memCb && memCb->alloc ? memCb->alloc(memCb->pUserData, sizeof(Context)) : ::operator new(sizeof(Context), std::nothrow);
      if (!mem) return FFX_API_RETURN_ERROR_MEMORY;
-@@ -1046,8 +1023,6 @@
+@@ -1046,8 +1027,6 @@
      DEVICE_FUNCS(LOAD)
  #undef LOAD
 -    // (the physical device's memory types: through the loader, which the process has, since the caller made a device)
@@ -222,26 +249,26 @@
 +    const auto gpdmp = vkGetPhysicalDeviceMemoryProperties;
      if (!loaded || !gpdmp) {
          say(true, "the device's functions are not all there");
-@@ -1069,5 +1044,4 @@
+@@ -1069,5 +1048,4 @@
      ok = ok && make_image(*c, c->history, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
      ok = ok && make_image(*c, c->reprojected, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
 -    ok = ok && make_image(*c, c->rcas_tmp, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
      ok = ok && make_image(*c, c->autoexp, VK_FORMAT_R32_SFLOAT, 2, 1);
      ok = ok && make_image(*c, c->exposure1, VK_FORMAT_R32G32_SFLOAT, 1, 1);
-@@ -1112,5 +1086,5 @@
+@@ -1112,5 +1090,5 @@
          return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
      }
 -    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, how.c_str(),
 +    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, c->net->amd_name,
          c->bucket->max_w, c->bucket->max_h);
      *context = (ffxContext)c;
-@@ -1126,4 +1100,5 @@
+@@ -1126,4 +1104,5 @@
  }
  
 +#ifndef SOTR_FULL_INT8
  ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) {
      if (!desc) return FFX_API_RETURN_ERROR_PARAMETER;
-@@ -1256,3 +1231,4 @@
+@@ -1256,3 +1235,4 @@
  }
  
 +#endif
