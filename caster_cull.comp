@@ -334,8 +334,10 @@ void casters() {
     slot = subgroupBroadcastFirst(slot) + subgroupBallotExclusiveBitCount(kept);
     if (!keep) return;
     if (slot >= reserved) {
-        // Lamps choose complete projections first. None may look complete after a loss.
-        if (reserved != 0u && lampCount != 0u) captured[0] = captured[1] = captured[2] = 0u;
+        // Lamps choose complete projections first. None behind this one may look complete after a loss.
+        if (reserved != 0u && lampCount != 0u) {
+            for (uint k = cascade; k < 3u; ++k) captured[k] = 0u;
+        }
         else if (reserved != 0u) captured[cascade] = 0u;
         return;
     }
