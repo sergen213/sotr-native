@@ -237,7 +237,9 @@ bool FrameArena::next() {
         return false;
     }
     part = candidate;
-    uses[part] = frameValue();
+    // The game's present asks for this part just before it ends the previous frame, so the
+    // recordings that use the part begin one frame later than this call.
+    uses[part] = frameValue() + 1;
     used = 0;
     return true;
 }

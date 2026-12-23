@@ -174,6 +174,15 @@ int main() {
     finished=recorded-1;
     CHECK(arena.next() && arena.take(16).data);
     arena.close();
+    // A part's users begin after the present that asked for it: it lasts one frame longer.
+    CHECK(arena.open(d,1000,usage));
+    for(int i=0;i<8;++i)CHECK(arena.next());
+    finished=recorded.load();
+    CHECK(!arena.next());
+    ++finished;
+    CHECK(arena.next());
+    finished=recorded-1;
+    arena.close();
     CHECK(alive()==0);
 
     // Growth: the old block serves until the new one is there, and lives until its last frame is done.
