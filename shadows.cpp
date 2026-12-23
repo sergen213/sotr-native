@@ -1,6 +1,7 @@
 #include "casters.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "shadow_trace.comp.h"
 #include "shadow_cutout.comp.h"
 #include "local_trace.comp.h"
@@ -382,15 +383,11 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
         }
         // An earlier light may still read its arguments and records.
         const uint32_t arguments[16]{0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, (frame.mask.size.height + 7) / 8, 1, 0};
-        VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &order, 0, nullptr, 0, nullptr);
+        barrier(cmd, computeWrite | indirectRead, transferWrite);
         vkCmdUpdateBuffer(cmd, lists.buffer, 0, sizeof(arguments), arguments);
-        order.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        order.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &order, 0, nullptr, 0, nullptr);
     }
+    // A light's rays go into the array its game pass just wrote. Both use GENERAL.
+    if (listed || records) barrier(cmd, listed ? computeWrite | transferWrite : computeWrite, computeRead | computeWrite);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, count, writes);
     if (table) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 1, 1, &table, 0, nullptr);
@@ -399,14 +396,8 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
 
 // The shadow passes share one layout. Descriptors and push constants stay bound.
 void nextPass(VkCommandBuffer cmd, VkPipeline pipeline, bool indirect = false) {
-    VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
-                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    if (indirect) {
-        order.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-        stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-    }
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stage, 0, 1, &order, 0, nullptr, 0, nullptr);
+    const Use passes = computeRead | computeWrite;
+    barrier(cmd, computeWrite, indirect ? passes | indirectRead : passes);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 }
 void traceLists(VkCommandBuffer cmd, const ShadowPass& pass, const char* raysName, const char* gatherName) {
@@ -423,34 +414,18 @@ void traceLists(VkCommandBuffer cmd, const ShadowPass& pass, const char* raysNam
 
 void transition(VkCommandBuffer cmd, const ShadowFrame &frame, bool restore) {
     // Use the actual final layouts of both attachments, not a subsequent light's descriptor.
-    VkImageMemoryBarrier barriers[2]{};
-    auto& mask = barriers[0];
-    mask.image = frame.mask.image;
-    mask.oldLayout = frame.mask.layout;
-    mask.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    mask.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, frame.maskLayer, 1};
-    auto& depth = barriers[1];
-    depth.image = frame.depth.image;
-    depth.oldLayout = frame.depth.layout;
-    depth.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-    depth.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    if (frame.depth.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-        depth.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    mask.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    depth.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    for (auto& b : barriers) {
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        if (restore) {
-            std::swap(b.oldLayout, b.newLayout);
-            b.srcAccessMask = b.dstAccessMask;
-            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        }
-    }
-    vkCmdPipelineBarrier(cmd, restore ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         restore ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, std::size(barriers), barriers);
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (frame.depth.format == VK_FORMAT_D32_SFLOAT_S8_UINT) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    // The game's later barriers wait for the render pass we follow, and may sample its depth before that.
+    const auto change = [restore](const Image& image, VkImageLayout ours, Use game, Use rays, VkImageSubresourceRange range) {
+        return restore ? imageBarrier(image.image, ours, image.layout, rays, game, range)
+                       : imageBarrier(image.image, image.layout, ours, game, rays, range);
+    };
+    const VkImageMemoryBarrier2 both[]{
+        change(frame.mask, VK_IMAGE_LAYOUT_GENERAL, colorTarget, computeRead | computeWrite,
+               {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, frame.maskLayer, 1}),
+        change(frame.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depthTarget, computeRead, {aspect, 0, 1, 0, 1})};
+    barrier(cmd, {}, both);
 }
 } // namespace
 
@@ -520,18 +495,13 @@ void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& fra
     const bool listed = (quality == 3 || (quality == 2 && frame.meshStep)) && !passes[1].disabled && prepareLists(dev, frame.mask.size);
     auto& pass = passes[listed];
     if (!bind(pass, dev.device, cmd, frame, listed, &records)) return;
-    // Both the native resolve and the ray pass access the same array in GENERAL.
-    const VkMemoryBarrier visibility{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
-                                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &visibility, 0, nullptr, 0, nullptr);
     const auto params = captureFor(frame, quality == 3 ? 13 : quality == 2 ? 5 : 1);
     vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
     vkCmdDispatch(cmd, (frame.mask.size.width + 7) / 8, (frame.mask.size.height + 7) / 8, 1);
     if (profileLevel()) profileEffect(cmd, "companion: local light rays");
     if (listed) traceLists(cmd, pass, "companion: local disk rays", "companion: local gather");
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         0, 1, &visibility, 0, nullptr, 0, nullptr);
+    // The game's next barrier waits for its own pass, which is compute too.
+    barrier(cmd, computeWrite, computeRead | computeWrite);
     if (++pass.recorded == 1 || pass.recorded % 2400 == 0)
         std::fprintf(stderr, "[SOTR] local shadow passes %lu, ray budget %d, %u alpha draws\n",
                      pass.recorded, params.rays, params.drawCount);
