@@ -1,3 +1,4 @@
+#include "memory.hpp"
 #include "completion.hpp"
 #include "cadence.hpp"
 #include "profile.hpp"
@@ -138,21 +139,9 @@ VkResult createComposite(const Device &d, VkExtent2D size) {
     VkResult result = vkCreateImage(d.device, &image, nullptr, &state.composed);
     if (result != VK_SUCCESS) return result;
     VkMemoryRequirements req;
-    VkPhysicalDeviceMemoryProperties properties;
     vkGetImageMemoryRequirements(d.device, state.composed, &req);
-    vkGetPhysicalDeviceMemoryProperties(d.physical, &properties);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    while (alloc.memoryTypeIndex < properties.memoryTypeCount) {
-        uint32_t i = alloc.memoryTypeIndex;
-        if ((req.memoryTypeBits & (1u << i)) &&
-            (properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            break;
-        ++alloc.memoryTypeIndex;
-    }
-    if (alloc.memoryTypeIndex == properties.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
-    result = vkAllocateMemory(d.device, &alloc, nullptr, &state.memory);
-    if (result != VK_SUCCESS) return result;
+    state.memory = allocateMemory(d, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!state.memory) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     result = vkBindImageMemory(d.device, state.composed, state.memory, 0);
     if (result != VK_SUCCESS) return result;
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};

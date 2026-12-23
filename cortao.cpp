@@ -1,4 +1,5 @@
 #include "cortao.hpp"
+#include "memory.hpp"
 #include "profile.hpp"
 #include "sync.hpp"
 #include "cortao_prepass.comp.h"
@@ -10,7 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
-#include <vector>
 
 namespace sotr {
 namespace {
@@ -34,48 +34,19 @@ constexpr Frame frameFor(uint32_t width, uint32_t height) {
 static_assert(frameFor(257, 259).mipOffset[3] == 257 * 259 + 128 * 129 + 64 * 64);
 static_assert(frameFor(1, 1).mipOffset[1] == 1);
 
-struct Buffer {
-    VkBuffer handle{};
-    VkDeviceMemory memory{};
-    VkDeviceSize capacity{};
-};
 struct Renderer {
     VkDevice device{};
-    VkPhysicalDeviceMemoryProperties memory{};
     VkDeviceSize limit{};
     VkDescriptorSetLayout set{};
     VkPipelineLayout layout{};
     VkPipeline passes[2]{};
     uint32_t seed{};
-    Buffer table;
-    std::vector<Buffer> scratch;
+    Block table, scratch;
     bool failed{};
 } ao;
 
 void check(VkResult status) {
     if (status != VK_SUCCESS) throw status;
-}
-void allocate(Buffer& buffer, VkDeviceSize size, VkMemoryPropertyFlags required) {
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = size;
-    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    check(vkCreateBuffer(ao.device, &info, nullptr, &buffer.handle));
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(ao.device, buffer.handle, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = ao.memory.memoryTypeCount;
-    for (uint32_t i = 0; i < ao.memory.memoryTypeCount; ++i) {
-        auto flags = ao.memory.memoryTypes[i].propertyFlags;
-        if (!(req.memoryTypeBits & (1u << i)) || (flags & required) != required ||
-            (flags & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))) continue;
-        alloc.memoryTypeIndex = i;
-        if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
-    }
-    if (alloc.memoryTypeIndex == ao.memory.memoryTypeCount) throw VK_ERROR_FEATURE_NOT_PRESENT;
-    check(vkAllocateMemory(ao.device, &alloc, nullptr, &buffer.memory));
-    check(vkBindBufferMemory(ao.device, buffer.handle, buffer.memory, 0));
-    buffer.capacity = size;
 }
 
 void initialize(const Device& gpu) {
@@ -83,12 +54,10 @@ void initialize(const Device& gpu) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(gpu.physical, &properties);
     ao.limit = properties.limits.maxStorageBufferRange;
-    vkGetPhysicalDeviceMemoryProperties(gpu.physical, &ao.memory);
-    allocate(ao.table, sizeof(occluders), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    void* mapped{};
-    check(vkMapMemory(ao.device, ao.table.memory, 0, sizeof(occluders), 0, &mapped));
-    std::memcpy(mapped, occluders, sizeof(occluders));
-    vkUnmapMemory(ao.device, ao.table.memory);
+    constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!createBlock(gpu, sizeof(occluders), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ao.table) &&
+        !createBlock(gpu, sizeof(occluders), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, ao.table)) throw VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    std::memcpy(ao.table.map, occluders, sizeof(occluders));
 
     VkDescriptorSetLayoutBinding slots[std::size(bindings)]{};
     for (uint32_t i = 0; i < std::size(slots); ++i) slots[i] = {i, bindings[i], 1, VK_SHADER_STAGE_COMPUTE_BIT};
@@ -139,12 +108,11 @@ bool cortao(const Device& gpu, VkCommandBuffer cmd, const Image& depth, const Im
     try {
         if (!ao.device) initialize(gpu);
         if (bytes > ao.limit) return false;
-        // Older recordings may still reference the smaller buffers. Retire
-        // those at the next idle swapchain reset rather than waiting here.
-        auto capacity = ao.scratch.empty() ? 0 : ao.scratch.back().capacity;
-        if (capacity < bytes) {
-            auto size = std::max(bytes, std::min(ao.limit, capacity * 2));
-            allocate(ao.scratch.emplace_back(), size, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (ao.scratch.size < bytes) {
+            const auto size = std::max(bytes, std::min(ao.limit, ao.scratch.size * 2));
+            retire(gpu, ao.scratch);
+            if (!createBlock(gpu, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ao.scratch))
+                throw VK_ERROR_OUT_OF_DEVICE_MEMORY;
             std::fprintf(stderr, "[SOTR] CORTAO: %ux%u visibility, %u depth levels\n", width, height, frame.mipCount);
         }
     } catch (VkResult status) {
@@ -159,7 +127,7 @@ bool cortao(const Device& gpu, VkCommandBuffer cmd, const Image& depth, const Im
     const VkDescriptorImageInfo source{VK_NULL_HANDLE, depth.view, depth.layout};
     const VkDescriptorImageInfo surface{VK_NULL_HANDLE, normals.view, normals.layout};
     const VkDescriptorImageInfo target{VK_NULL_HANDLE, mask.view, mask.layout};
-    const VkDescriptorBufferInfo scratch{ao.scratch.back().handle, 0, bytes}, table{ao.table.handle, 0, sizeof(occluders)};
+    const VkDescriptorBufferInfo scratch{ao.scratch.buffer, 0, bytes}, table{ao.table.buffer, 0, sizeof(occluders)};
     VkWriteDescriptorSet writes[std::size(bindings)]{};
     for (uint32_t i = 0; i < std::size(writes); ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -191,12 +159,8 @@ void destroyCortao() {
     for (auto pipeline : ao.passes) vkDestroyPipeline(ao.device, pipeline, nullptr);
     vkDestroyPipelineLayout(ao.device, ao.layout, nullptr);
     vkDestroyDescriptorSetLayout(ao.device, ao.set, nullptr);
-    auto release = [](const Buffer& buffer) {
-        vkDestroyBuffer(ao.device, buffer.handle, nullptr);
-        vkFreeMemory(ao.device, buffer.memory, nullptr);
-    };
-    for (const auto& buffer : ao.scratch) release(buffer);
-    release(ao.table);
+    destroyBlock(ao.device, ao.scratch);
+    destroyBlock(ao.device, ao.table);
     ao = {};
 }
 } // namespace sotr

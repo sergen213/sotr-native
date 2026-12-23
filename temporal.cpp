@@ -1,4 +1,4 @@
-#include "render.hpp"
+#include "memory.hpp"
 #include "fsr4.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
@@ -48,7 +48,6 @@ struct Texture {
 
 struct Temporal {
     Device device;
-    VkPhysicalDeviceMemoryProperties memory{};
     VkDescriptorSetLayout layout{};
     VkPipelineLayout pipelineLayout{};
     VkPipeline pipelines[2]{};
@@ -113,16 +112,8 @@ struct Temporal {
         check(vkCreateImage(vk, &info, nullptr, &image.image), "create image");
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(vk, image.image, &req);
-        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        alloc.allocationSize = req.size;
-        for (; alloc.memoryTypeIndex < memory.memoryTypeCount; ++alloc.memoryTypeIndex) {
-            auto flags = memory.memoryTypes[alloc.memoryTypeIndex].propertyFlags;
-            if ((req.memoryTypeBits & (1u << alloc.memoryTypeIndex)) && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-                !(flags & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))) break;
-        }
-        if (alloc.memoryTypeIndex == memory.memoryTypeCount)
-            throw Failure{"no local memory for image", VK_ERROR_FEATURE_NOT_PRESENT};
-        check(vkAllocateMemory(vk, &alloc, nullptr, &t.memory), "allocate image memory");
+        t.memory = allocateMemory(device, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!t.memory) throw Failure{"allocate image memory", VK_ERROR_OUT_OF_DEVICE_MEMORY};
         check(vkBindImageMemory(vk, image.image, t.memory, 0), "bind image memory");
         if (view) {
             VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -212,7 +203,6 @@ struct Temporal {
     void createUpscaler(VkExtent2D render, VkExtent2D display, unsigned upscaler) {
         mode = upscaler;
         const bool useFsr4 = mode >= 2;
-        vkGetPhysicalDeviceMemoryProperties(device.physical, &memory);
         createPrepareDescriptors();
         createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, 0, true);
         createTexture(depth, render, VK_FORMAT_R32_SFLOAT, 0, true);
