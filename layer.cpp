@@ -128,6 +128,12 @@ Device gpu{};
 PFN_vkGetInstanceProcAddr nextInstance;
 PFN_vkGetDeviceProcAddr nextDevice;
 VkSwapchainKHR swapchain;
+// The game replaces its swapchain between recording a frame and submitting it, for example when
+// minimized. That frame still uses the effects, so they outlive a swapchain and wait for the
+// next one. After a change of size they pause until frame resetAt has completed and start anew.
+bool effectsKept{};
+uint64_t resetAt{};
+uint64_t temporalResetAt{}; // The same for the upscaler alone, after another version or render size.
 VkSwapchainCreateInfoKHR surface{};
 uint32_t surfaceMinImages{}, pushLimit{};
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, antiLagAvailable{}, cortaoAvailable{};
@@ -159,6 +165,11 @@ std::atomic<bool> proven{}, replaced{};
 std::array<uint64_t,3> retirements{};
 unsigned slot{};
 void updateOptions() {
+    if(resetAt){
+        rt=fg=false;
+        fsr=0;
+        return;
+    }
     rt=selected(SunShadows);
     if(rt && rtAvailable && gpu.device)prepareShadows(gpu);
     fsr=upscaler();
@@ -220,11 +231,17 @@ void resetTemporal() {
     output={}; inputSize={}; ready=displayed=false; proven=false;
 }
 void resetEffects() {
-    if(!swapchain) return;
+    if(!swapchain && !effectsKept) return;
+    effectsKept=false;
     resetTemporal();
     destroyCortao();
     destroyShadows();
     destroyScene();
+}
+void releaseSwapchain() {
+    drainPresentation();
+    vkDeviceWaitIdle(gpu.device);
+    releaseSwapchainCopies();
 }
 void restore(VkCommandBuffer cb,const Command& cmd) {
     const auto& s=cmd.computeSet;
@@ -282,10 +299,14 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     f.outputSize=surface.imageExtent;
     if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return false;
     if(waitFrame(retirements[slot])!=VK_SUCCESS)return false;
+    if(temporalResetAt)return false;
     f.upscaler=mode;
     // Caster draws for this frame may already be recorded against the live scene.
     if(!same(inputSize,f.color.size) || inputUpscaler!=mode){
-        if(inputSize.width)resetTemporal();
+        if(inputSize.width){
+            temporalResetAt=frameValue();
+            return false;
+        }
         std::fprintf(stderr,"[SOTR] Render size %ux%u -> %ux%u (direct color %d, FSR %u)\n",
                      f.color.size.width,f.color.size.height,f.outputSize.width,f.outputSize.height,f.directColor,mode);
     }
@@ -477,7 +498,7 @@ bool onCortao(VkCommandBuffer cb,const Command& cmd,uint32_t x,uint32_t y) {
     }
     if(x!=(mask.size.width+7)/8 || y!=(mask.size.height+7)/8)return false;
     std::lock_guard guard(effects);
-    if(!swapchain || !cortao(gpu,cb,depth,normals,mask,camera))return false;
+    if(!swapchain || resetAt || !cortao(gpu,cb,depth,normals,mask,camera))return false;
     restore(cb,cmd);
     return true;
 }
@@ -1162,8 +1183,10 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
     auto r=vkCreateSwapchainKHR(d,&config,a,out);
     if(!r){
         std::lock_guard guard(effects);
-        resetEffects();
-        gpu.outputExtent=config.imageExtent;
+        if(!swapchain && !effectsKept)gpu.outputExtent=config.imageExtent;
+        else if(!same(surface.imageExtent,config.imageExtent) || surface.imageFormat!=config.imageFormat)resetAt=frameValue();
+        if(swapchain)releaseSwapchain();
+        effectsKept=false;
         swapchain=*out;
         surfaceMinImages=caps.minImageCount;
         surface=config;surface.pNext=nullptr;surface.pQueueFamilyIndices=nullptr;
@@ -1189,7 +1212,7 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
 void destroySwapchain(VkDevice d,VkSwapchainKHR s,const VkAllocationCallbacks* a){
     {
         std::lock_guard guard(effects);
-        if(s==swapchain){resetEffects();swapchain={};}
+        if(s==swapchain){releaseSwapchain();swapchain={};effectsKept=true;}
     }
     vkDestroySwapchainKHR(d,s,a);
 }
@@ -1219,6 +1242,15 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
         retirements[slot]=frame;
         slot=(slot+1)%retirements.size();
     }
+    if(resetAt && completed(resetAt)){
+        resetEffects();
+        gpu.outputExtent=surface.imageExtent;
+        resetAt=temporalResetAt=0;
+        updateOptions();
+    }else if(temporalResetAt && completed(temporalResetAt)){
+        resetTemporal();
+        temporalResetAt=0;
+    }
     profileFrame(gpu,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,displayed && output.generated.image});
     output={};ready=displayed=false;
     outputConsumed.notify_one();
@@ -1227,9 +1259,10 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
 void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
     if(d==gpu.device){
         std::lock_guard guard(effects);
-        if(swapchain)resetEffects();
+        if(swapchain || effectsKept)resetEffects();
         else destroyShadows();
         swapchain={};
+        resetAt=temporalResetAt=0;
         destroyProfile();
         destroyCasters();
         removeInputHook();

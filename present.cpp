@@ -918,10 +918,10 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     return result;
 }
 
-void destroyPresentation() {
-    std::lock_guard lock(guard);
+namespace {
+// The caller holds guard.
+void releaseCopies() {
     drainPresentation();
-    worker = {};
     {
         std::lock_guard access(wsi);
         if (pending.chain && success(pending.result)) {
@@ -930,7 +930,6 @@ void destroyPresentation() {
         }
         pending = {};
     }
-    if (state.generated || state.skipped || state.upstream || state.missingHud) report();
     if (VkDevice d = state.device) {
         vkDestroyCommandPool(d, state.pool, nullptr);
         if (state.profile.queries) vkDestroyQueryPool(d, state.profile.queries, nullptr);
@@ -939,6 +938,29 @@ void destroyPresentation() {
         for (const auto &slot : state.slots) {
             vkDestroySemaphore(d, slot.acquired, nullptr);
         }
+    }
+    state.pool = {};
+    state.profile = {};
+    state.copies.clear();
+    state.ready.clear();
+    state.slots = {};
+    state.slot = 0;
+    state.chain = {};
+    state.cadence = {};
+}
+} // namespace
+
+void releaseSwapchainCopies() {
+    std::lock_guard lock(guard);
+    releaseCopies();
+}
+
+void destroyPresentation() {
+    std::lock_guard lock(guard);
+    releaseCopies();
+    worker = {};
+    if (state.generated || state.skipped || state.upstream || state.missingHud) report();
+    if (VkDevice d = state.device) {
         vkDestroyPipeline(d, state.pipeline, nullptr);
         vkDestroyPipelineLayout(d, state.layout, nullptr);
         vkDestroyDescriptorSetLayout(d, state.descriptors, nullptr);
