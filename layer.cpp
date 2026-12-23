@@ -2,6 +2,7 @@
 #include "cortao.hpp"
 #include "engine.hpp"
 #include "menu.hpp"
+#include "visibility.hpp"
 #include "sun_mask.hpp"
 #include "profile.hpp"
 #include "tracking.hpp"
@@ -22,6 +23,7 @@
 #include <utility>
 #include <vector>
 #include <unistd.h>
+#include <smmintrin.h>
 
 namespace sotr {
 namespace {
@@ -408,6 +410,32 @@ void onShadow(VkCommandBuffer cb,Command& cmd) {
     const auto& s=cmd.computeSet;
     if(s.set)vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,s.layout,0,1,&s.set,s.count,s.offsets);
 }
+// Set 0 of 5461c27c0fd8a86: each dispatch references one 56-float light.
+Lamp readLamp(const ShadowFrame& f,const VkDescriptorBufferInfo& records) {
+    float camera[8],light[4],r[32];
+    uint32_t index;
+    const auto view=mappedUniform(f.constants[0],94*16);
+    const auto spot=mappedUniform(f.constants[1],5*16);
+    if(!view || !spot)return {};
+    std::memcpy(light,spot,sizeof(light));
+    std::memcpy(&index,&light[3],sizeof(index));
+    if(index>=records.range/224)return {};
+    const auto record=mappedUniform(records,(index+1)*224ull);
+    if(!record)return {};
+    std::memcpy(camera,view+59*16,16);
+    std::memcpy(r,record+index*224ull,sizeof(r));
+    Lamp lamp{{r[0],r[1],r[2]},r[8],{r[4],r[5],r[6]},0,{r[12],r[13],r[14]},1};
+    // As in local_trace.comp: how wide the light's disk looks from a receiver.
+    const float u[]{r[20],r[24],r[28]},w[]{r[23],r[27],r[31]};
+    const float cross[]{r[5]*u[2]-r[6]*u[1],r[6]*u[0]-r[4]*u[2],r[4]*u[1]-r[5]*u[0]};
+    const float width=std::sqrt(cross[0]*cross[0]+cross[1]*cross[1]+cross[2]*cross[2]);
+    if(width>1e-8f)lamp.slope=std::abs(light[1]*camera[2]*(w[0]*r[4]+w[1]*r[5]+w[2]*r[6]))/width;
+    if(!(lamp.slope<0.1f))lamp.slope=0;
+    lamp.slope*=1.01f;
+    for(const float value:{lamp.position[0],lamp.position[1],lamp.position[2],lamp.range,lamp.slope,lamp.cone[0],lamp.cone[1],lamp.cone[2]})
+        if(!std::isfinite(value))return {};
+    return lamp;
+}
 void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     // Sunlight and local lights have independent masks. A valid sun atlas
     // can be entirely occluded indoors while spotlights illuminate the room.
@@ -428,6 +456,7 @@ void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         f.constants[0]=buffer(set,b,0);
         f.constants[1]=buffer(set,b,1);
         records=buffer(set,b,4);
+        f.lamp=readLamp(f,records);
         if(!f.constants[0].buffer || !f.constants[1].buffer || !records.buffer ||
            f.constants[0].range<83*16 || f.constants[1].range<5*16)return;
         shadowRecording(cb,cmd,f);
@@ -529,6 +558,18 @@ void cmdEndQuery(VkCommandBuffer cb,VkQueryPool pool,uint32_t index){
     vkCmdEndQuery(cb,pool,index);
     --commandFor(cb).activeQueries;
 }
+// The game's constants live in video memory, mapped uncached. An ordinary load
+// is a round trip over the bus for every 16 bytes; a streaming load fetches the
+// whole 64-byte line at once.
+__attribute__((target("sse4.1"))) void streamRows(__m128i* out,const unsigned char* mapped,size_t rows){
+    auto in=reinterpret_cast<__m128i*>(const_cast<unsigned char*>(mapped));
+    for(size_t i=0;i<rows;++i)_mm_storeu_si128(out+i,_mm_stream_load_si128(in+i));
+}
+void readRows(void* out,const unsigned char* mapped,size_t rows){
+    static const bool streaming=__builtin_cpu_supports("sse4.1");
+    if(streaming && !(reinterpret_cast<uintptr_t>(mapped)%16))streamRows(static_cast<__m128i*>(out),mapped,rows);
+    else std::memcpy(out,mapped,rows*16);
+}
 // The cutout programs use set 1, with tightly packed vec4 rows in UBOs 0 and 2.
 // Copy only the current draw's constants while its descriptor mapping is live.
 bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cutout& out){
@@ -541,8 +582,12 @@ bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cu
                     material==M::LayeredDetail || material==M::LayeredTerrain;
     const bool fade=material==M::Fade || material==M::FadeScaledAlpha || dual;
     const bool instanced=material==M::InstanceAlpha || material==M::FadeAlpha;
-    const auto object=mappedUniform(buffer(set,b,0),fade || instanced?16ull*(instances+3ull):36);
-    if(!object)return false;
+    // The game puts at most 255 instances into a draw.
+    const size_t objectRows=fade || instanced?instances+3ull:3;
+    thread_local unsigned char object[16*258];
+    const auto mapped=mappedUniform(buffer(set,b,0),objectRows*16);
+    if(!mapped || objectRows*16>sizeof(object))return false;
+    readRows(object,mapped,objectRows);
     auto value=[](const unsigned char* p,unsigned row,unsigned component){
         float x;
         std::memcpy(&x,p+row*16+component*4,sizeof(x));
@@ -1388,6 +1433,18 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         config=requested;
     }
     antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
+    VkPhysicalDeviceHostQueryResetFeatures queries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    queries.hostQueryReset=VK_TRUE;
+    const bool probe=visibilityWanted() && !base && (v12 ? v12->hostQueryReset :
+        enableFeature(config,queries,&VkPhysicalDeviceHostQueryResetFeatures::hostQueryReset));
+    VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+    conditional.conditionalRendering=VK_TRUE;
+    if(probe){
+        if(add(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME))
+            enableFeature(config,conditional,&VkPhysicalDeviceConditionalRenderingFeaturesEXT::conditionalRendering);
+        core.occlusionQueryPrecise=core.pipelineStatisticsQuery=VK_TRUE;
+        config.pEnabledFeatures=&core;
+    }
     config.ppEnabledExtensionNames=names.data();
     config.enabledExtensionCount=names.size();
     auto r=create(ph,&config,a,out);
@@ -1396,6 +1453,7 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         gpu.setLoaderData=data?data->u.pfnSetDeviceLoaderData:nullptr;
         vkGetDeviceProcAddr=nextDevice;
         volkLoadDevice(*out);
+        if(probe)installVisibility(gpu);
     }
     return r;
 }
@@ -1476,6 +1534,7 @@ PFN_vkVoidFunction route(const char* n){
 PFN_vkVoidFunction deviceProc(VkDevice d,const char* n){
     auto p=nextDevice(d,n);
     if(p)if(auto hook=route(n))return hook;
+    if(p)if(auto hook=visibilityProc(n))return hook;
     return p;
 }
 PFN_vkVoidFunction instanceProc(VkInstance i,const char* n){
@@ -1486,6 +1545,31 @@ PFN_vkVoidFunction instanceProc(VkInstance i,const char* n){
     return nextInstance?nextInstance(i,n):nullptr;
 }
 #undef PROC
+}
+VkDescriptorBufferInfo boundBuffer(VkDescriptorSet set,unsigned binding,uint32_t count,const uint32_t* offsets){
+    BoundSet bound{set,{},count};
+    std::copy_n(offsets,count,bound.offsets);
+    const auto it=resources.sets.find(set);
+    if(!it)return {};
+    std::lock_guard guard(resources.mutex);
+    return buffer(bound,*it,binding);
+}
+Image boundImage(VkDescriptorSet set,unsigned binding){
+    const auto it=resources.sets.find(set);
+    if(!it)return {};
+    std::lock_guard guard(resources.mutex);
+    return image(*it,binding);
+}
+uint64_t boundTextures(VkDescriptorSet set){
+    const auto it=resources.sets.find(set);
+    uint64_t hash=14695981039346656037ull;
+    if(it)for(const auto& i:it->images)
+        for(uint64_t v:{uint64_t(i.imageView),uint64_t(i.sampler)})hash=(hash^v)*1099511628211ull;
+    return hash;
+}
+uint32_t dynamicOffsets(VkDescriptorSet set){
+    const auto it=resources.sets.find(set);
+    return it?it->dynamicCount:0;
 }
 }
 extern "C" __attribute__((visibility("default"))) VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* info){
