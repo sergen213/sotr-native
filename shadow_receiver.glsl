@@ -1,10 +1,14 @@
 // The surface point of a pixel, its projections and its rays towards the sun.
 layout(binding = 1, std140) uniform Sun { vec4 sun[12]; };
 // The filter's half-resolution scratch holds the distance of each first hit until the rays are done.
-// Its sign marks an unknown mask, all bits a pixel without a ray.
+// All bits set: a pixel without a ray. The scale keeps the second highest bit of a distance free.
 #define firstHit(id) data[imageSize(mask).x * imageSize(mask).y + ((id) >> 1)][(id) & 1]
-// Bits that no visibility or radius uses. They are gone before the filter runs.
-const uint partialHit = 0x8000u, overlapping = 0x80000000u, listed = 0x4000u;
+const uint noRay = ~0u, unknownHit = 0x80000000u, special = 0x40000000u;
+// A hit at zero must differ from a miss. The clamps lie far outside what changes a result.
+uint packHit(vec2 hit) { return hit.y > 0.0 ? floatBitsToUint(clamp(hit.x, 1e-18, 1e9) * exp2(-32.0)) : 0u; }
+float hitDistance(uint hit) { return uintBitsToFloat(hit & 0x3fffffffu) * exp2(32.0); }
+// Bits of a special pixel that no visibility or radius uses. They are gone before the filter runs.
+const uint partialHit = 0x8000u, overlapping = 0x80000000u;
 vec3 reconstruct(vec2 fragment, float depth) {
     float z = 1.0 / max(depth * c[18].x + c[18].y, 1e-6);
     vec2 uv = fragment * c[42].zw + c[42].xy;

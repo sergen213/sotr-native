@@ -11,6 +11,8 @@
 #include "shadow_refine_cutout.comp.h"
 #include "shadow_refine_list.comp.h"
 #include "shadow_refine_cutout_list.comp.h"
+#include "shadow_refine_tiles.comp.h"
+#include "shadow_refine_cutout_tiles.comp.h"
 #include "shadow_extra.comp.h"
 #include "shadow_extra_cutout.comp.h"
 #include "shadow_gather.comp.h"
@@ -76,6 +78,7 @@ ShadowPass sunPass[2], cutoutPass[2], spotPass[2], spotCutoutPass[2];
 struct RayLists {
     VkDevice device{};
     bool supported{};
+    VkDeviceSize most{}; // Entries that one dispatch can cover.
     VkDescriptorBufferInfo parts[listParts]{};
 };
 RayLists lists;
@@ -86,7 +89,8 @@ bool prepareLists(const Device& d, const ShadowFrame& frame) {
         vkGetPhysicalDeviceProperties2(d.physical, &props);
         const auto& limits = props.properties.limits;
         lists = {d.device, push.maxPushDescriptors >= std::size(bindings) && limits.maxPerStageDescriptorStorageBuffers >= 7 &&
-                               limits.maxDescriptorSetStorageBuffers >= 7};
+                               limits.maxDescriptorSetStorageBuffers >= 7,
+                 VkDeviceSize(limits.maxComputeWorkGroupCount[0]) * 64};
         if (!lists.supported) std::fprintf(stderr, "[sotr] No ray lists; tracing every shadow ray in place\n");
     }
     const auto& room = frame.lists;
@@ -103,6 +107,8 @@ bool prepareLists(const Device& d, const ShadowFrame& frame) {
         lists.parts[i] = {room.buffer, offset, bytes};
         offset += bytes;
     }
+    // The rays of a lamp. Those of the sun are larger and take the last two parts.
+    lists.parts[3].range = std::min(lists.parts[3].range, lists.most * 4);
     return true;
 }
 Capture captureFor(const ShadowFrame& frame, int rays) {
@@ -259,7 +265,7 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
         if (result == VK_SUCCESS)
             result = local ? choose(local_gather_cutout, local_gather, pass.gather) : choose(shadow_gather_cutout, shadow_gather, pass.gather);
         if (result == VK_SUCCESS)
-            result = local ? choose(local_overflow_cutout, local_overflow, pass.overflow) : choose(shadow_refine_cutout, shadow_refine, pass.overflow);
+            result = local ? choose(local_overflow_cutout, local_overflow, pass.overflow) : choose(shadow_refine_cutout_tiles, shadow_refine_tiles, pass.overflow);
         if (result != VK_SUCCESS) return result;
     }
     if (local) return listed ? choose(local_cutout_list, local_trace_list, pass.pipeline) : choose(local_cutout, local_trace, pass.pipeline);
@@ -329,7 +335,7 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
     }
     // The sun has two kinds of records. Its rays use the space of the last two parts.
     VkDescriptorBufferInfo sunRays = lists.parts[2];
-    sunRays.range += lists.parts[3].range;
+    sunRays.range = std::min(sunRays.range + lists.parts[3].range, lists.most * 32);
     if (listed) {
         for (uint32_t i = 0; i < listParts; ++i) {
             writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -337,7 +343,9 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
             writes[count++].pBufferInfo = i == 2 && !records ? &sunRays : &lists.parts[i];
         }
         // An earlier light may still read its arguments and records.
-        const uint32_t arguments[16]{0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, (frame.mask.size.height + 7) / 8, 1, 0};
+        // What traces in place: for a lamp the whole screen or nothing, for the sun rows of 256 listed tiles.
+        const uint32_t arguments[16]{0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0,
+                                     records ? 0u : 256u, records ? (frame.mask.size.height + 7) / 8 : 0u, 1, 0};
         barrier(cmd, computeWrite | indirectRead, transferWrite);
         vkCmdUpdateBuffer(cmd, lists.parts[0].buffer, lists.parts[0].offset, sizeof(arguments), arguments);
     }
