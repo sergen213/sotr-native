@@ -119,7 +119,9 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | **Display → Frame Generation** | Enabling it turns on FSR. Turning off FSR turns off frame generation. Menus and loading screens don’t use generated frames. |
 | **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
+| **Graphics → Adaptive Ray Tracing** | Off by default. Traces extra shadow rays only where light and shadow meet, and fewer lamp rays where contacts are short. Faster in places with several lamps; shadow edges can differ very slightly. |
 | **Graphics → Ambient Occlusion** | Choose **CORTAO** for screen-space contact shading or **BTAO** for the original effect. Neither requires hardware ray tracing. |
+| **Graphics → Performance Diagnostics** | Off by default. Writes the time of every frame and GPU pass to `~/.local/state/sotr-native` while you play, about 60 MB per hour. [How to read it](docs/performance.md#how-to-measure-it-yourself). |
 
 FSR 3.1.4 remains the default. Both FSR 4.1.2 choices need Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
 
