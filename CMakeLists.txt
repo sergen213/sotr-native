@@ -103,7 +103,7 @@ target_compile_options(ffx PRIVATE -include${FFX}/yami/ffx_compat.h -w)
 set_source_files_properties("${FFX}/src/backends/vk/ffx_vk.cpp" PROPERTIES
     COMPILE_OPTIONS "-include${CMAKE_CURRENT_SOURCE_DIR}/ffx_backend.hpp")
 target_compile_definitions(ffx PUBLIC VK_NO_PROTOTYPES)
-add_library(sotr MODULE layer.cpp menu.cpp settings.cpp temporal.cpp present.cpp shadows.cpp scene.cpp casters.cpp culling.cpp latency.cpp cortao.cpp engine.cpp profile.cpp sun_mask.cpp ${VOLK_DIR}/volk.c)
+add_library(sotr MODULE layer.cpp menu.cpp settings.cpp temporal.cpp present.cpp shadows.cpp scene.cpp casters.cpp culling.cpp latency.cpp cortao.cpp disk.cpp engine.cpp profile.cpp sun_mask.cpp ${VOLK_DIR}/volk.c)
 target_link_libraries(sotr PRIVATE ffx fsr4 ${CMAKE_DL_LIBS})
 target_include_directories(sotr PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR} ${UNDERWORLD}/src/render/vk)
 target_compile_options(sotr PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
