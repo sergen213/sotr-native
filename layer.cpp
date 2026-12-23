@@ -674,8 +674,8 @@ bool getRigid(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
     out.written=lastBufferWrite(key.index,key.indexOffset+first*width,count*width);
     const unsigned char *world,*view;
     {
-        std::lock_guard guard(resources.mutex);
-        std::optional<Bindings> sets[3];
+        std::shared_lock guard(resources.mutex);
+        const Bindings* sets[3]{};
         auto bound=[&](RigidShader::Slot slot) -> VkDescriptorBufferInfo {
             if(slot.set>=std::size(sets) || slot.binding>=std::size(Bindings{}.buffers))return {};
             const auto& set=cmd.graphics[slot.set];
