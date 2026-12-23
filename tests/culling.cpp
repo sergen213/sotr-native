@@ -288,7 +288,7 @@ int main() {
     sun.constants[1]={buffer,frameRow*step,12*step};
     sun.compare=VK_COMPARE_OP_GREATER;
     sun.tracedLayers=sun.completeLayers=(1u<<cascades)-1;
-    const CullTarget target{buffer,captureRow*step,18*n*step,culledRow*step,(solidRows+cutoutRows)*step,drawRow*step,(captureRow-drawRow)*step};
+    const CullTarget target{buffer,captureRow*step,18*n*step,culledRow*step,(solidRows+cutoutRows)*step,{buffer,drawRow*step,(captureRow-drawRow)*step}};
     gpu.run([&] {
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1};
         const auto begin=imageBarrier(sun.depth.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,untouched,transferWrite,range);
@@ -327,7 +327,7 @@ int main() {
         for(uint32_t k=0;k<cascades;++k)table[2044+k]=1u<<k;
         std::memset(data+culledRow,0,(solidRows+cutoutRows)*step);
         for(auto& stream:plan)stream.reserved=stream.target=0;
-        CHECK(planCulling(gpu.d,++frame,plan,solidRows,cutoutRows,6));
+        CHECK(planCulling(gpu.d,++frame,plan,solidRows+cutoutRows,solidRows%6));
         change();
         gpu.run([&] { cullCasters(gpu.cb,frame,sun,target,plan,uint32_t(std::size(ends))); });
     };

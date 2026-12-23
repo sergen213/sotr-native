@@ -1,4 +1,5 @@
 #include "culling.hpp"
+#include "memory.hpp"
 #include "profile.hpp"
 #include "sync.hpp"
 #include "caster_cull.comp.h"
@@ -32,14 +33,10 @@ struct Sent {
     uint32_t lamps{};
     uint32_t counts[streams]{}, reserved[streams]{};
 };
-struct Buffer {
-    VkBuffer handle{};
-    VkDeviceMemory memory{};
-};
 struct State {
     VkDevice device{};
     bool unavailable{};
-    Buffer tiles, reports;
+    Block tiles, reports;
     const Report* mapped{};
     VkDescriptorSetLayout set{};
     VkPipelineLayout layout{};
@@ -53,23 +50,6 @@ constexpr VkDescriptorType bindings[] = {
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
 
-bool create(const Device& d, Buffer& out, VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted) {
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = bytes;
-    info.usage = usage;
-    if (vkCreateBuffer(d.device, &info, nullptr, &out.handle) != VK_SUCCESS) return false;
-    VkMemoryRequirements needs;
-    vkGetBufferMemoryRequirements(d.device, out.handle, &needs);
-    VkPhysicalDeviceMemoryProperties memory;
-    vkGetPhysicalDeviceMemoryProperties(d.physical, &memory);
-    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-        if (!(needs.memoryTypeBits >> i & 1) || (memory.memoryTypes[i].propertyFlags & wanted) != wanted) continue;
-        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, needs.size, i};
-        if (vkAllocateMemory(d.device, &alloc, nullptr, &out.memory) == VK_SUCCESS)
-            return vkBindBufferMemory(d.device, out.handle, out.memory, 0) == VK_SUCCESS;
-    }
-    return false;
-}
 bool initialize(const Device& d) {
     VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
@@ -102,15 +82,13 @@ bool initialize(const Device& d) {
     const auto built = vkCreateComputePipelines(d.device, VK_NULL_HANDLE, 1, &info, nullptr, &state.pipeline);
     vkDestroyShaderModule(d.device, info.stage.module, nullptr);
     if (built != VK_SUCCESS) return false;
-    void* data{};
-    if (!create(d, state.tiles, lampMapOffset + lampMapBytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-        !create(d, state.reports, history * sizeof(Report), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
-        vkMapMemory(d.device, state.reports.memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) return false;
-    std::memset(data, 0, history * sizeof(Report));
-    state.mapped = static_cast<const Report*>(data);
+    if (!createBlock(d, lampMapOffset + lampMapBytes,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, state.tiles) ||
+        !createBlock(d, history * sizeof(Report), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, state.reports)) return false;
+    std::memset(state.reports.map, 0, history * sizeof(Report));
+    state.mapped = reinterpret_cast<const Report*>(state.reports.map);
     return true;
 }
 } // namespace
@@ -138,8 +116,7 @@ bool coversLamp(const Lamp& lamp) {
     return false;
 }
 
-bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams], uint32_t solidRows, uint32_t cutoutRows,
-                 uint32_t cutoutPhase) {
+bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams], uint32_t rows, uint32_t cutoutPhase) {
     static const bool wanted = [] { const auto v = std::getenv("SOTR_SHADOW_CULL"); return !v || std::strcmp(v, "0"); }();
     if (!wanted || state.unavailable) return false;
     if (!state.device) {
@@ -154,7 +131,7 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
     }
     state.used.count = 0;
     if (state.noted.frame && state.noted.frame + 2 >= frame) state.used = state.noted;
-    uint32_t rows[2]{};
+    uint32_t used = 0;
     for (uint32_t i = 0; i < streams; ++i) {
         auto& s = plan[i];
         if (!s.count) continue;
@@ -175,13 +152,13 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
         if (!known) continue; // Count them this frame, build everything.
         const bool cutout = i >= 4;
         const uint32_t size = cutout ? 6 : 3;
-        const auto reserved = uint32_t(std::min<uint64_t>(s.count, (most + most / 4 + 2 * (most - least) + std::max(32768u, s.count / (s.held ? 4 : 12)) + 63) & ~63ull));
+        s.wanted = uint32_t(std::min<uint64_t>(s.count, (most + most / 4 + 2 * (most - least) + std::max(32768u, s.count / (s.held ? 4 : 12)) + 63) & ~63ull));
         // The ray shader finds a texture coordinate by triangle number from the capture's base.
-        const uint32_t start = cutout ? cutoutPhase + (rows[1] + 5) / 6 * 6 : rows[0];
-        if (uint64_t(start) + uint64_t(reserved) * size > (cutout ? cutoutRows : solidRows)) continue;
-        s.reserved = reserved;
-        s.target = (cutout ? solidRows : 0) + start;
-        rows[cutout] = start - (cutout ? cutoutPhase : 0) + reserved * size;
+        const uint32_t start = cutout ? used + (6 + cutoutPhase - used % 6) % 6 : used;
+        if (uint64_t(start) + uint64_t(s.wanted) * size > rows) continue;
+        s.reserved = s.wanted;
+        s.target = start;
+        used = start + s.reserved * size;
     }
     return true;
 }
@@ -205,12 +182,12 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
     }
     sent = {frame, state.used.count};
     // The caller has waited for the last frame's use of the tiles.
-    vkCmdFillBuffer(cb, state.tiles.handle, 0, tileBytes, ~0u);
-    vkCmdFillBuffer(cb, state.tiles.handle, countOffset, lampMapOffset + lampMapBytes - countOffset, 0);
+    vkCmdFillBuffer(cb, state.tiles.buffer, 0, tileBytes, ~0u);
+    vkCmdFillBuffer(cb, state.tiles.buffer, countOffset, lampMapOffset + lampMapBytes - countOffset, 0);
     if (state.used.count) {
         barrier(cb, transferWrite, transferWrite);
-        vkCmdUpdateBuffer(cb, state.tiles.handle, lampOffset, sizeof(uint32_t), &state.used.count);
-        vkCmdUpdateBuffer(cb, state.tiles.handle, lampOffset + 16, state.used.count * sizeof(Lamp), state.used.lamps);
+        vkCmdUpdateBuffer(cb, state.tiles.buffer, lampOffset, sizeof(uint32_t), &state.used.count);
+        vkCmdUpdateBuffer(cb, state.tiles.buffer, lampOffset + 16, state.used.count * sizeof(Lamp), state.used.lamps);
     }
     // Unused room must read as inactive triangles.
     for (uint32_t i = 0; i < streams; ++i)
@@ -219,8 +196,8 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
     barrier(cb, transferWrite, computeRead | computeWrite);
     const VkDescriptorBufferInfo buffers[]{{sun.constants[0].buffer, sun.constants[0].offset, 94 * 16},
         {sun.constants[1].buffer, sun.constants[1].offset, 12 * 16}, {},
-        {where.buffer, where.capture, where.captureBytes}, {state.tiles.handle, 0, VK_WHOLE_SIZE},
-        {where.buffer, where.culled, where.culledBytes}, {where.buffer, where.draws, where.drawBytes}};
+        {where.buffer, where.capture, where.captureBytes}, {state.tiles.buffer, 0, VK_WHOLE_SIZE},
+        {where.buffer, where.culled, where.culledBytes}, where.draws};
     const VkDescriptorImageInfo depth{VK_NULL_HANDLE, sun.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet writes[std::size(bindings)]{};
     for (uint32_t i = 0; i < std::size(writes); ++i) {
@@ -266,20 +243,18 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
     }
     barrier(cb, computeWrite, transferRead);
     const VkBufferCopy copy{countOffset, slot * sizeof(Report), countBytes};
-    vkCmdCopyBuffer(cb, state.tiles.handle, state.reports.handle, 1, &copy);
+    vkCmdCopyBuffer(cb, state.tiles.buffer, state.reports.buffer, 1, &copy);
     barrier(cb, transferWrite, transferWrite);
     const uint32_t tag = uint32_t(frame);
-    vkCmdUpdateBuffer(cb, state.reports.handle, slot * sizeof(Report) + offsetof(Report, frame), sizeof(tag), &tag);
+    vkCmdUpdateBuffer(cb, state.reports.buffer, slot * sizeof(Report) + offsetof(Report, frame), sizeof(tag), &tag);
     barrier(cb, transferWrite, hostRead);
     if (profileLevel()) profileEffect(cb, "companion: caster culling");
 }
 
 void destroyCulling() {
     const auto device = state.device;
-    for (auto* b : {&state.tiles, &state.reports}) {
-        if (b->handle) vkDestroyBuffer(device, b->handle, nullptr);
-        if (b->memory) vkFreeMemory(device, b->memory, nullptr);
-    }
+    for (auto* b : {&state.tiles, &state.reports})
+        if (b->buffer) destroyBlock(device, *b);
     if (state.pipeline) vkDestroyPipeline(device, state.pipeline, nullptr);
     if (state.layout) vkDestroyPipelineLayout(device, state.layout, nullptr);
     if (state.set) vkDestroyDescriptorSetLayout(device, state.set, nullptr);

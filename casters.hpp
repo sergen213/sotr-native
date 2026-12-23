@@ -50,6 +50,8 @@ void forgetCasterPipeline(VkPipeline);
 CasterPipeline casterPipeline(VkPipeline);
 void destroyCasters();
 
+// What the ray lists of a light can use: their arguments, and up to 32 bytes per pixel.
+constexpr VkDeviceSize rayListBytes(VkExtent2D size) { return 2048+32*VkDeviceSize(size.width)*size.height; }
 uint64_t casterFrame();
 void advanceCasterFrame();
 bool beginCasters(const Device&, VkCommandBuffer, VkImage atlas, uint32_t layer, bool clear, VkSubpassContents);

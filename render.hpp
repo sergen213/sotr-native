@@ -62,7 +62,7 @@ struct ShadowFrame {
     uint32_t meshStep;
     uint32_t tracedLayers, completeLayers;
     const ShadowMaterials* materials;
-    VkDescriptorBufferInfo filter{}, history{};
+    VkDescriptorBufferInfo filter{}, history{}, lists{};
     VkCommandPool commandPool{};
     uint64_t recording{};
     Lamp lamp{};
