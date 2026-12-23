@@ -67,6 +67,17 @@ Everything here was tried on the same scenes. "At most" means a measured upper l
 | Skip repeated state calls | +0.2% FPS (+-0.6) when the CPU is the limit |
 | The 0.3 ms GPU gap between submits | Not ours: other programs' work runs there. Without them the gap is 0.013 ms |
 
+**Frame generation**
+
+Real and generated images already alternate evenly: with FSR 4, Ultra and a 160 Hz limit both gaps are 6.72 ms (median, 73.9 real and 147.7 shown FPS).
+
+| Idea | Result |
+|---|---|
+| A worker sends every piece of the next scene | 77.6 and 76.9 to 77.9 and 77.0 real FPS: no gain |
+| Show the real image as soon as it is ready | 93 to 101 real FPS with ray tracing off, but gaps of 5.3 and 4.6 ms instead of 5.4 and 5.4 |
+| Cut the frame exactly around the ray tracing work | 71.1 and 70.4 to 70.3 and 69.6 real FPS |
+| Write the generated image straight to the screen image | The copy costs only 0.05 ms |
+
 **CPU**
 
 | Idea | Result |
