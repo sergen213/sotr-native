@@ -132,7 +132,7 @@ bool allocateLists(const Device& d, uint64_t pixels) {
 }
 bool prepareLists(const Device& d, VkExtent2D size) {
     std::erase_if(oldLists, [](RayLists& old) {
-        if (casterFrame() < old.retired + 16) return false;
+        if (!completed(old.retired)) return false;
         release(old);
         return true;
     });
@@ -141,7 +141,7 @@ bool prepareLists(const Device& d, VkExtent2D size) {
     if (lists.buffer && lists.pixels >= pixels) return true;
     if (lists.buffer) {
         // Earlier frames can still read the smaller buffer.
-        lists.retired = casterFrame();
+        lists.retired = frameValue();
         oldLists.push_back(std::exchange(lists, {}));
     }
     if (allocateLists(d, pixels)) return true;
