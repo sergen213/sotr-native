@@ -146,7 +146,7 @@ struct Scene {
     Structure structures[topSlot]{};
     VkDeviceSize placed{}; // End of the sun structures. Free storage follows.
     Demand captureDemand, storageDemand, workDemand;
-    uint32_t weights[geometryCount]{}, triangleLimit{}, gridCapacity{}, lampGridCapacity{};
+    uint32_t weights[geometryCount]{}, limits[geometryCount]{}, triangleLimit{}, gridCapacity{}, lampGridCapacity{};
     uint32_t used{}, draws{};
     Stream streams[geometryCount]{}; // solids first, then cutouts, each near to far
     ShadowMaterials tables[2]{};
@@ -356,7 +356,7 @@ bool placeInstances(const VkAccelerationStructureInstanceKHR* instances,uint32_t
 
 VkDeviceSize gridBytes() { return alignUp(Grid{scene.gridCapacity,gridVertexLimit(scene.gridCapacity)}.bytes(),256); }
 constexpr VkDeviceSize streamStride(uint32_t slot) { return triangleBytes*(slot<shadowCascades?1:2); }
-uint32_t neededTriangles(const Stream& stream) { return uint32_t(std::min<uint64_t>(stream.peak,scene.triangleLimit)); }
+uint32_t neededTriangles(uint32_t slot) { return uint32_t(std::min<uint64_t>(scene.streams[slot].peak,scene.limits[slot])); }
 // Divide the capture between the streams of the coming frame. The culled copies
 // go behind the cutouts: one binding must reach both. A stream whose copy does
 // not fit is built whole, which costs far more than the memory.
@@ -367,14 +367,14 @@ void arrangeStreams() {
     VkDeviceSize needed=0;
     for(uint32_t i=0;i<std::size(shares);++i) {
         const auto slot=slotOf(i);
-        shares[i]={neededTriangles(scene.streams[slot]),scene.weights[slot],uint32_t(streamStride(slot))};
+        shares[i]={neededTriangles(slot),scene.weights[slot],uint32_t(streamStride(slot))};
         needed+=VkDeviceSize(shares[i].needed)*shares[i].bytes;
     }
     const auto available=captures->size-gridBytes()-counterBytes-1024;
     needed+=needed/16; // The next frame can draw a little more.
     const auto copies=std::clamp(scene.copyPeak,available/5,std::max(available/5,available-std::min(available,needed)));
     shareStreams(available-copies,scene.triangleLimit,uint64_t(blockCount)<<blockShift,shares,capacity);
-    for(uint32_t i=0;i<std::size(shares);++i)scene.streams[slotOf(i)].capacity=capacity[i];
+    for(uint32_t i=0;i<std::size(shares);++i)scene.streams[slotOf(i)].capacity=std::min(capacity[i],scene.limits[slotOf(i)]);
     VkDeviceSize offset=0;
     for(uint32_t i=0;i<geometryCount;++i) {
         auto& stream=scene.streams[i];
@@ -404,7 +404,7 @@ void renewMemory(uint64_t frame) {
         if(i%shadowCascades==receiverSlot)continue;
         stream.peak=std::max(stream.wanted,stream.peak-stream.peak/256);
         stream.wanted=0;
-        const auto needed=neededTriangles(stream),count=needed+streamMargin(needed);
+        const auto needed=neededTriangles(i),count=needed+streamMargin(needed);
         triangles+=count;
         wanted+=count*streamStride(i);
     }
@@ -548,6 +548,10 @@ bool initialize(const Device& d) {
         for(uint32_t i=0;i<geometryCount;++i)
             scene.weights[i]=i>=shadowCascades && !d.cutouts?0:(shared?integrated:desktop)[i];
         scene.triangleLimit=uint32_t(limit);
+        // Night crowds exceed this near the camera. Tracing all of them cost 7% of the frame
+        // rate and showed no difference, so the game's shadow map covers what is over.
+        constexpr uint32_t crowd[]={600'000,1'440'000,maxTriangles,0,300'000,660'000,maxTriangles,0};
+        for(uint32_t i=0;i<geometryCount;++i)scene.limits[i]=limit==maxTriangles?crowd[i]:uint32_t(limit);
         // The spacing of the surface grid follows from this limit, and with it the
         // picture. Keep it independent of how much memory the casters take.
         scene.gridCapacity=shared?84'000:uint32_t(std::min<uint64_t>(540'000,sceneBudget(localHeap,shared)/4267))&~15u;
