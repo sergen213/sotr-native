@@ -48,6 +48,10 @@ struct ShadowMaterials {
     VkDescriptorImageInfo textures[maxCutoutTextures]{};
     uint32_t textureLimit{}, textureCount{}, drawCount{}, offsets[shadowCascades]{};
 };
+// A local light as its rays see it, in world space and cm.
+struct Lamp {
+    float position[3]{}, range{}, axis[3]{}, slope{}, cone[3]{}, known{}; // Zero: not readable.
+};
 struct ShadowFrame {
     Image depth, mask;
     VkImage atlas;
@@ -61,6 +65,7 @@ struct ShadowFrame {
     VkDescriptorBufferInfo filter{}, history{};
     VkCommandPool commandPool{};
     uint64_t recording{};
+    Lamp lamp{};
 };
 void shadows(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
 void localShadows(const Device&, VkCommandBuffer, const ShadowFrame&, const VkDescriptorBufferInfo& records);

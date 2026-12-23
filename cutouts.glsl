@@ -26,12 +26,17 @@ bool covered(uint geometry, uint primitive, vec2 bary, float mipFraction, float 
     // The ray's instance mask excludes cutouts past the DXR mip ramp,
     // where the substituted alpha (0.5) falls below the 0.53 threshold.
     primitive += offsets[geometry - 4u];
-    uint range = ranges[primitive >> 11];
-    uint lo = range & 0xffffu, hi = range >> 16;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1;
-        if (primitive < material[mid].end) hi = mid;
-        else lo = mid + 1;
+    uint lo;
+    // A culled copy is out of order and names the draw in its first position.
+    if ((captured.w >> (geometry - 4u) & 1u) != 0u) lo = floatBitsToUint(vertices[primitive * 6].w);
+    else {
+        uint range = ranges[primitive >> 11], hi = range >> 16;
+        lo = range & 0xffffu;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1;
+            if (primitive < material[mid].end) hi = mid;
+            else lo = mid + 1;
+        }
     }
     if (lo == drawCount) return false;
     Material m = material[lo];
