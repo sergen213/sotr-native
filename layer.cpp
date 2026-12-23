@@ -433,6 +433,32 @@ void onShadow(VkCommandBuffer cb,Command& cmd) {
     const auto& s=cmd.computeSet;
     if(s.set)vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,s.layout,0,1,&s.set,s.count,s.offsets);
 }
+// Set 0 of 5461c27c0fd8a86: each dispatch references one 56-float light.
+Lamp readLamp(const ShadowFrame& f,const VkDescriptorBufferInfo& records) {
+    float camera[8],light[4],r[32];
+    uint32_t index;
+    const auto view=mappedUniform(f.constants[0],94*16);
+    const auto spot=mappedUniform(f.constants[1],5*16);
+    if(!view || !spot)return {};
+    std::memcpy(light,spot,sizeof(light));
+    std::memcpy(&index,&light[3],sizeof(index));
+    if(index>=records.range/224)return {};
+    const auto record=mappedUniform(records,(index+1)*224ull);
+    if(!record)return {};
+    std::memcpy(camera,view+59*16,16);
+    std::memcpy(r,record+index*224ull,sizeof(r));
+    Lamp lamp{{r[0],r[1],r[2]},r[8],{r[4],r[5],r[6]},0,{r[12],r[13],r[14]},1};
+    // As in local_trace.comp: how wide the light's disk looks from a receiver.
+    const float u[]{r[20],r[24],r[28]},w[]{r[23],r[27],r[31]};
+    const float cross[]{r[5]*u[2]-r[6]*u[1],r[6]*u[0]-r[4]*u[2],r[4]*u[1]-r[5]*u[0]};
+    const float width=std::sqrt(cross[0]*cross[0]+cross[1]*cross[1]+cross[2]*cross[2]);
+    if(width>1e-8f)lamp.slope=std::abs(light[1]*camera[2]*(w[0]*r[4]+w[1]*r[5]+w[2]*r[6]))/width;
+    if(!(lamp.slope<0.1f))lamp.slope=0;
+    lamp.slope*=1.01f;
+    for(const float value:{lamp.position[0],lamp.position[1],lamp.position[2],lamp.range,lamp.slope,lamp.cone[0],lamp.cone[1],lamp.cone[2]})
+        if(!std::isfinite(value))return {};
+    return lamp;
+}
 void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     // Sunlight and local lights have independent masks. A valid sun atlas
     // can be entirely occluded indoors while spotlights illuminate the room.
@@ -453,6 +479,7 @@ void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         f.constants[0]=buffer(set,b,0);
         f.constants[1]=buffer(set,b,1);
         records=buffer(set,b,4);
+        f.lamp=readLamp(f,records);
         if(!f.constants[0].buffer || !f.constants[1].buffer || !records.buffer ||
            f.constants[0].range<83*16 || f.constants[1].range<5*16)return;
         shadowRecording(cb,cmd,f);

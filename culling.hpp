@@ -12,6 +12,12 @@ struct CullTarget {
     VkBuffer buffer{};
     VkDeviceSize capture{}, captureBytes{}, culled{}, culledBytes{}, draws{}, drawBytes{};
 };
+constexpr uint32_t maxLamps = 4;
+// Lamp passes are recorded after the sun build. It works with the lamps of the
+// frame before, and coversLamp tells whether that was right for this one.
+void noteLamp(uint64_t frame, const Lamp&);
+bool knowsLamps(uint64_t frame); // False while there are too many, or one is not readable.
+bool coversLamp(const Lamp&);
 // Room to give each copy, from the survivors of recent frames. The build count
 // must be known while recording, and Vulkan offers no indirect one on RADV.
 bool planCulling(const Device&, uint64_t frame, CulledStream (&)[8], uint32_t solidRows, uint32_t cutoutRows,

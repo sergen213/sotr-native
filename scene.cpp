@@ -156,11 +156,11 @@ struct Scene {
     uint32_t incomplete{};
     VkDeviceSize materialOffset{}, instanceOffset{};
     VkDeviceSize culledOffset{}, solidBytes{}, cutoutBytes{};
-    // The sun build uses these copies while set. Lamps shine in other directions.
+    // The sun build uses these copies while set.
     CulledStream plan[geometryCount]{};
     bool planned{}, culled{};
+    uint64_t surprise{}, lampHold{}, surprises{}; // Frames with a lamp the culling did not expect.
     uint32_t gridMaxVertex{};
-    uint64_t lampFrame{};
     Placed placed[shadowCascades];
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     uint32_t placedCount{}, cachedDraws{}, topCount{}, pauses{};
@@ -678,12 +678,12 @@ void waitForTransfers(VkCommandBuffer cb,bool materials) {
                 VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
-// Leave out what no visible surface can see towards the sun. A held cascade
-// outlives this frame's surfaces, and a lamp needs casters from every side.
+// Leave out what no visible surface can see towards the sun or a known lamp.
+// A held cascade outlives this frame's surfaces.
 void planCasters(const Device& d,VkDeviceSize offset,uint64_t frame) {
     std::fill(std::begin(scene.plan),std::end(scene.plan),CulledStream{});
     scene.planned=scene.culled=false;
-    if(!cullingAllowed() || scene.sunDeferred || !scene.materials().drawCount || (scene.lampFrame && scene.lampFrame+30>frame))return;
+    if(!cullingAllowed() || scene.sunDeferred || !scene.materials().drawCount || frame<scene.lampHold || !knowsLamps(frame))return;
     const auto base=offset+scene.streams[shadowCascades].offset;
     for(uint32_t i=0;i<meshSlot;++i) {
         const auto layer=i%shadowCascades;
@@ -1273,10 +1273,16 @@ bool buildReceivers(const Device& d,VkCommandBuffer cb,uint64_t frame,ShadowFram
     // Recording order across workers is not submission order. Only the same
     // command buffer proves the matching XFB build precedes these queries.
     if(scene.sunCommand==cb && scene.sunDepth==depth.image && scene.tracedLayers) {
-        scene.lampFrame=frame;
-        if(scene.sunDeferred || scene.culled) {
-            // The first lamp after a while: give it every caster again.
-            if(scene.culled) {
+        noteLamp(frame,light.lamp);
+        const bool whole=scene.culled && !coversLamp(light.lamp);
+        if(scene.sunDeferred || whole) {
+            // A lamp that the culling did not expect gets every caster again.
+            if(whole) {
+                // Two in a row cost more than culling saves.
+                if(scene.surprise && frame-scene.surprise<60)scene.lampHold=frame+60;
+                scene.surprise=frame;
+                if(++scene.surprises==1 || scene.surprises%100==0)
+                    std::fprintf(stderr,"[SOTR] sun build repeated for %lu unexpected lamps\n",scene.surprises);
                 waitForTransfers(cb,true);
                 placeCopies(cb,frame%slots*scene.slotBytes,false);
             }

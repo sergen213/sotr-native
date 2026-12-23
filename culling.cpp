@@ -2,6 +2,7 @@
 #include "profile.hpp"
 #include "caster_cull.comp.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,12 +11,16 @@
 namespace sotr {
 namespace {
 constexpr uint32_t side = 128, blocks = side / 8, spreads = 6, streams = 8, history = 6; // As in caster_cull.comp.
+constexpr uint32_t lampSide = 64;
 constexpr VkDeviceSize tileBytes = 3 * side * side * sizeof(uint32_t), countOffset = 2 * tileBytes + 3 * blocks * blocks * sizeof(uint32_t),
-                       countBytes = streams * sizeof(uint32_t);
+                       countBytes = streams * sizeof(uint32_t), lampOffset = countOffset + countBytes,
+                       lampListBytes = 16 + maxLamps * sizeof(Lamp), lampMapOffset = lampOffset + lampListBytes,
+                       lampMapBytes = maxLamps * 3 * (1 + lampSide * lampSide) * sizeof(uint32_t);
+static_assert(sizeof(Lamp) == 48); // Three vec4 in the shader.
 struct Pass {
     int32_t stage;
     float lightZ;
-    uint32_t layers, cascade, count, rows, source, target, reserved, primitive, drawCount;
+    uint32_t layers, cascade, count, rows, source, target, reserved, primitive, drawCount, complete;
 };
 // Written by the GPU, tagged with the frame whose survivors it holds.
 struct Report {
@@ -23,6 +28,7 @@ struct Report {
 };
 struct Sent {
     uint64_t frame{};
+    uint32_t lamps{};
     uint32_t counts[streams]{}, reserved[streams]{};
 };
 struct Buffer {
@@ -39,6 +45,7 @@ struct State {
     VkPipeline pipeline{};
     Sent sent[history]{};
     uint64_t frames{}, overflows{};
+    struct { uint64_t frame{}; uint32_t count{}; Lamp lamps[maxLamps]; } noted, used;
 } state;
 constexpr VkDescriptorType bindings[] = {
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -95,7 +102,7 @@ bool initialize(const Device& d) {
     vkDestroyShaderModule(d.device, info.stage.module, nullptr);
     if (built != VK_SUCCESS) return false;
     void* data{};
-    if (!create(d, state.tiles, countOffset + countBytes,
+    if (!create(d, state.tiles, lampMapOffset + lampMapBytes,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
         !create(d, state.reports, history * sizeof(Report), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -111,6 +118,29 @@ void barrier(VkCommandBuffer cb, VkPipelineStageFlags from, VkPipelineStageFlags
 }
 } // namespace
 
+void noteLamp(uint64_t frame, const Lamp& lamp) {
+    auto& n = state.noted;
+    if (n.frame != frame) n.frame = frame, n.count = 0;
+    if (n.count >= maxLamps || lamp.known == 0) n.count = maxLamps + 1;
+    else n.lamps[n.count++] = lamp;
+}
+bool knowsLamps(uint64_t frame) { return state.noted.frame + 2 < frame || state.noted.count <= maxLamps; }
+bool coversLamp(const Lamp& lamp) {
+    if (lamp.known == 0) return false;
+    for (uint32_t i = 0; i < state.used.count; ++i) {
+        const auto& u = state.used.lamps[i];
+        float moved = 0, turned = 0;
+        for (int k = 0; k < 3; ++k) {
+            moved += (lamp.position[k] - u.position[k]) * (lamp.position[k] - u.position[k]);
+            turned = std::max(turned, std::abs(lamp.axis[k] - u.axis[k]));
+        }
+        // The shader allows 5 cm and a little of the cone's edge.
+        if (moved <= 16 && turned <= 0.005f && lamp.range <= u.range + 1 && lamp.slope <= u.slope &&
+            !std::memcmp(lamp.cone, u.cone, sizeof(lamp.cone))) return true;
+    }
+    return false;
+}
+
 bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams], uint32_t solidRows, uint32_t cutoutRows,
                  uint32_t cutoutPhase) {
     static const bool wanted = [] { const auto v = std::getenv("SOTR_SHADOW_CULL"); return !v || std::strcmp(v, "0"); }();
@@ -125,6 +155,8 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
             return false;
         }
     }
+    state.used.count = 0;
+    if (state.noted.frame && state.noted.frame + 2 >= frame) state.used = state.noted;
     uint32_t rows[2]{};
     for (uint32_t i = 0; i < streams; ++i) {
         auto& s = plan[i];
@@ -134,7 +166,7 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
         bool known = false;
         for (const auto& sent : state.sent) {
             const auto& report = state.mapped[&sent - state.sent];
-            if (!sent.frame || sent.frame + history < frame || report.frame != uint32_t(sent.frame) || !sent.counts[i]) continue;
+            if (!sent.frame || sent.frame + history < frame || report.frame != uint32_t(sent.frame) || !sent.counts[i] || sent.lamps != state.used.count) continue;
             // A larger capture can also hold more casters that matter.
             most = std::max(most, uint64_t(report.survivors[i]) * std::max(s.count, sent.counts[i]) / sent.counts[i]);
             known = true;
@@ -173,10 +205,15 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
                          sent.counts[2], sent.counts[6], state.overflows);
         }
     }
-    sent = {frame};
+    sent = {frame, state.used.count};
     barrier(cb, compute | transfer, transfer, write | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdFillBuffer(cb, state.tiles.handle, 0, tileBytes, ~0u);
-    vkCmdFillBuffer(cb, state.tiles.handle, countOffset, countBytes, 0);
+    vkCmdFillBuffer(cb, state.tiles.handle, countOffset, lampMapOffset + lampMapBytes - countOffset, 0);
+    if (state.used.count) {
+        barrier(cb, transfer, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdUpdateBuffer(cb, state.tiles.handle, lampOffset, sizeof(uint32_t), &state.used.count);
+        vkCmdUpdateBuffer(cb, state.tiles.handle, lampOffset + 16, state.used.count * sizeof(Lamp), state.used.lamps);
+    }
     // Unused room must read as inactive triangles.
     for (uint32_t i = 0; i < streams; ++i)
         if (plan[i].reserved)
@@ -201,6 +238,7 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
     const bool reversed = sun.compare == VK_COMPARE_OP_GREATER || sun.compare == VK_COMPARE_OP_GREATER_OR_EQUAL;
     Pass pass{0, reversed ? 1.0f : -1.0f, sun.tracedLayers};
     pass.drawCount = drawCount;
+    pass.complete = sun.completeLayers;
     const auto dispatch = [&](uint32_t x, uint32_t y, uint32_t z) {
         vkCmdPushConstants(cb, state.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pass), &pass);
         vkCmdDispatch(cb, x, y, z);
