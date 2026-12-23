@@ -81,7 +81,7 @@ bool enabled(const char* key) {
 // frames that would otherwise fall back to its shadow map.
 const bool cacheMeshes=enabled("SOTR_SHADOW_CACHE"), holdFarCascade=enabled("SOTR_SHADOW_HOLD");
 bool cullingAllowed() { return !abOff(); }
-constexpr uint32_t minCulled=400'000;
+constexpr uint32_t minCulled=200'000;
 struct Stream {
     uint32_t capacity{}, count{};
     VkDeviceSize offset{};

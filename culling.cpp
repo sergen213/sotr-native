@@ -161,20 +161,22 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
     for (uint32_t i = 0; i < streams; ++i) {
         auto& s = plan[i];
         if (!s.count) continue;
-        // Several readings, because a turning camera uncovers casters within a few frames.
-        uint64_t most = 0;
+        // A turning camera uncovers casters within a few frames. Add room for twice the recent change.
+        uint64_t most = 0, least = UINT64_MAX;
         bool known = false;
         for (const auto& sent : state.sent) {
             const auto& report = state.mapped[&sent - state.sent];
             if (!sent.frame || sent.frame + history < frame || report.frame != uint32_t(sent.frame) || !sent.counts[i] || sent.lamps != state.used.count) continue;
             // A larger capture can also hold more casters that matter.
-            most = std::max(most, uint64_t(report.survivors[i]) * std::max(s.count, sent.counts[i]) / sent.counts[i]);
+            const auto needed = uint64_t(report.survivors[i]) * std::max(s.count, sent.counts[i]) / sent.counts[i];
+            most = std::max(most, needed);
+            least = std::min(least, needed);
             known = true;
         }
         if (!known) continue; // Count them this frame, build everything.
         const bool cutout = i >= 4;
         const uint32_t size = cutout ? 6 : 3;
-        const auto reserved = uint32_t(std::min<uint64_t>(s.count, (most + most / 4 + 16384 + 63) & ~63ull));
+        const auto reserved = uint32_t(std::min<uint64_t>(s.count, (most + most / 8 + 2 * (most - least) + 8192 + 63) & ~63ull));
         // The ray shader finds a texture coordinate by triangle number from the capture's base.
         const uint32_t start = cutout ? cutoutPhase + (rows[1] + 5) / 6 * 6 : rows[0];
         if (uint64_t(start) + uint64_t(reserved) * size > (cutout ? cutoutRows : solidRows)) continue;
