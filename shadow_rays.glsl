@@ -24,10 +24,14 @@ struct Pixel {
     float outer[2]; // Weights of the later projections.
     uint first[3];  // First ray of each projection.
 };
+const uint tileColumns = 256u;
 layout(binding = 9, std430) buffer Work {
     uvec4 rayArgs, pixelArgs; // Indirect dispatch, then the number of entries.
     uint reserved[4];
-    uvec4 overflowArgs; // Pixels without room in the lists are traced in place.
+    // Tiles that trace in place, X and Y: most pixels want rays, or the lists have no room.
+    // They run in rows, as 4K has more tiles than some devices dispatch at once.
+    uvec4 tileArgs;
+    uint tiles[];
 };
 layout(binding = 10, std430) buffer Pixels { Pixel pixels[]; };
 layout(binding = 11, std430) buffer Rays { Ray list[]; };
