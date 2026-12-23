@@ -454,14 +454,15 @@ void shadows(const Device &dev, VkCommandBuffer cmd, uint64_t serial, uint32_t c
     auto capture = captureFor(frame, quality == 3 ? 3 : 1);
     capture.lightZ = reversed ? 1.0f : -1.0f;
     const auto size = frame.mask.size;
-    if (uint64_t(size.width) * size.height <= (frame.history.range - 80) / 8) {
+    // Adaptive rays also save the history. It removes little of what the blur leaves.
+    if (!capture.adaptive && uint64_t(size.width) * size.height <= (frame.history.range - 80) / 8) {
         const bool continuous = state.previous + 1 == serial && state.quality == quality &&
                                 state.size.width == size.width && state.size.height == size.height;
         capture.history = continuous ? 2 : 1;
+        state.previous = serial;
+        state.size = size;
+        state.quality = quality;
     }
-    state.previous = serial;
-    state.size = size;
-    state.quality = quality;
     static constexpr const char* passNames[] = {"companion: sun rays", "companion: shadow filter reduce",
         "companion: shadow filter blur", "companion: shadow filter resolve", "companion: shadow filter history"};
     // Commit only after all workgroups have finished reading the previous frame.
