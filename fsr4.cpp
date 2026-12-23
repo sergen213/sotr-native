@@ -1,5 +1,6 @@
 #include "fsr4.hpp"
 #include "fsr4_notices.hpp"
+#include "sync.hpp"
 
 // The provider is private to this translation unit. Its layer adapter borrows our
 // image views and uses the downstream Vulkan dispatch table, not libvulkan.

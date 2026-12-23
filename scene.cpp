@@ -2,6 +2,7 @@
 #include "casters.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "receiver_mesh.comp.h"
 #include "strip_tail.comp.h"
 #include <algorithm>
@@ -96,10 +97,6 @@ struct Structure {
 constexpr auto xfbStage = VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
 constexpr auto xfbWrite = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
 constexpr VkPipelineStageFlags geometryStage = VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
-constexpr auto buildStage = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-constexpr auto asRead = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-constexpr auto asWrite = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-constexpr auto computeStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 constexpr VkDescriptorType meshBindings[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
 constexpr uint32_t maxStrips=64;
@@ -206,12 +203,11 @@ void release() {
     if(scene.memory)vkFreeMemory(device,scene.memory,nullptr);
     scene={};
 }
-void barrier(VkCommandBuffer cb,VkPipelineStageFlags src,VkPipelineStageFlags dst,
-             VkAccessFlags writes,VkAccessFlags accesses) {
-    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    b.srcAccessMask=writes;
-    b.dstAccessMask=accesses;
-    vkCmdPipelineBarrier(cb,src,dst,0,1,&b,0,nullptr,0,nullptr);
+// Every way a caster pass can write vertices on this device.
+Use captureWrite() {
+    Use use{scene.captureStages,xfbWrite|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT};
+    if(scene.captureStages&geometryStage)use.access|=VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    return use;
 }
 struct Build {
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -561,9 +557,7 @@ void sealMaterials() {
 // A restart token consumes an index without emitting a triangle. Never let
 // the BLAS see stale positions from the preceding use of this slot.
 void finishStrips(VkCommandBuffer cb,VkDeviceSize offset) {
-    barrier(cb,scene.captureStages,computeStage,
-            xfbWrite|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT|VK_ACCESS_SHADER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+    barrier(cb,captureWrite(),computeRead|computeWrite);
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,scene.stripPipeline);
     const VkDescriptorBufferInfo counters{scene.buffer,offset+scene.slotBytes-counterBytes,counterBytes};
     for(uint32_t i=0;i<scene.stripCount;++i) {
@@ -608,14 +602,13 @@ void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=
         ++count;
     }
     // Wait for vertex writes and previous queries before reusing AS storage and scratch.
-    barrier(cb,scene.captureStages|VK_PIPELINE_STAGE_TRANSFER_BIT|buildStage|computeStage,
-            buildStage|computeStage|VK_PIPELINE_STAGE_TRANSFER_BIT,
-            xfbWrite|VK_ACCESS_TRANSFER_WRITE_BIT|asWrite|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,
-            VK_ACCESS_SHADER_READ_BIT|asRead|asWrite|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT);
+    // The culling first clears its tiles.
+    const Use building=buildInput|buildRead|buildWrite;
+    barrier(cb,captureWrite()|transferWrite|buildWrite|computeWrite,culling?building|transferWrite:building);
     if(culling) {
         cullCasters(cb,casterFrame(),*culling,{scene.buffer,0,slots*scene.slotBytes,scene.culledOffset,
             scene.solidBytes+scene.cutoutBytes,scene.materialOffset,tableBytes},scene.plan,scene.materials().drawCount);
-        barrier(cb,computeStage,buildStage|computeStage,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
+        barrier(cb,computeWrite,buildInput|computeRead);
     }
     if(count)vkCmdBuildAccelerationStructuresKHR(cb,count,infos,ranges);
     if(!meshTriangles) {
@@ -628,24 +621,20 @@ void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=
         profileCount(cb,Counter::TlasInstances,instances);
         for(uint32_t i=0;i<count;++i)profileCount(cb,Counter::BlasTriangles,ranges[i]->primitiveCount);
     }
-    barrier(cb,buildStage,buildStage,asWrite,asRead|asWrite);
+    barrier(cb,buildWrite,buildRead|buildWrite);
     Build top;
     const auto info=top.describe(topSlot,scene.address+scene.instanceOffset,instances);
     const auto* range=&top.range;
     vkCmdBuildAccelerationStructuresKHR(cb,1,&info,&range);
     if(profileLevel())profileEffect(cb,"companion: TLAS");
-    barrier(cb,buildStage,computeStage,asRead|asWrite,asRead|VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+    barrier(cb,buildWrite,traceRead|computeRead|computeWrite);
 }
 
 void waitForTransfers(VkCommandBuffer cb,bool materials) {
     // Protect shared TLAS input and material storage in either submission order.
     // Also wait for game uniform writes, but not the independent grid dispatch.
-    if(materials)
-        barrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT);
-    else
-        barrier(cb,buildStage|computeStage|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    if(materials)barrier(cb,anyWrite,transferRead|transferWrite);
+    else barrier(cb,buildInput|computeRead|transferWrite,transferWrite);
 }
 
 // Leave out what no visible surface can see towards the sun or a known lamp.
@@ -798,8 +787,7 @@ void advanceCasterFrame() {
 // the CPU records them last. Revoke only that layer's permission to relight.
 static void markLayer(VkCommandBuffer cb,uint32_t layer,bool captured) {
     if(!scene.materials().textureLimit)return;
-    constexpr auto transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
-    barrier(cb,computeStage|transfer,transfer,VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    barrier(cb,computeRead|transferWrite,transferWrite);
     const uint32_t bit=captured?1u<<layer:0;
     vkCmdUpdateBuffer(cb,scene.buffer,scene.materialOffset+(blockCount+layer)*sizeof(bit),sizeof(bit),&bit);
 }
@@ -842,9 +830,7 @@ bool beginCasters(const Device& d,VkCommandBuffer cb,VkImage atlas,uint32_t laye
     scene.atlas=atlas;
     auto& pass=scene.passes.emplace_back(Pass{cb,frame,layer});
     // Even a discarded frame can have issued feedback writes into this slot.
-    constexpr auto writes=xfbWrite|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
-    barrier(cb,buildStage|scene.captureStages|computeStage,scene.captureStages,writes|VK_ACCESS_SHADER_WRITE_BIT,
-            writes|(scene.captureStages&geometryStage?VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT):0u));
+    barrier(cb,buildInput|captureWrite()|computeWrite,captureWrite());
     if(scene.sampleReady && scene.selected==samples && scene.issued<samples) {
         pass.query=scene.issued++;
         vkCmdResetQueryPool(cb,scene.queries,pass.query,1);
@@ -1008,7 +994,7 @@ static Grid writeGrid(VkCommandBuffer cb,const ShadowFrame& light,VkDeviceSize o
     writes[0].pBufferInfo=&projection;
     writes[1].pImageInfo=&source;
     writes[2].pBufferInfo=&vertices;
-    barrier(cb,buildStage|xfbStage|computeStage,computeStage,xfbWrite|VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+    barrier(cb,buildInput|captureWrite()|computeWrite,computeWrite);
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,scene.meshPipeline);
     vkCmdPushDescriptorSetKHR(cb,VK_PIPELINE_BIND_POINT_COMPUTE,scene.meshLayout,0,std::size(writes),writes);
     const uint32_t grid[]={step,cascades};

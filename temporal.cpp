@@ -283,7 +283,9 @@ struct Temporal {
         }
         // The game already made the TAA inputs visible to compute. Only our history and the
         // previous frame's compute/transfer consumers need to finish before we reuse the images.
-        const auto reuse = memoryBarrier(effectWrite, effectUse);
+        // FSR 4 alone uses nothing but compute, and naming copies would make the GPU wait for its pixel work too.
+        const bool computeOnly = fsr4 && !interpolation;
+        const auto reuse = computeOnly ? memoryBarrier(computeWrite, computeRead | computeWrite) : memoryBarrier(effectWrite, effectUse);
         barrier(cmd, {&reuse, 1}, {initial, count});
 
         const auto set = sets[nextSet];

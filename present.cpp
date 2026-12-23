@@ -1,6 +1,7 @@
 #include "completion.hpp"
 #include "cadence.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "present.comp.h"
 
 #include <SDL2/SDL_keyboard.h>
@@ -204,20 +205,6 @@ VkResult createComposite(const Device &d, VkExtent2D size) {
     return result;
 }
 
-VkImageMemoryBarrier transition(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout, VkAccessFlags from,
-                                VkAccessFlags to) {
-    return {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            nullptr,
-            from,
-            to,
-            oldLayout,
-            newLayout,
-            VK_QUEUE_FAMILY_IGNORED,
-            VK_QUEUE_FAMILY_IGNORED,
-            image,
-            colorRange};
-}
-
 // Reuse small timestamp buffers on sampled frames only. Queue order and the
 // previous pair's completed copy protect their query slots without a CPU wait.
 void prepareProfile(const Device &d) {
@@ -289,17 +276,16 @@ VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family, b
         begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
         result = vkBeginCommandBuffer(cmd, &begin);
         if (result != VK_SUCCESS) return result;
-        auto dst = transition(images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                              VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                             nullptr, 1, &dst);
+        // Both semaphores wait for every stage.
+        const auto dst = imageBarrier(images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT}, transferWrite);
+        barrier(cmd, {}, {&dst, 1});
         VkImageCopy copy{colorLayer, {}, colorLayer, {}, {state.size.width, state.size.height, 1}};
         vkCmdCopyImage(cmd, state.composed, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[i],
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        auto done = transition(images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                               VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
-                             0, nullptr, 1, &done);
+        const auto done = imageBarrier(images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                       transferWrite, untouched);
+        barrier(cmd, {}, {&done, 1});
         result = vkEndCommandBuffer(cmd);
         if (result != VK_SUCCESS) return result;
     }
@@ -722,21 +708,20 @@ bool captureHud(const Device &d, VkCommandBuffer cmd, const Image &hud, const Im
         else
             w.pImageInfo = &images[i];
     }
-    auto begin =
-        transition(state.composed, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-    VkMemoryBarrier inputs{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT,
-                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &inputs,
-                         0, nullptr, 1, &begin);
+    // The game's composite read the same images and constants after barriers that open every shader stage.
+    // Only our own are left: the generated frame, and the copy of the previous composition.
+    const auto inputs = memoryBarrier(computeWrite, computeRead);
+    const auto begin = imageBarrier(state.composed, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                    {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT}, computeWrite);
+    barrier(cmd, {&inputs, 1}, {&begin, 1});
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.pipeline);
     vkCmdPushConstants(cmd, state.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(options), &options);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.layout, 0, std::size(writes), writes);
     vkCmdDispatch(cmd, (state.size.width + 7) / 8, (state.size.height + 7) / 8, 1);
     if (profileLevel()) profileEffect(cmd, "companion: generated frame HUD");
-    auto end = transition(state.composed, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-                         0, nullptr, 1, &end);
+    const auto end = imageBarrier(state.composed, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  computeWrite, transferRead);
+    barrier(cmd, {}, {&end, 1});
     state.captured = generated.image;
     composedBy.store(cmd, std::memory_order_relaxed);
     return true;

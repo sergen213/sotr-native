@@ -1,5 +1,6 @@
 #include "culling.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "caster_cull.comp.h"
 #include <algorithm>
 #include <cmath>
@@ -112,10 +113,6 @@ bool initialize(const Device& d) {
     state.mapped = static_cast<const Report*>(data);
     return true;
 }
-void barrier(VkCommandBuffer cb, VkPipelineStageFlags from, VkPipelineStageFlags to, VkAccessFlags writes, VkAccessFlags uses) {
-    const VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, uses};
-    vkCmdPipelineBarrier(cb, from, to, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
 } // namespace
 
 void noteLamp(uint64_t frame, const Lamp& lamp) {
@@ -191,9 +188,6 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
 
 void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, const CullTarget& where,
                  const CulledStream (&plan)[streams], uint32_t drawCount) {
-    constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    constexpr VkAccessFlags read = VK_ACCESS_SHADER_READ_BIT, write = VK_ACCESS_SHADER_WRITE_BIT;
     const uint32_t slot = uint32_t(frame % history);
     // An earlier reading of this slot is stale from here on, whenever the GPU gets to it.
     auto& sent = state.sent[slot];
@@ -210,11 +204,11 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
         }
     }
     sent = {frame, state.used.count};
-    barrier(cb, compute | transfer, transfer, write | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    // The caller has waited for the last frame's use of the tiles.
     vkCmdFillBuffer(cb, state.tiles.handle, 0, tileBytes, ~0u);
     vkCmdFillBuffer(cb, state.tiles.handle, countOffset, lampMapOffset + lampMapBytes - countOffset, 0);
     if (state.used.count) {
-        barrier(cb, transfer, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        barrier(cb, transferWrite, transferWrite);
         vkCmdUpdateBuffer(cb, state.tiles.handle, lampOffset, sizeof(uint32_t), &state.used.count);
         vkCmdUpdateBuffer(cb, state.tiles.handle, lampOffset + 16, state.used.count * sizeof(Lamp), state.used.lamps);
     }
@@ -222,7 +216,7 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
     for (uint32_t i = 0; i < streams; ++i)
         if (plan[i].reserved)
             vkCmdFillBuffer(cb, where.buffer, where.culled + plan[i].target * 16ull, plan[i].reserved * (i >= 4 ? 96ull : 48ull), 0x7fc00000u);
-    barrier(cb, transfer, compute, VK_ACCESS_TRANSFER_WRITE_BIT, read | write);
+    barrier(cb, transferWrite, computeRead | computeWrite);
     const VkDescriptorBufferInfo buffers[]{{sun.constants[0].buffer, sun.constants[0].offset, 94 * 16},
         {sun.constants[1].buffer, sun.constants[1].offset, 12 * 16}, {},
         {where.buffer, where.capture, where.captureBytes}, {state.tiles.handle, 0, VK_WHOLE_SIZE},
@@ -249,13 +243,13 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
     };
     dispatch((sun.depth.size.width + 7) / 8, (sun.depth.size.height + 7) / 8, 1);
     for (pass.stage = 1; pass.stage <= int(spreads); ++pass.stage) {
-        barrier(cb, compute, compute, write, read | write);
+        barrier(cb, computeWrite, computeRead | computeWrite);
         dispatch(side / 8, side / 8, 3);
     }
-    barrier(cb, compute, compute, write, read | write);
+    barrier(cb, computeWrite, computeRead | computeWrite);
     dispatch(blocks / 8, blocks / 8, 3);
     ++pass.stage;
-    barrier(cb, compute, compute, write, read | write);
+    barrier(cb, computeWrite, computeRead | computeWrite);
     for (uint32_t i = 0; i < streams; ++i) {
         const auto& s = plan[i];
         if (!s.count) continue;
@@ -270,13 +264,13 @@ void cullCasters(VkCommandBuffer cb, uint64_t frame, const ShadowFrame& sun, con
         sent.reserved[i] = s.reserved;
         dispatch((s.count + 63) / 64, 1, 1);
     }
-    barrier(cb, compute, transfer, write, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(cb, computeWrite, transferRead);
     const VkBufferCopy copy{countOffset, slot * sizeof(Report), countBytes};
     vkCmdCopyBuffer(cb, state.tiles.handle, state.reports.handle, 1, &copy);
-    barrier(cb, transfer, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    barrier(cb, transferWrite, transferWrite);
     const uint32_t tag = uint32_t(frame);
     vkCmdUpdateBuffer(cb, state.reports.handle, slot * sizeof(Report) + offsetof(Report, frame), sizeof(tag), &tag);
-    barrier(cb, transfer, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    barrier(cb, transferWrite, hostRead);
     if (profileLevel()) profileEffect(cb, "companion: caster culling");
 }
 
