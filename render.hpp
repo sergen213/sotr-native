@@ -94,5 +94,6 @@ void sampleDisplayRefresh();
 bool installInputHook(const Device&, bool antiLag);
 void markPresentation();
 void removeInputHook();
+void releaseSwapchainCopies(); // Only what belongs to the current swapchain.
 void destroyPresentation();
 }
