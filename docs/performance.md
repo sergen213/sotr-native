@@ -28,4 +28,38 @@ Generated frames are always counted apart from rendered frames. While diagnostic
 
 `SOTR_AB=90` together with `SOTR_PROFILE=1` flips `abOff()` every 90 frames. Guard a new feature with it to compare both variants in one session, with the same camera, temperature and clock. `tools/profile.py FILE.jsonl --ab` prints the result.
 
-REJECTED
+## Built or measured, and left out
+
+Everything here was tried on the same scenes. "At most" means a measured upper limit: even a perfect version could not save more.
+
+**Shadows and ray tracing**
+
+| Idea | Result |
+|---|---|
+| Keep the structures of static meshes on the GPU | Worked, but once unseen casters are left out it makes the market 0.38 ms slower and needs 523 MB |
+| Move the structures of animated meshes instead of rebuilding them | Exact picture; -0.24 ms in the village, -0.15 ms in the market, nothing elsewhere; 275 MB and 640 lines |
+| Simplified casters (LOD) | 0 to -0.03 ms, and 0.12 to 0.24% of the pixels change |
+| One structure shared by all shadow cascades | Builds up to 0.27 ms faster, rays up to 2 ms slower |
+| Structures built for fast rays | Builds 4 to 12 ms, rays 3.3 to 1.4 ms |
+| Rays in groups of 64 | 4 to 15% slower than 32 |
+| Fewer rays where the last frames agree, checkerboard rays, rotating rays | 0 to 0.45 ms, with 10 to 15% more error or flicker |
+
+**The game's own renderer**
+
+| Idea | Result |
+|---|---|
+| Hide camera draws behind the depth buffer | At most 0.02 to 0.49 ms. The part that never hides a visible object: under 0.1 ms. The engine already culls with portals, an octree and occluders |
+| Merge draws on the GPU | At most 0.15 ms per geometry pass, and it needs rewritten shaders |
+| Variable rate shading | 2x2 forced on the whole main pass: 0.07 to 0.17 ms. A version that keeps the picture would save less |
+| Skin characters once for both camera passes | At most 0.03 ms |
+| FSR 4 on a second GPU queue | Hides 0.5 of its 2.4 ms, but needs a split frame and adds delay |
+| Narrower barriers in the game's frame | At most 0.02 ms of 0.16 ms |
+| Skip repeated state calls | +0.2% FPS (+-0.6) when the CPU is the limit |
+| The 0.3 ms GPU gap between submits | Not ours: other programs' work runs there. Without them the gap is 0.013 ms |
+
+**CPU**
+
+| Idea | Result |
+|---|---|
+| Pin the game to the large-cache cores | 25% less CPU time, 0 to 1% more FPS |
+| Put the game's upload memory into video memory | +0.6% FPS, costs 320 MB |

@@ -35,7 +35,7 @@ def load(path, start, end, variant=None, epoch=None):
         'render': segments[-1]['render'], 'output': segments[-1]['output'], 'settings': segments[-1]['settings'],
         'rendered_fps': 1000 / mean(lambda s: s['frame_ms']['mean']), 'generated_fps': mean(lambda s: s['fps']['generated']),
         'p99_ms': max(s['frame_ms']['p99'] for s in segments), 'gpu_ms': mean(lambda s: s['gpu_ms']),
-        'gpu_ms_segments': [s['gpu_ms'] for s in segments], 'record_ms': mean(lambda s: s['record_ms']),
+        'gpu_ms_segments': [[s['t0'], s['gpu_ms']] for s in segments], 'record_ms': mean(lambda s: s['record_ms']),
         'stall_ms': {k: mean(lambda s: s['stall_ms'][k]) for k in segments[0]['stall_ms']},
         'per_frame': {k: mean(lambda s: s['per_frame'][k]) for k in segments[0]['per_frame']},
         'memory_mb': segments[-1]['memory_mb'], 'passes': {k: dict(v) for k, v in passes.items()}}
@@ -63,9 +63,15 @@ def main():
         print('  waits per frame (ms):', ', '.join(f'{k} {v:.2f}' for k, v in r['stall_ms'].items() if v >= .005) or 'none')
         print('  per frame:', ', '.join(f'{k} {v:,.0f}' for k, v in r['per_frame'].items() if v >= .5))
     if args.ab:
-        a, b = old['gpu_ms_segments'], new['gpu_ms_segments']
+        a, b = ([ms for _, ms in r['gpu_ms_segments']] for r in (old, new))
         spread = lambda v: f'{statistics.mean(v):.3f} ms +- {statistics.stdev(v) if len(v) > 1 else 0:.3f} over {len(v)} segments'
-        print(f'GPU frame time: off {spread(a)}, on {spread(b)}, change {statistics.mean(b) - statistics.mean(a):+.3f} ms')
+        print(f'GPU frame time: off {spread(a)}, on {spread(b)}')
+        # The scene changes along the way. Compare every segment with the mean of its neighbours of the other variant.
+        rows = sorted([(t, ms, -1) for t, ms in old['gpu_ms_segments']] + [(t, ms, 1) for t, ms in new['gpu_ms_segments']])
+        pairs = [on * (y - (x + z) / 2) for (_, x, p), (_, y, on), (_, z, q) in zip(rows, rows[1:], rows[2:]) if p == q == -on]
+        if len(pairs) > 1:
+            error = 1.96 * statistics.stdev(pairs) / (len(pairs) / 2) ** .5
+            print(f'Change with the feature on: {statistics.mean(pairs):+.3f} ms +- {error:.3f} (95%, {len(pairs)} neighbouring segments)')
     names = sorted(new['passes'], key=lambda n: -new['passes'][n]['ms'])
     if old:
         change = lambda n: new['passes'].get(n, {}).get('ms', 0) - old['passes'].get(n, {}).get('ms', 0)
