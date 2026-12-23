@@ -11,6 +11,9 @@ layout(push_constant) uniform Capture {
     int rays, spacing; // Zero spacing selects XFB.
     uint layers, complete, drawCount;
     uint offsets[4];
+    float lightZ;
+    int stage, history;
+    uint adaptive; // Fewer disk rays, see diskStep and Receiver.
 };
 
 #ifdef CUTOUTS
@@ -57,7 +60,7 @@ struct Receiver {
     float fade, original, confidence, reuse;
     float occlusion; // Of the centre ray.
     uint id;
-    uint info; // Shares its disk, has a disk, unknown mask, then complete projections in 3..5 and their number from 8.
+    uint info; // Shares its disk, has a disk, unknown mask, complete projections in 3..5, their number in 8..9, their cascades from 10.
     float weight[3];
     uint first[3]; // First ray of each projection.
 };
@@ -82,6 +85,9 @@ layout(binding = 11, std430) buffer Disks { Disk disks[]; };
 layout(binding = 12, std430) buffer Rays { uint list[]; };
 #endif
 const uint centreRay = 15u;
+// Contacts on the camera-depth grid are short. The light disk is narrower than
+// a pixel there, so every third ray is enough and neighbours have nothing to add.
+uint diskStep() { return adaptive != 0u && spacing != 0 && rays == 13 ? 3u : 1u; }
 // Opposite rays integrate a symmetric disk, even when the centre misses a
 // thin blocker.
 vec3 diskDirection(uint k, float slope, mat3 lightDisk) {

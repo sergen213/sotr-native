@@ -13,6 +13,13 @@ float ray(uint i) {
     unknown = unknown || (list[i] & 0x80000000u) != 0u;
     return uintBitsToFloat(list[i] & 0x7fffffffu);
 }
+// Rays that a neighbour traced for this projection. Only the first one has no centre ray in its list.
+uint quarterOf(uint index, uint layer) {
+    const uint info = receivers[index].info, count = adaptive != 0u ? (info >> 8) & 3u : 1u;
+    for (uint p = 0u; p < count; ++p)
+        if (((info >> (10u + 2u * p)) & 3u) == layer) return receivers[index].first[p] + min(p, 1u);
+    return ~0u;
+}
 void main() {
     uint slot = gl_GlobalInvocationID.x;
     if (slot >= receiverArgs.w) return;
@@ -21,11 +28,14 @@ void main() {
     const ivec2 pixel = ivec2(int(r.id) % width, int(r.id) / width), at = pixel & 7;
     unknown = (r.info & 4u) != 0u;
     float occlusion = r.occlusion, remaining = 1.0, deltaLight = 0.0;
-    const uint count = r.info >> 8;
+    const uint count = (r.info >> 8) & 3u;
     for (uint p = 0u; p < count; ++p) {
         int samples = 1;
-        if (p == 0u && (r.info & 1u) != 0u) {
+        uint first = r.first[p];
+        if (p != 0u) occlusion = ray(first++);
+        if ((r.info & 1u) != 0u && (p == 0u || adaptive != 0u)) {
             // Per quarter, the nearest neighbour with the same projection.
+            const uint layer = (r.info >> (10u + 2u * p)) & 3u;
             vec4 nearest = vec4(r.reuse);
             uvec4 mates = uvec4(~0u);
             for (int y = max(0, at.y - 1); y <= min(7, at.y + 1); ++y)
@@ -37,24 +47,21 @@ void main() {
                     vec4 disk = receivers[mate - 1u].disk;
                     int k = (x & 1) | ((y & 1) << 1);
                     float apart = distance(disk.xyz, r.disk.xyz);
-                    if (disk.w != r.disk.w || apart >= nearest[k]) continue;
+                    if (disk.w == 0.0 || apart >= nearest[k]) continue;
+                    uint quarter = quarterOf(mate - 1u, layer);
+                    if (quarter == ~0u) continue;
                     nearest[k] = apart;
-                    mates[k] = receivers[mate - 1u].first[0];
+                    mates[k] = quarter;
                 }
             for (int k = 0; k < 4; ++k) {
                 if (mates[k] == ~0u) continue;
-                uint hits = 0u;
-                for (uint i = 0u; i < uint(rays - 1) / 4u; ++i) if (ray(mates[k] + i) > 0.0) ++hits;
-                occlusion += float(hits);
+                for (uint i = 0u; i < uint(rays - 1) / 4u; ++i) occlusion += ray(mates[k] + i);
                 samples += (rays - 1) / 4;
             }
-        } else {
-            uint first = r.first[p];
-            if (p != 0u) occlusion = ray(first++);
-            if ((r.info & 2u) != 0u) {
-                for (uint k = 0u; k + 1u < uint(rays); ++k) occlusion += ray(first + k);
-                samples = rays;
-            }
+        } else if ((r.info & 2u) != 0u) {
+            const uint disk = (uint(rays) - 1u) / diskStep();
+            for (uint k = 0u; k < disk; ++k) occlusion += ray(first + k);
+            samples += int(disk);
         }
         float blocked = occlusion / float(samples);
         float visibility = spacing == 0 ? mix(1.0, r.fade, blocked) : min(1.0, 1.0 - blocked + r.fade);

@@ -29,17 +29,6 @@ struct CapturePush {
     VkDeviceAddress address{};
     uint32_t perInstance{}; // Zero leaves the draw uncaptured.
     uint32_t firstInstance{};
-    uint32_t whole{}; // Keep triangles far outside the cascade: this capture is for reuse.
-};
-// A vertex shader whose position is light * (world * p - camera) and nothing
-// else. Bindings are packed, so they differ between shaders.
-struct RigidShader {
-    static constexpr uint32_t none = ~0u;
-    struct Slot { uint32_t set = none, binding{}; };
-    Slot vertices[3]; // Pulled vertex streams.
-    uint32_t world = none, view = none; // Set 0: WorldBuffer and SceneBuffer.
-    uint64_t hash{};
-    explicit operator bool() const { return world != none; }
 };
 struct CasterPipeline {
     VkPipeline pipeline{};
@@ -47,7 +36,6 @@ struct CasterPipeline {
     bool strip{}, restart{}, instanced{};
     VkPipelineLayout direct{}; // Set only for the geometry shader path.
     VkPushConstantRange range{};
-    RigidShader rigid;
     void push(VkCommandBuffer cb,const CapturePush& capture) const {
         vkCmdPushConstants(cb,direct,range.stageFlags,range.offset,sizeof(capture),&capture);
     }
@@ -77,13 +65,8 @@ struct FeedbackStream {
         limit=0;
     }
 };
-struct RigidDraw;
 bool beginStream(VkCommandBuffer, FeedbackStream&, const CasterPipeline&, uint64_t triangles, uint32_t instances,
-                 uint32_t firstInstance, const Cutout* cutout, bool restart, const RigidDraw*);
-// Whether cached meshes represent the draw. Some also need a capture: to compare
-// with, or for instances that move.
-enum class Reuse { None, Placed, PlacedAndCaptured };
-Reuse drawCached(VkCommandBuffer, const RigidDraw&);
+                 uint32_t firstInstance, const Cutout* cutout, bool restart);
 void endCasters(VkCommandBuffer);
 bool buildScene(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
 bool buildReceivers(const Device&, VkCommandBuffer, uint64_t frame, ShadowFrame&);
