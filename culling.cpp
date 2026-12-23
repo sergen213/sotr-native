@@ -176,7 +176,7 @@ bool planCulling(const Device& d, uint64_t frame, CulledStream (&plan)[streams],
         if (!known) continue; // Count them this frame, build everything.
         const bool cutout = i >= 4;
         const uint32_t size = cutout ? 6 : 3;
-        const auto reserved = uint32_t(std::min<uint64_t>(s.count, (most + most / 8 + 2 * (most - least) + 8192 + 63) & ~63ull));
+        const auto reserved = uint32_t(std::min<uint64_t>(s.count, (most + most / 4 + 2 * (most - least) + 16384 + 63) & ~63ull));
         // The ray shader finds a texture coordinate by triangle number from the capture's base.
         const uint32_t start = cutout ? cutoutPhase + (rows[1] + 5) / 6 * 6 : rows[0];
         if (uint64_t(start) + uint64_t(reserved) * size > (cutout ? cutoutRows : solidRows)) continue;
