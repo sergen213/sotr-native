@@ -33,13 +33,14 @@ float affinity(Surface a, Surface b) {
     float distance = abs(dot(a.normal, delta)) / (a.z * max(abs(pitch.x), abs(pitch.y)));
     return similarity * (1.0 - smoothstep(0.5, 2.0, distance));
 }
-// Store the anchor's 2x2 offset and confidence together. Normalizing the
+// Store the anchor's 2x2 offset and confidence together, and from bit 16 the noise after filtering. Normalizing the
 // visibility sum alone would turn a fading block back into a full-strength tap.
 Surface blockSurface(ivec2 p, uint tag) {
     ivec2 q = 2 * p + ivec2(tag & 1u, (tag >> 1) & 1u);
     return surfaceAt(indexAt(q, size));
 }
-float blockConfidence(uint tag) { return float(tag >> 2) / 127.0; }
+float blockNoise(uint tag) { return float(tag >> 16) / 510.0; }
+float blockConfidence(uint tag) { return float(tag >> 2 & 127u) / 127.0; }
 void reduceBlock(ivec2 p) {
     int dst = reduced + indexAt(p, halfSize);
     int anchor = -1;
@@ -77,6 +78,7 @@ void filterBlock(ivec2 p) {
     Surface center = blockSurface(p, raw.y);
     vec2 v = unpackHalf2x16(raw.x);
     float sum = v.x, weight = 1.0, radius = v.y;
+    vec3 squares = vec3(1.0, v.x, v.x * v.x);
     // Keep the inner nine taps contiguous for contact shadows. For wide
     // penumbrae the outer ring reaches farther without adding texture reads.
     int reach = clamp(int(round(v.y * 0.25)), 2, 8);
@@ -90,14 +92,19 @@ void filterBlock(ivec2 p) {
         vec2 n = unpackHalf2x16(other.x);
         float r = max(v.y, n.y);
         float dist2 = dot(vec2(d), vec2(d));
-        float w = exp2(-dist2 / clamp(r * r * 0.25, 0.25, 64.0));
+        // Narrow penumbrae keep their shape. Wide ones have more room and more noise.
+        float spread = mix(0.12 / float(rays), 0.25, smoothstep(8.0, 24.0, r));
+        float w = exp2(-dist2 / clamp(r * r * spread, 0.25, 64.0));
         if (w < 0.01) continue;
         w *= affinity(center, blockSurface(q, other.y)) * blockConfidence(other.y);
         sum += n.x * w;
         weight += w;
+        squares += w * w * vec3(1.0, n.x, n.x * n.x);
         radius = max(radius, n.y * w);
     }
-    data[filtered + id] = uvec2(packHalf2x16(vec2(sum / weight, radius)), raw.y);
+    float mean = sum / weight;
+    float noise = sqrt(max(squares.z - 2.0 * mean * squares.y + mean * mean * squares.x, 0.0)) / weight;
+    data[filtered + id] = uvec2(packHalf2x16(vec2(mean, radius)), raw.y | uint(round(min(noise, 0.5) * 510.0)) << 16);
 }
 vec4 screenProjection() {
     return vec4(c[17].xy * c[42].zw, c[17].zw + c[17].xy * c[42].xy
@@ -108,9 +115,10 @@ mat3 cameraBasis() {
     return mat3(c[79].xyz, c[80].xyz, c[81].xyz);
 }
 
-// Reproject the receiver, not its shadow. Reject newly visible surfaces and
-// clamp the old visibility to the current penumbra so moving casters don't trail.
-float stabilize(Surface s, float value, float native, vec2 bounds) {
+// Reproject the receiver, not its shadow. Reject newly visible surfaces and trust the old
+// visibility only as far as the noise of this frame explains the difference: leaves and
+// moving casters must not trail.
+float stabilize(Surface s, float value, float noise) {
     vec4 proj = screenProjection();
     vec2 ray = (vec2(s.pixel) + 0.5) * proj.xy + proj.zw;
     vec3 world = cameraBasis() * (vec3(ray, 1) * s.z) + (c[82].xyz - prev.eye.xyz);
@@ -120,7 +128,7 @@ float stabilize(Surface s, float value, float native, vec2 bounds) {
     if (any(lessThan(pos, vec2(0))) || any(greaterThanEqual(pos, vec2(size - 1)))) return value;
     vec3 normal = cameraBasis() * s.normal;
     ivec2 base = ivec2(pos);
-    float sum = 0.0, weight = 0.0, rasterSum = 0.0;
+    float sum = 0.0, weight = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 q = base + ivec2(i & 1, i >> 1);
         uvec2 last = prev.samples[indexAt(q, size)];
@@ -128,21 +136,15 @@ float stabilize(Surface s, float value, float native, vec2 bounds) {
         vec2 sampleZ = unpackHalf2x16(last.x);
         float dz = abs(sampleZ.x - view.z) / view.z;
         vec2 f = 1.0 - abs(vec2(q) - pos);
-        vec4 surface = unpackSnorm4x8(last.y);
+        vec3 surface = unpackSnorm4x8(last.y).xyz;
         float w = f.x * f.y * (1.0 - smoothstep(0.001, 0.004, dz))
-                  * smoothstep(0.85, 0.98, dot(normal, surface.xyz));
+                  * smoothstep(0.85, 0.98, dot(normal, surface));
         sum += w * sampleZ.y;
-        rasterSum += w * (surface.w * 0.5 + 0.5);
         weight += w;
     }
     if (weight <= 0.0) return value;
-    // A dropped draw can clear the entire current neighbourhood for one
-    // frame. Keep history there only if both the receiver and map stayed put.
-    float still = (1.0 - smoothstep(1.0, 2.0, length(pos - vec2(s.pixel))))
-                * (1.0 - smoothstep(0.02, 0.12, abs(native - rasterSum / weight)));
-    float margin = mix(0.08, 1.0, still);
-    float prior = clamp(sum / weight, bounds.x - margin, bounds.y + margin);
-    return mix(value, prior, 0.82 * smoothstep(0.0, 0.7, weight));
+    float prior = sum / weight, off = prior - value;
+    return mix(value, prior, min(0.82, noise * noise / max(off * off, 1e-6)) * smoothstep(0.0, 0.7, weight));
 }
 
 void commitHistory(ivec2 p) {
@@ -157,10 +159,10 @@ void commitHistory(ivec2 p) {
         return;
     }
     Surface s = surfaceAt(id);
-    vec2 light = unpackHalf2x16(data[id].x);
-    imageStore(mask, p, vec4(light.x));
-    prev.samples[id] = uvec2(packHalf2x16(vec2(s.z, light.x)),
-                             packSnorm4x8(vec4(cameraBasis() * s.normal, 2.0 * light.y - 1.0)));
+    float light = unpackHalf2x16(data[id].x).x;
+    imageStore(mask, p, vec4(light));
+    // The last byte only keeps an entry apart from an empty one.
+    prev.samples[id] = uvec2(packHalf2x16(vec2(s.z, light)), packSnorm4x8(vec4(cameraBasis() * s.normal, 1.0)));
 }
 void resolve(ivec2 p) {
     int id = indexAt(p, size);
@@ -170,10 +172,9 @@ void resolve(ivec2 p) {
     vec2 v = unpackHalf2x16(raw.x);
     float coverage = unpackSnorm4x8(raw.y).w;
     float confidence = abs(coverage);
-    vec2 bounds = vec2(v.x);
     vec2 pos = vec2(p) * 0.5 - 0.25;
     ivec2 base = ivec2(floor(pos));
-    float sum = 0.0, weight = 0.0;
+    float sum = 0.0, weight = 0.0, noise = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 q = base + ivec2(i & 1, i >> 1);
         if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, halfSize))) continue;
@@ -182,27 +183,30 @@ void resolve(ivec2 p) {
         vec2 n = unpackHalf2x16(tap.x);
         float similarity = affinity(center, blockSurface(q, tap.y)) * blockConfidence(tap.y);
         if (similarity == 0.0) continue;
-        float limit = mix(v.x, n.x, similarity);
-        bounds = vec2(min(bounds.x, limit), max(bounds.y, limit));
         vec2 f = 1.0 - abs(vec2(q) - pos);
         float w = similarity * f.x * f.y * smoothstep(0.15, 1.5, max(v.y, n.y));
         sum += n.x * w;
+        noise += blockNoise(tap.y) * w;
         weight += w;
     }
-    float visibility = weight > 0.0 ? mix(v.x, sum / weight, smoothstep(0.0, 0.5, weight)) : v.x;
+    // The pixel's own rays, blended with the filtered blocks where there are any.
+    vec2 light = vec2(v.x, sqrt(v.x * (1.0 - v.x) / float(rays)));
+    if (weight > 0.0) light = mix(light, vec2(sum, noise) / weight, smoothstep(0.0, 0.5, weight));
+    // Single rays repeat one pattern, so neighbours agree more than they should.
+    if (rays == 1) light.y *= 2.0;
+    float visibility = light.x;
     float native = imageLoad(mask, p).r;
     float result = mix(native, visibility, confidence);
     if (history == 2) {
         // Reprojected shadow must lose influence at the same boundary as
         // the current ray, including when the raster mask has not changed.
-        float prior = stabilize(center, result, native, mix(vec2(native), bounds, confidence));
-        result = mix(result, prior, confidence);
+        result = mix(result, stabilize(center, result, light.y), confidence);
     }
     // A missing caster must not let a neighbouring lit pixel erase the map.
     if (coverage < 0.0) result = min(result, max(native, v.x));
-    // Neighbouring resolves only read the normal in .y. Keep both light
-    // values in .x until the barrier protecting the previous frame's samples.
-    if (history != 0) data[id].x = packHalf2x16(vec2(result, native));
+    // Neighbouring resolves only read the normal in .y. Keep the result in .x
+    // until the barrier protecting the previous frame's samples.
+    if (history != 0) data[id].x = packHalf2x16(vec2(result, 0.0));
     else imageStore(mask, p, vec4(result));
 }
 void main() {
