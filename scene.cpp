@@ -550,8 +550,11 @@ bool initialize(const Device& d) {
         scene.triangleLimit=uint32_t(limit);
         // Night crowds exceed this near the camera. Tracing all of them cost 7% of the frame
         // rate and showed no difference, so the game's shadow map covers what is over.
-        constexpr uint32_t crowd[]={600'000,1'440'000,maxTriangles,0,300'000,660'000,maxTriangles,0};
-        for(uint32_t i=0;i<geometryCount;++i)scene.limits[i]=limit==maxTriangles?crowd[i]:uint32_t(limit);
+        // Up to 16 GB the same holds for all cascades: tracing the rest cost 2 to 3%.
+        const bool large=limit==maxTriangles;
+        const auto crowd=large?maxTriangles:std::min<uint64_t>(limit,sceneBudget(localHeap,shared)/512);
+        for(uint32_t i=0;i<geometryCount;++i)
+            scene.limits[i]=uint32_t(shared || (large && i%shadowCascades==2)?limit:crowd*desktop[i]/120);
         // The spacing of the surface grid follows from this limit, and with it the
         // picture. Keep it independent of how much memory the casters take.
         scene.gridCapacity=shared?84'000:uint32_t(std::min<uint64_t>(540'000,sceneBudget(localHeap,shared)/4267))&~15u;
