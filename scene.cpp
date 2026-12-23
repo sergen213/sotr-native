@@ -109,7 +109,7 @@ constexpr VkDeviceSize counterBytes=maxStrips*sizeof(uint32_t);
 struct Kept {
     uint32_t layer{}, solids{}, cutouts{};
     uint64_t frame{};
-    bool usable{}, incomplete{};
+    bool usable{}, incomplete{}, whole{}; // Whole: its structures hold every caster.
     std::vector<CapturedCutout> pending;
 };
 struct Strip {
@@ -300,7 +300,7 @@ bool allocate(const Device& d,const VkPhysicalDeviceMemoryProperties& memory,uin
         scene.cutoutBytes+=scene.streams[shadowCascades+i].capacity/4*2*triangleBytes;
     }
     const auto culledEnd=scene.culledOffset+scene.solidBytes+scene.cutoutBytes;
-    if(culledEnd-scene.streams[shadowCascades].offset>limits.maxStorageBufferRange)return false;
+    if(culledEnd>limits.maxStorageBufferRange)return false;
     scene.instanceOffset=alignUp(culledEnd,256);
     scene.materialOffset=alignUp(scene.instanceOffset+meshSlot*sizeof(VkAccelerationStructureInstanceKHR),256);
     VkDeviceSize end=scene.materialOffset+tableBytes;
@@ -582,6 +582,11 @@ void finishStrips(VkCommandBuffer cb,VkDeviceSize offset) {
     if(profileLevel())profileEffect(cb,"companion: strip tails");
 }
 
+// A held layer's solids are still in the slot of the frame that drew them.
+VkDeviceSize captureOffset(uint32_t stream,VkDeviceSize offset) {
+    const bool held=stream<receiverSlot && scene.reused>>stream&1;
+    return (held?(casterFrame()+1)%slots*scene.slotBytes:offset)+scene.streams[stream].offset;
+}
 void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=0,uint32_t meshTriangles=0,
                   const ShadowFrame* culling=nullptr) {
     if(!meshTriangles && scene.stripCount)finishStrips(cb,offset);
@@ -593,12 +598,11 @@ void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=
         const auto triangles=meshTriangles?meshTriangles:scene.streams[i].count;
         if(!triangles)continue;
         if(!meshTriangles)++instances;
-        // The structures of a held layer still contain its last capture.
-        if(!meshTriangles && scene.reused>>(i%shadowCascades)&1 && i!=receiverSlot)continue;
+        if(!meshTriangles && scene.kept.whole && scene.reused>>(i%shadowCascades)&1)continue;
         const auto& copy=scene.plan[i];
         const bool culled=culling && copy.reserved;
         const auto address=scene.address+(culled?scene.culledOffset+copy.target*stride
-                                               :offset+(meshTriangles?0:scene.streams[i].offset));
+                                               :meshTriangles?offset:captureOffset(i,offset));
         infos[count]=builds[count].describe(i,address,culled?copy.reserved:triangles,gridMaxVertex);
         ranges[count]=&builds[count].range;
         ++count;
@@ -609,11 +613,15 @@ void recordBuilds(VkCommandBuffer cb,VkDeviceSize offset,uint32_t gridMaxVertex=
             xfbWrite|VK_ACCESS_TRANSFER_WRITE_BIT|asWrite|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT|asRead|asWrite|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT);
     if(culling) {
-        cullCasters(cb,casterFrame(),*culling,{scene.buffer,offset,scene.slotBytes,scene.culledOffset,
+        cullCasters(cb,casterFrame(),*culling,{scene.buffer,0,slots*scene.slotBytes,scene.culledOffset,
             scene.solidBytes+scene.cutoutBytes,scene.materialOffset,tableBytes},scene.plan,scene.materials().drawCount);
         barrier(cb,computeStage,buildStage|computeStage,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
     }
     if(count)vkCmdBuildAccelerationStructuresKHR(cb,count,infos,ranges);
+    if(!meshTriangles) {
+        const auto far=scene.kept.layer;
+        scene.kept.whole=!culling || !(scene.plan[far].reserved || scene.plan[shadowCascades+far].reserved);
+    }
     if(profileLevel()) {
         profileEffect(cb,"companion: BLAS");
         profileCount(cb,Counter::BlasBuilds,count);
@@ -641,7 +649,7 @@ void waitForTransfers(VkCommandBuffer cb,bool materials) {
 }
 
 // Leave out what no visible surface can see towards the sun or a known lamp.
-// A held cascade outlives this frame's surfaces.
+// A held cascade is culled again for this frame's surfaces, unless its structures are whole.
 void planCasters(const Device& d,VkDeviceSize offset,uint64_t frame) {
     std::fill(std::begin(scene.plan),std::end(scene.plan),CulledStream{});
     scene.planned=scene.culled=false;
@@ -649,9 +657,10 @@ void planCasters(const Device& d,VkDeviceSize offset,uint64_t frame) {
     const auto base=offset+scene.streams[shadowCascades].offset;
     for(uint32_t i=0;i<meshSlot;++i) {
         const auto layer=i%shadowCascades;
-        if(layer==receiverSlot || scene.reused>>layer&1 || (scene.kept.usable && scene.kept.layer==layer))continue;
-        scene.plan[i]={scene.streams[i].count,uint32_t(scene.streams[i].offset/stride),
+        if(layer==receiverSlot || (scene.kept.whole && scene.reused>>layer&1))continue;
+        scene.plan[i]={scene.streams[i].count,uint32_t(captureOffset(i,offset)/stride),
                        i<shadowCascades?0:scene.materials().offsets[layer]};
+        scene.plan[i].held=scene.reused>>layer&1 || (scene.kept.usable && scene.kept.layer==layer);
     }
     // The receiver tiles cost the same for any scene. Small ones build faster than that.
     uint32_t triangles=0;
@@ -1104,6 +1113,7 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     if(active && !scene.reused) {
         kept.layer=last;
         kept.frame=frame;
+        kept.whole=false;
         kept.solids=scene.streams[last].count;
         kept.cutouts=scene.streams[shadowCascades+last].count;
         if((scene.history[last]&7)==5) {
@@ -1209,7 +1219,8 @@ bool buildReceivers(const Device& d,VkCommandBuffer cb,uint64_t frame,ShadowFram
     }
     light.materials=nullptr;
     light.tracedLayers=light.completeLayers=0;
-    if(scene.meshUnavailable)return false;
+    // The grid below would overwrite a held layer that this frame still reads.
+    if(scene.meshUnavailable || (scene.reused && !scene.kept.whole))return false;
     // A different worker's build may execute after this dispatch. Rebuild
     // there, but share the mesh across consecutive lights in the same CB.
     if(scene.meshCommand==cb && scene.meshDepth==depth.view &&

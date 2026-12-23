@@ -7,6 +7,7 @@ struct CulledStream {
     uint32_t count{}, first{}; // Triangles, and the first vec4 row in the capture.
     uint32_t primitive{}; // Where the stream starts in the material table.
     uint32_t reserved{}, target{}; // Set by planCulling. Zero keeps the capture.
+    bool held{}; // Drawn every other frame.
 };
 struct CullTarget {
     VkBuffer buffer{};
