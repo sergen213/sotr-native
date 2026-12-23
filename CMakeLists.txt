@@ -173,6 +173,13 @@ if(BUILD_TESTING)
     add_test(NAME handle_tracking COMMAND test_tracking)
     add_executable(test_upscaler tests/upscaler.cpp settings.cpp)
     add_test(NAME upscaler_settings COMMAND test_upscaler)
+    # Needs any Vulkan device, also one on the CPU. Skipped without one.
+    add_executable(test_culling tests/culling.cpp culling.cpp ${VOLK_DIR}/volk.c ${CMAKE_CURRENT_BINARY_DIR}/caster_cull.comp.h)
+    target_include_directories(test_culling PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
+    target_compile_definitions(test_culling PRIVATE VK_NO_PROTOTYPES)
+    target_link_libraries(test_culling PRIVATE ${CMAKE_DL_LIBS})
+    add_test(NAME caster_culling COMMAND test_culling)
+    set_tests_properties(caster_culling PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(SOTR_BUILD_INSTALLER)
