@@ -137,7 +137,7 @@ struct MenuData {
         {Generation, "FRAME GENERATION", "Generates an intermediate frame between rendered frames. Requires TAA and AMD FSR. Enabling this also turns on AMD FSR."},
         {AntiLag, "AMD ANTI-LAG 2", "Reduces input latency by pacing the CPU before the game reads input. Works with Frame Generation."},
         {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
-        {AdaptiveRays, "ADAPTIVE RAY TRACING", "Traces fewer rays where shadows were steady in the last frames, for a higher frame rate. Requires Ray-Traced Shadows."},
+        {AdaptiveRays, "ADAPTIVE RAY TRACING", "Skips shadow rays and smoothing that rarely change the picture, for a higher frame rate. Requires Ray-Traced Shadows."},
         {Diagnostics, "PERFORMANCE DIAGNOSTICS", "Writes GPU and CPU timings to ~/.local/state/sotr-native while you play. Slightly lowers the frame rate."}
     };
     char unavailable[80] = "Not available on the current graphics device or display configuration.";
