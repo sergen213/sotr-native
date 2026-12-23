@@ -14,6 +14,13 @@
 +#define __declspec(x)
  #include "ffx/api/include/ffx_api.h"
  #include "ffx/api/include/ffx_api_types.h"
+@@ -124,5 +124,5 @@
+     X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CmdBindPipeline)                        \
+     X(CmdBindDescriptorSets) X(CmdDispatch) X(CmdPipelineBarrier) X(CmdCopyBuffer) X(CmdCopyBufferToImage)             \
+-    X(CmdClearColorImage)
++    X(CmdClearColorImage) X(CmdFillBuffer)
+ struct Vk {
+ #define DECL(n) PFN_vk##n n = nullptr;
 @@ -180,5 +180,4 @@
      std::map<uint16_t, Pipe> pipes;   // by GEN_MODULES index, made on first use
      VkDescriptorPool pools[RING]{};
@@ -187,7 +194,23 @@
 +        sotr::barrier(cb, sotr::transferWrite, sotr::computeRead | sotr::computeWrite);
          c.initialised = true;
      }
-@@ -904,6 +894,7 @@
+@@ -865,4 +855,15 @@
+         say(false, "network (re)started: the %s preset", c.ultra ? "ultra performance" : "standard");
+     }
++    if (d.reset || restart) {
++        // The first pass after a reset still reads these: the last exposure is blended in, and a NaN there or in the
++        // history never leaves again. Fresh memory is not zero, for example after a GPU reset.
++        sotr::barrier(cb, sotr::computeWrite | sotr::transferWrite, sotr::transferWrite);
++        const VkClearColorValue zero{};
++        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        for (Image* im : {&c.recurrent, &c.history, &c.reprojected, &c.rcas_tmp, &c.autoexp, &c.spd_mip5})
++            if (im->image) c.vk.CmdClearColorImage(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
++        c.vk.CmdFillBuffer(cb, c.scratch.buffer, 0, VK_WHOLE_SIZE, 0);
++        sotr::barrier(cb, sotr::transferWrite, sotr::computeRead | sotr::computeWrite);
++    }
+     c.have_last = true, c.last_colour = colour, c.last_rw = rw, c.last_rh = rh, c.last_w = W, c.last_h = H;
+ 
+@@ -904,6 +905,7 @@
      b.image[RES_HISTORY] = c.history.view, b.image[RES_RECURRENT] = c.recurrent.view, b.image[RES_REPROJECTED] = c.reprojected.view;
      b.image[RES_AUTOEXP] = c.autoexp.view, b.image[RES_SPD_ATOMIC] = c.spd_atomic.view, b.image[RES_SPD_MIP5] = c.spd_mip5.view;
 +    b.color_layout = color.layout;
@@ -196,7 +219,7 @@
 +    b.image[RES_EXPOSURE] = c.exposure1.view;
      b.image[RES_MLSR_OUT] = d.enableSharpening ? c.rcas_tmp.view : output.view;
      b.image[RES_DEBUG_VIS] = c.debug_vis.view;
-@@ -934,7 +925,11 @@
+@@ -934,7 +936,11 @@
      pass_groups(preset.groups[0], GEN_MODULES[pre], W, H, tensors, g);
      ok = ok && run(r, pre, b, g);
 +    // A border pass zeroes the rim around what the network pass before it writes. It touches nothing that pass reads, and at
@@ -210,7 +233,7 @@
 +        ok = run(r, preset.model[place], b, g, full && place > 0 && m.post_tensor >= 0);
      }
      const uint16_t post = preset.postpass[postpass_key(cf, df)];
-@@ -977,13 +972,4 @@
+@@ -977,13 +983,4 @@
          ok = run(r, GEN_DEBUG, b, g);
      }
 -    {   // (the output, and anything else written, made visible to whatever the caller records next)
@@ -224,7 +247,7 @@
 -        if (e->layout != VK_IMAGE_LAYOUT_GENERAL) r.layout(e->image, VK_IMAGE_LAYOUT_GENERAL, e->layout);
      c.frames++;
      return ok ? FFX_API_RETURN_OK : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
-@@ -1029,11 +1015,6 @@
+@@ -1029,11 +1026,6 @@
              return FFX_API_RETURN_NO_PROVIDER;
          }
 -    // (AMD's DLL answers NO_PROVIDER for 4.1.2 on a device that cannot run it: traced on an iGPU without cooperative matrices)
@@ -238,7 +261,7 @@
 +    const int net = ((const LayerBackend*)be)->net;
      void* mem = memCb && memCb->alloc ? memCb->alloc(memCb->pUserData, sizeof(Context)) : ::operator new(sizeof(Context), std::nothrow);
      if (!mem) return FFX_API_RETURN_ERROR_MEMORY;
-@@ -1046,8 +1027,6 @@
+@@ -1046,8 +1038,6 @@
      DEVICE_FUNCS(LOAD)
  #undef LOAD
 -    // (the physical device's memory types: through the loader, which the process has, since the caller made a device)
@@ -249,26 +272,26 @@
 +    const auto gpdmp = vkGetPhysicalDeviceMemoryProperties;
      if (!loaded || !gpdmp) {
          say(true, "the device's functions are not all there");
-@@ -1069,5 +1048,4 @@
+@@ -1069,5 +1059,4 @@
      ok = ok && make_image(*c, c->history, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
      ok = ok && make_image(*c, c->reprojected, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
 -    ok = ok && make_image(*c, c->rcas_tmp, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
      ok = ok && make_image(*c, c->autoexp, VK_FORMAT_R32_SFLOAT, 2, 1);
      ok = ok && make_image(*c, c->exposure1, VK_FORMAT_R32G32_SFLOAT, 1, 1);
-@@ -1112,5 +1090,5 @@
+@@ -1112,5 +1101,5 @@
          return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
      }
 -    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, how.c_str(),
 +    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, c->net->amd_name,
          c->bucket->max_w, c->bucket->max_h);
      *context = (ffxContext)c;
-@@ -1126,4 +1104,5 @@
+@@ -1126,4 +1115,5 @@
  }
  
 +#ifndef SOTR_FULL_INT8
  ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) {
      if (!desc) return FFX_API_RETURN_ERROR_PARAMETER;
-@@ -1256,3 +1235,4 @@
+@@ -1256,3 +1246,4 @@
  }
  
 +#endif
