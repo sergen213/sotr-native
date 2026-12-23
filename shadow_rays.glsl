@@ -26,7 +26,8 @@ struct Pixel {
 };
 layout(binding = 9, std430) buffer Work {
     uvec4 rayArgs, pixelArgs; // Indirect dispatch, then the number of entries.
-    uint reserved[2];
+    uint reserved[4];
+    uvec4 overflowArgs; // Pixels without room in the lists are traced in place.
 };
 layout(binding = 10, std430) buffer Pixels { Pixel pixels[]; };
 layout(binding = 11, std430) buffer Rays { Ray list[]; };
@@ -34,6 +35,7 @@ layout(binding = 11, std430) buffer Rays { Ray list[]; };
 
 uint cascade;
 float mipFraction;
+float sheetContact(float t) { return smoothstep(0.5, 1.0, t) * (1.0 - smoothstep(175.0, 250.0, t)); }
 // Return distance and occlusion. Keep partial contacts separate so a
 // fading camera sheet cannot hide a solid caster farther along the ray.
 vec2 blocker(vec3 origin, vec3 direction) {
@@ -48,15 +50,17 @@ vec2 blocker(vec3 origin, vec3 direction) {
 #endif
     // ShadowLib's directional ray is unbounded. The cascade selects casters,
     // not ray length: tilted rays reach the clamped depth plane later than the centre ray.
-    rayQueryInitializeEXT(ray, casters, gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                          instances, origin, 0.0, direction, 1e32);
+    // Rays is never zero. RADV 26.3 builds a 3% slower traversal loop, with the same result,
+    // when it knows that non-opaque hits are never culled.
+    const uint flags = rays > 0 ? gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsCullNoOpaqueEXT;
+    rayQueryInitializeEXT(ray, casters, flags, instances, origin, 0.0, direction, 1e32);
     while (rayQueryProceedEXT(ray)) {
         uint geom = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false);
         if (geom == 3u) {
             // A camera depth sheet has no off-screen continuation. It can
             // establish a contact, not a distant wall or its own silhouette.
             float t = rayQueryGetIntersectionTEXT(ray, false);
-            float w = smoothstep(0.5, 1.0, t) * (1.0 - smoothstep(175.0, 250.0, t));
+            float w = sheetContact(t);
             if (w == 1.0) rayQueryConfirmIntersectionEXT(ray);
             else if (w > contact.y) contact = vec2(t, w);
         }

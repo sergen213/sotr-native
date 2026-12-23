@@ -1,0 +1,157 @@
+#version 460
+// Finish the pixels that need more than shadow_trace.comp's first ray: at the edge of a shadow
+// and where two projections overlap. With lists this pass only plans the rays. Without, or for
+// what the lists had no room for, it traces them in place.
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "shadow_samples.glsl"
+#include "shadow_rays.glsl"
+#include "shadow_receiver.glsl"
+
+#ifdef LISTS
+// The seed decorrelates every ray but the shared first pattern.
+uint emit(int count, uint seed) {
+    if ((layers & (1u << cascade)) == 0u) return ~0u;
+    uint first = atomicAdd(rayArgs.w, uint(count));
+    atomicMax(rayArgs.x, (first + uint(count) + 63u) / 64u);
+    for (int i = 0; i < count; ++i) {
+        list[first + uint(i)] = Ray(origin, mipFraction, discRay(), 0u);
+        if (i == 0) noise ^= seed;
+    }
+    return first;
+}
+#else
+// Adjacent projections must use the same rays, material checks and fallbacks.
+vec2 resolveDisc(vec2 first, int extra, uint seed, inout bool uncertain) {
+    float hits = first.y;
+    float distanceSum = first.x * first.y;
+    noise ^= seed;
+    for (int i = 0; i < extra; ++i) {
+        vec2 tap = traceDisc();
+        distanceSum += tap.x * tap.y;
+        hits += tap.y;
+    }
+    float visibility = 1.0 - hits / float(1 + extra);
+    bool missing = (completeLayers() & (1u << cascade)) == 0u;
+#ifdef CUTOUTS
+    missing = missing || unknownMask;
+    unknownMask = false;
+#endif
+    // Only a complete capture can distinguish open sky from a missing caster.
+    if (missing) visibility = min(visibility, native);
+    uncertain = uncertain || missing;
+    return vec2(visibility, min(32.0, solarRadius * distanceSum / (max(hits, 1.0) * footprint)));
+}
+#endif
+
+shared uint neighbourhood[64], tile;
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = imageSize(mask), lane = ivec2(gl_LocalInvocationID.xy);
+    const int dst = indexAt(pixel, size);
+    const uint own = any(greaterThanEqual(pixel, size)) ? ~0u : firstHit(dst);
+    const uint light = own == ~0u ? 0u : data[dst].x;
+    const float t = uintBitsToFloat(own & 0x7fffffffu);
+    if (gl_LocalInvocationIndex == 0u) tile = 0u;
+    neighbourhood[gl_LocalInvocationIndex] = own;
+    barrier();
+    if (own != ~0u) atomicOr(tile, (t > 0.0 ? 1u : 2u) | (light & (overlapping | partialHit)));
+    barrier();
+    // Most tiles are lit or shadowed as a whole.
+    if (tile <= 2u && (tile != 1u || adaptive != 0u || rays == 1)) return;
+    if (own == ~0u || (light & listed) != 0u) return;
+    int extra = 0;
+    if (rays > 1) {
+        // Refine mixed visibility and blocker discontinuities, not flat umbrae.
+        const vec2 pitch = abs(c[17].xy * c[42].zw) * (adaptive == 0u ? linearDepth(pixel) : 0.0);
+        for (int y = max(0, lane.y - 1); y <= min(7, lane.y + 1); ++y)
+            for (int x = max(0, lane.x - 1); x <= min(7, lane.x + 1); ++x) {
+                const uint other = neighbourhood[y * 8 + x];
+                if (other == ~0u) continue;
+                const float s = uintBitsToFloat(other & 0x7fffffffu);
+                if ((t > 0.0) != (s > 0.0)) extra = 2;
+                // Extra rays inside full shadow only refine its blur radius. The distance of
+                // the first accepted hit also depends on how the acceleration structure was built.
+                else if (adaptive == 0u && abs(s - t) * solarRadius > max(pitch.x, pitch.y)) extra = max(extra, 1);
+            }
+    }
+    if (extra == 0 && (light & overlapping) == 0u) {
+        if ((light & partialHit) != 0u) data[dst].x = light & ~partialHit;
+        return;
+    }
+    receive(pixel);
+    const vec2 hit = vec2(t, (light & partialHit) != 0u ? sheetContact(t) : float(t > 0.0));
+#ifdef CUTOUTS
+    unknownMask = own >> 31 != 0u;
+#endif
+    if ((layers & (1u << cascade)) != 0u) discRay(); // Leave the sequence where the first ray did.
+    const uint seed = uint(dst) * 1664525u;
+#ifdef LISTS
+    const bool overlap = coverage < 1.0 && (layers >> (cascade + 1u)) != 0u;
+    // Reserve the worst case first. A full list falls back to tracing in place.
+    uint most = uint(extra + (overlap ? 2 * (1 + extra) : 0));
+    uint used = 0u;
+    bool fits = atomicAdd(reserved[0], 1u) < uint(pixels.length());
+    fits = atomicAdd(reserved[1], most) + most <= uint(list.length()) && fits;
+    if (fits) {
+        Pixel p;
+        p.id = uint(dst);
+        p.info = uint(extra) | cascade << 8;
+#ifdef CUTOUTS
+        if (unknownMask) p.info |= 4u;
+#endif
+        p.normal = packSnorm4x8(vec4(normal, 0.0));
+        p.footprint = footprint;
+        p.confidence = confidence;
+        p.coverage = coverage;
+        p.hit[0] = hit.x;
+        p.hit[1] = hit.y;
+        noise ^= seed;
+        p.first[0] = ~0u;
+        if (extra > 0) {
+            p.first[0] = emit(extra, 0u);
+            used += uint(extra);
+        }
+        int count = 1;
+        while (count < 3 && coverage < 1.0 && (layers >> (cascade + 1u)) != 0u) {
+            float outer = (1.0 - coverage) * projectSun(int(cascade) + 1);
+            if (!(outer > 0.0)) break;
+            noise = uint(indexAt(pixel & 3, imageSize(mask))) * 1664525u + 1013904223u;
+            p.outer[count - 1] = outer;
+            p.info |= cascade << (8 + 2 * count);
+            p.first[count] = emit(1 + extra, seed);
+            used += uint(1 + extra);
+            coverage += outer;
+            ++count;
+        }
+        p.info |= uint(count) << 4;
+        uint slot = atomicAdd(pixelArgs.w, 1u);
+        atomicMax(pixelArgs.x, slot / 64u + 1u);
+        pixels[slot] = p;
+        atomicAdd(reserved[1], used - most);
+        data[dst].x |= listed; // Until the gather pass overwrites it.
+        return;
+    }
+    atomicAdd(reserved[0], ~0u);
+    atomicAdd(reserved[1], -most);
+    atomicMax(overflowArgs.x, gl_NumWorkGroups.x);
+#else
+    bool uncertain = false;
+    vec2 result = resolveDisc(hit, extra, seed, uncertain);
+    // Fading both projections to the map draws a moving box even when
+    // their rays agree. Only uncovered weight belongs to the native map.
+    while (coverage < 1.0 && (layers >> (cascade + 1u)) != 0u) {
+        float outer = (1.0 - coverage) * projectSun(int(cascade) + 1);
+        if (!(outer > 0.0)) break;
+        noise = uint(indexAt(pixel & 3, imageSize(mask))) * 1664525u + 1013904223u;
+        vec2 first = traceDisc();
+        coverage += outer;
+        result = mix(result, resolveDisc(first, extra, seed, uncertain), outer / coverage);
+    }
+    // Carry an uncertain miss through both spatial and history filtering.
+    confidence *= uncertain ? -coverage : coverage;
+    data[dst] = uvec2(packHalf2x16(result), packSnorm4x8(vec4(normal, confidence)));
+#endif
+}

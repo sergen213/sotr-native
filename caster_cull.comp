@@ -41,7 +41,7 @@ layout(push_constant) uniform Pass {
 const uint far = 0xffffffffu;
 const float solarRadius = radians(0.69813168);
 
-// The sun projections of shadow_trace.comp. Keep both in step.
+// The sun projections of shadow_receiver.glsl. Keep both in step.
 struct Projection { mat3 basis; vec3 offset, toSun; vec2 spread; };
 bool project(int layer, int last, out Projection p) {
     if ((layers >> layer & 1u) == 0u || layer > last) return false;
