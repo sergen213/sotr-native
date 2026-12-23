@@ -81,8 +81,3 @@ Rules that keep it exact:
 - Captures below 400,000 triangles are not culled. The test would cost more than it saves.
 
 `SOTR_SHADOW_CULL=0` turns it off.
-
-## Probe
-
-`SOTR_VISIBILITY=<folder>` records queries, timestamps, placements and depth for every draw. It slows the game and is
-meant for measurements only.
