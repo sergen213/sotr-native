@@ -46,7 +46,7 @@ struct ProfileFrame {
     bool generated;
 };
 // Follow the setting and close the frame. Called once per present, after the queue operation.
-void profileFrame(const Device&, VkQueue, const ProfileFrame&);
+void profileFrame(const Device&, const ProfileFrame&);
 void destroyProfile();
 
 void addStall(Stall, std::chrono::steady_clock::duration);

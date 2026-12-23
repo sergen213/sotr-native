@@ -1,4 +1,5 @@
 #include "casters.hpp"
+#include "completion.hpp"
 #include "cortao.hpp"
 #include "disk.hpp"
 #include "engine.hpp"
@@ -151,9 +152,9 @@ bool ready{}, displayed{};
 // the upscaled image reaches the screen. replaced holds for one frame, from TAA to TAA.
 std::atomic<bool> proven{}, replaced{};
 // UnregisterResourcesVK retires D's views when recording D+3. FSR 4 + FG
-// imports two views per dispatch into seven slots; keep the same three fences.
+// imports two views per dispatch into seven slots; keep the same three frames.
 // Advance only after a real SDK dispatch, not on skipped/menu presents.
-std::array<VkFence,3> fences{};
+std::array<uint64_t,3> retirements{};
 unsigned slot{};
 void updateOptions() {
     rt=selected(SunShadows);
@@ -210,10 +211,7 @@ bool getCamera(const VkDescriptorBufferInfo& info,VkExtent2D size,Camera& camera
 void resetTemporal() {
     drainPresentation();
     vkDeviceWaitIdle(gpu.device);
-    for(auto& fence:fences){
-        if(fence)vkDestroyFence(gpu.device,fence,nullptr);
-        fence={};
-    }
+    retirements={};
     slot=0;
     destroyPresentation();
     destroyTemporal();
@@ -281,7 +279,7 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     const unsigned mode=fsr.load();
     f.outputSize=surface.imageExtent;
     if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return false;
-    if(fences[slot] && vkWaitForFences(gpu.device,1,&fences[slot],VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return false;
+    if(waitFrame(retirements[slot])!=VK_SUCCESS)return false;
     f.upscaler=mode;
     // Caster draws for this frame may already be recorded against the live scene.
     if(!same(inputSize,f.color.size) || inputUpscaler!=mode){
@@ -1213,22 +1211,16 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     presenter=std::this_thread::get_id();
     auto result=present(gpu,q,family,*info,surface,displayed && fg?output:Output{},surfaceMinImages,fg);
     ++serial; // A skipped TAA pass must invalidate history on the next dispatch.
-    if(output.upscaled.image && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)){
-        auto& retirement=fences[slot];
-        slot=(slot+1)%fences.size();
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkResult status=retirement ? vkResetFences(gpu.device,1,&retirement)
-                                   : vkCreateFence(gpu.device,&fi,nullptr,&retirement);
-        if(status==VK_SUCCESS)status=presentationSubmit(q,0,nullptr,retirement);
-        if(status!=VK_SUCCESS){
-            // No submission will signal this fence. Never wait for it on the next TAA pass.
-            if(retirement)vkDestroyFence(gpu.device,retirement,nullptr);
-            retirement={};
-            if(info->pResults)*info->pResults=status;
-            result=status;
-        }
+    if(const auto status=finishFrame(q);status!=VK_SUCCESS){
+        if(info->pResults)*info->pResults=status;
+        result=status;
     }
-    profileFrame(gpu,q,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,displayed && output.generated.image});
+    const auto frame=endFrame();
+    if(output.upscaled.image && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)){
+        retirements[slot]=frame;
+        slot=(slot+1)%retirements.size();
+    }
+    profileFrame(gpu,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,displayed && output.generated.image});
     output={};ready=displayed=false;
     outputConsumed.notify_one();
     return result;
@@ -1246,6 +1238,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         keepDiskAwake(false);
         removeMenu();
         forgetPresentationDevice(d);
+        closeCompletion();
         gpu.device={};
         std::lock_guard lock(resources.mutex);
         resources.queues.clear();
@@ -1434,6 +1427,14 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         core.shaderStorageImageExtendedFormats=VK_TRUE;
         config=requested;
     }
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+    bool timelineAvailable=enabled("SOTR_TIMELINE") && props.apiVersion>=VK_API_VERSION_1_2;
+    if(timelineAvailable){
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&timeline};
+        vkGetPhysicalDeviceFeatures2(ph,&query);
+        timelineAvailable=v12 ? v12->timelineSemaphore :
+            enableFeature(config,timeline,&VkPhysicalDeviceTimelineSemaphoreFeatures::timelineSemaphore);
+    }
     antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
     config.ppEnabledExtensionNames=names.data();
     config.enabledExtensionCount=names.size();
@@ -1443,6 +1444,8 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         gpu.setLoaderData=data?data->u.pfnSetDeviceLoaderData:nullptr;
         vkGetDeviceProcAddr=nextDevice;
         volkLoadDevice(*out);
+        openCompletion(*out,timelineAvailable);
+        std::fprintf(stderr,"[SOTR] Frame completion: %s\n",timelineAvailable ? "timeline semaphore" : "fences");
     }
     return r;
 }

@@ -1,4 +1,4 @@
-#include "render.hpp"
+#include "completion.hpp"
 #include "cadence.hpp"
 #include "profile.hpp"
 #include "present.comp.h"
@@ -80,7 +80,7 @@ struct Presentation {
     VkSwapchainKHR chain{};
     VkCommandPool pool{};
     struct Slot {
-        VkFence copied{};
+        uint64_t copied{}; // Timeline point.
         VkSemaphore acquired{};
     };
     std::array<Slot, 2> slots{};
@@ -270,12 +270,8 @@ VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family, b
     result = vkCreateCommandPool(d.device, &pool, nullptr, &state.pool);
     if (result != VK_SUCCESS) return result;
     VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     for (auto &slot : state.slots) {
         result = vkCreateSemaphore(d.device, &sem, nullptr, &slot.acquired);
-        if (result != VK_SUCCESS) return result;
-        result = vkCreateFence(d.device, &fence, nullptr, &slot.copied);
         if (result != VK_SUCCESS) return result;
     }
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -320,7 +316,7 @@ struct Pending {
     VkQueue queue{};
     VkSwapchainKHR chain{};
     VkSemaphore middle{}, ready{};
-    VkFence copied{};
+    uint64_t copied{};
     uint32_t extra{}, index{}, gameLimit{};
     VkResult result{};
     bool busy{}, generatedSent{};
@@ -354,7 +350,7 @@ void presentReal(std::stop_token stop) {
     std::unique_lock lock(wsi);
     while (changed.wait(lock, stop, [] { return pending.busy; })) {
         lock.unlock();
-        VkResult result = vkWaitForFences(pending.device, 1, &pending.copied, VK_TRUE, UINT64_MAX);
+        VkResult result = waitPoint(pending.copied);
         if (result == VK_SUCCESS) {
             auto show = [](VkSemaphore wait, uint32_t index, Clock::time_point &presented) {
                 VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -527,6 +523,7 @@ template <auto &call, typename Handle> VkResult waitIdle(Handle handle) {
 // Feral submits the next scene in one independent batch, often *before*
 // the worker presents the preceding midpoint. Submitting it intact puts
 // both flips (including overlay draws) behind another full frame of work.
+// It belongs to the next frame, whose final submit covers it on the timeline.
 VkResult interleave(std::unique_lock<std::mutex> &lock, VkQueue queue, const VkSubmitInfo &scene, VkFence fence) {
     auto &profile = state.profile;
     const auto frame = state.deferred;
@@ -643,7 +640,12 @@ void forgetPresentationDevice(VkDevice device) {
     if (tail.failed == device) tail.failed = VK_NULL_HANDLE;
 }
 
-VkResult presentationSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+VkResult finishFrame(VkQueue queue) {
+    // Checked first: with a pair pending, the queue can be closed until its real flip.
+    return frameCovered() ? VK_SUCCESS : queueCall<submitFramePoint>(queue);
+}
+
+static VkResult presentationSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
     if (profileLevel() && count) profileSubmit(count, submits);
     StallTimer timer(Stall::Submit);
     // Keep semaphore scopes, extension chains and all non-scene batches intact.
@@ -656,8 +658,11 @@ VkResult presentationSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *s
             if (pending.busy && pending.queue == queue && !tail.fence) return interleave(lock, queue, *submits, fence);
         }
     }
-    return queueCall<vkQueueSubmit>(queue, count, submits, fence);
+    // The game's last submit of a frame signals the semaphore for its present.
+    if (count == 1 && submits->signalSemaphoreCount) return queueCall<submitPoint>(queue, submits, fence);
+    return queueCall<submitPlain>(queue, count, submits, fence);
 }
+
 
 PFN_vkVoidFunction presentationProc(const char *n) {
 #define HOOK(name, fn)                                                                                                 \
@@ -821,7 +826,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     // either inline or on the worker joined above. FIFO queues it without a host wait.
     VkResult result;
     if (!paced) {
-        result = vkWaitForFences(d.device, 1, &slot.copied, VK_TRUE, UINT64_MAX);
+        result = waitPoint(slot.copied);
         if (result != VK_SUCCESS) return fail("retiring copy slot", result);
     }
     const uint32_t count = info.waitSemaphoreCount;
@@ -847,8 +852,6 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         }
         return fail("acquiring generated image", acquire);
     }
-    result = vkResetFences(d.device, 1, &slot.copied);
-    if (result != VK_SUCCESS) return fail("resetting copy fence", result);
     // The game waits are consumed once. Each present waits on its own image's semaphore, which
     // cannot be signalled again until that image has been reacquired and its acquire wait executed.
     VkSemaphore signals[]{state.ready[extra], state.ready[info.pImageIndices[0]]};
@@ -860,8 +863,9 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     submit.pCommandBuffers = &state.copies[extra];
     submit.signalSemaphoreCount = 2;
     submit.pSignalSemaphores = signals;
-    result = vkQueueSubmit(queue, 1, &submit, slot.copied);
+    result = queueCall<submitPoint>(queue, &submit, VkFence{});
     if (result != VK_SUCCESS) return fail("submitting generated copy", result);
+    slot.copied = lastPoint();
     state.slot = (state.slot + 1) % state.slots.size();
 
     if (state.gap >= 3) std::fprintf(stderr, "[sotr] FG resumed after %u frames (%s)\n", state.gap, state.reason);
@@ -903,7 +907,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     generated.pImageIndices = &extra;
     Clock::time_point generatedAt;
     if (paced) {
-        result = vkWaitForFences(d.device, 1, &slot.copied, VK_TRUE, UINT64_MAX);
+        result = waitPoint(slot.copied);
         if (result != VK_SUCCESS) return fail("waiting for generated copy", result);
         beginPair(state.cadence);
     }
@@ -949,7 +953,6 @@ void destroyPresentation() {
             vkDestroySemaphore(d, s, nullptr);
         for (const auto &slot : state.slots) {
             vkDestroySemaphore(d, slot.acquired, nullptr);
-            vkDestroyFence(d, slot.copied, nullptr);
         }
         vkDestroyPipeline(d, state.pipeline, nullptr);
         vkDestroyPipelineLayout(d, state.layout, nullptr);
