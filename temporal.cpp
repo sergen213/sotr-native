@@ -2,6 +2,7 @@
 #include "fsr4.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "prepare.comp.h"
 #include "prepare_direct.comp.h"
 #include <bit>
@@ -23,9 +24,8 @@ namespace sotr {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-constexpr auto effectStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-constexpr auto effectAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                              VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+// The upscalers and frame generation also clear and copy.
+constexpr Use effectWrite = computeWrite | transferWrite, effectUse = effectWrite | computeRead | transferRead;
 
 struct Failure {
     const char* operation;
@@ -273,26 +273,18 @@ struct Temporal {
         const bool direct = frame.directColor && (source.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                                                   source.layout == VK_IMAGE_LAYOUT_GENERAL);
         if (!pipelines[direct]) createPreparePipeline(direct);
-        VkImageMemoryBarrier initial[8]{};
+        VkImageMemoryBarrier2 initial[8];
         uint32_t count = 0;
         for (auto* t : textures) {
             auto& img = t->image;
             if (!img.image || img.layout == VK_IMAGE_LAYOUT_GENERAL) continue;
-            auto& barrier = initial[count++];
-            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            barrier.dstAccessMask = effectAccess;
-            barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            barrier.newLayout = img.layout = VK_IMAGE_LAYOUT_GENERAL;
-            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.image = img.image;
-            barrier.subresourceRange = colorRange;
+            img.layout = VK_IMAGE_LAYOUT_GENERAL;
+            initial[count++] = imageBarrier(img.image, VK_IMAGE_LAYOUT_UNDEFINED, img.layout, untouched, effectUse);
         }
         // The game already made the TAA inputs visible to compute. Only our history and the
         // previous frame's compute/transfer consumers need to finish before we reuse the images.
-        VkMemoryBarrier reuse{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        reuse.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        reuse.dstAccessMask = effectAccess;
-        vkCmdPipelineBarrier(cmd, effectStages, effectStages, 0, 1, &reuse, 0, nullptr, count, initial);
+        const auto reuse = memoryBarrier(effectWrite, effectUse);
+        barrier(cmd, {&reuse, 1}, {initial, count});
 
         const auto set = sets[nextSet];
         const Image* images[]{&frame.velocity, &motion.image, &frame.depth, &depth.image, &source, &color.image};

@@ -4,6 +4,7 @@
 #include "menu.hpp"
 #include "sun_mask.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "tracking.hpp"
 #include <atomic>
 #include <algorithm>
@@ -306,7 +307,7 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
             target.image=lookup(resources.targets,cmd.framebuffer).image;
             target.layout=lookup(resources.layouts,cmd.pass);
             target.size=lookup(resources.images,target.image).size;
-            if(target.layout==VK_IMAGE_LAYOUT_UNDEFINED)return false;
+            if(target.layout!=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)return false;
         }else{
             auto it=resources.sets.find(cmd.computeSet.set);
             if(!it)return false;
@@ -316,35 +317,29 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
     }
     std::lock_guard guard(effects);
     if(!ready || !target.image || !same(target.size,output.upscaled.size))return false;
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-    barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-    barrier.oldLayout=target.layout;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.image=target.image;
-    barrier.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT; barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-    VkImageMemoryBarrier barriers[]{barrier,barrier};
-    barriers[1].image=output.upscaled.image;
-    barriers[1].oldLayout=VK_IMAGE_LAYOUT_GENERAL;
-    barriers[1].newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barriers[1].dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,2,barriers);
+    // Stand in for the game's own pass: its barriers wait for, and then read
+    // from, a compute shader or a render target, never a copy.
+    const Use owner=native?colorTarget:computeRead|computeWrite;
+    const VkImageMemoryBarrier2 before[]{
+        imageBarrier(target.image,target.layout,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,owner,transferWrite),
+        imageBarrier(output.upscaled.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,computeWrite,transferRead)};
+    barrier(cb,{},before);
     const VkImageSubresourceLayers level{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
     if(native){
         VkImageBlit blit{};
         blit.srcSubresource=blit.dstSubresource=level;
         blit.srcOffsets[1]=blit.dstOffsets[1]={int(target.size.width),int(target.size.height),1};
-        vkCmdBlitImage(cb,output.upscaled.image,barriers[1].newLayout,target.image,barriers[0].newLayout,1,&blit,VK_FILTER_NEAREST);
+        vkCmdBlitImage(cb,output.upscaled.image,before[1].newLayout,target.image,before[0].newLayout,1,&blit,VK_FILTER_NEAREST);
     }else{
         VkImageCopy copy{};
         copy.srcSubresource=copy.dstSubresource=level;
         copy.extent={target.size.width,target.size.height,1};
-        vkCmdCopyImage(cb,output.upscaled.image,barriers[1].newLayout,target.image,barriers[0].newLayout,1,&copy);
+        vkCmdCopyImage(cb,output.upscaled.image,before[1].newLayout,target.image,before[0].newLayout,1,&copy);
     }
-    for(auto& b:barriers){
-        std::swap(b.oldLayout,b.newLayout);
-        b.srcAccessMask=b.dstAccessMask;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
-    }
-    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,2,barriers);
+    const VkImageMemoryBarrier2 after[]{
+        imageBarrier(target.image,before[0].newLayout,target.layout,transferWrite,owner),
+        imageBarrier(output.upscaled.image,before[1].newLayout,VK_IMAGE_LAYOUT_GENERAL,transferRead,computeRead|computeWrite)};
+    barrier(cb,{},after);
     if(profileLevel())profileEffect(cb,"companion: upscaled output copy");
     ready=false;displayed=true;proven=true;
     if(++scaled==1 || scaled%600==0)std::fprintf(stderr,"[SOTR] FSR outputs %lu\n",scaled);
@@ -1355,6 +1350,10 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&address};
     VkPhysicalDeviceAntiLagFeaturesAMD lag{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,&address};
     if(enabled("SOTR_ANTILAG") && add(VK_AMD_ANTI_LAG_EXTENSION_NAME))features.pNext=&lag;
+    // Core since the version FSR 4 asks for.
+    const bool sync2Known=wantFsr4 || advertised(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,features.pNext};
+    if(sync2Known)features.pNext=&sync2;
     vkGetPhysicalDeviceFeatures2(ph,&features);
     auto config=*i;
     const auto* base=requestedFeature<VkPhysicalDeviceFeatures2>(*i,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
@@ -1432,6 +1431,8 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         config=requested;
     }
     antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
+    const bool preciseBarriers=enabled("SOTR_SYNC2") && sync2Known && (wantFsr4 || add(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) &&
+        (v13 ? v13->synchronization2 : enableFeature(config,sync2,&VkPhysicalDeviceSynchronization2Features::synchronization2));
     config.ppEnabledExtensionNames=names.data();
     config.enabledExtensionCount=names.size();
     auto r=create(ph,&config,a,out);
@@ -1440,6 +1441,7 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         gpu.setLoaderData=data?data->u.pfnSetDeviceLoaderData:nullptr;
         vkGetDeviceProcAddr=nextDevice;
         volkLoadDevice(*out);
+        pipelineBarrier2=!preciseBarriers?nullptr:vkCmdPipelineBarrier2KHR?vkCmdPipelineBarrier2KHR:vkCmdPipelineBarrier2;
     }
     return r;
 }

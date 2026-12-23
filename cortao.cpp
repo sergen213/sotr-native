@@ -1,5 +1,6 @@
 #include "cortao.hpp"
 #include "profile.hpp"
+#include "sync.hpp"
 #include "cortao_prepass.comp.h"
 #include "cortao_main.comp.h"
 #include "cortao_table.h"
@@ -176,11 +177,8 @@ bool cortao(const Device& gpu, VkCommandBuffer cmd, const Image& depth, const Im
     vkCmdPushConstants(cmd, ao.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(frame), &frame);
     // Same queue, including reuse across frames. The game's own mask barrier
     // orders the last pass against the lighting pass that consumes it.
-    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    barrier.srcAccessMask = barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     for (VkPipeline pass : ao.passes) {
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        barrier(cmd, computeWrite, computeRead | computeWrite);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass);
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
         if (profileLevel()) profileEffect(cmd, pass == ao.passes[0] ? "companion: CORTAO depth chain" : "companion: CORTAO");
