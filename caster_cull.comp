@@ -252,6 +252,7 @@ vec3 corner[3];
 vec3 slope; // Height over the tile plane: x * slope.x + y * slope.y + slope.z.
 float top;
 vec2 widen; // For casters higher than the tiles know the cone.
+vec2 aside; // Along the border, for casters outside of it.
 bool overlaps(vec2 lo, vec2 hi, float height) {
     vec2 center = (lo + hi) * 0.5, extent = (hi - lo) * 0.5 + widen + 0.02;
     if (any(lessThan(max(max(corner[0].xy, corner[1].xy), corner[2].xy), center - extent)) ||
@@ -273,8 +274,12 @@ bool above(ivec2 at, int base, int width, float size, vec2 cost) {
     if (height > top + 2e-6) return false;
     // Beyond the map the cone keeps widening from its last tile.
     vec2 beyond = (top - height) / cost + 1.0;
-    vec2 lo = vec2(at) * size - mix(vec2(0), beyond, equal(at, ivec2(0)));
-    vec2 hi = vec2(at + 1) * size + mix(vec2(0), beyond, equal(at, ivec2(width - 1)));
+    bvec2 first = equal(at, ivec2(0)), final = equal(at, ivec2(width - 1));
+    vec2 lo = vec2(at) * size - mix(vec2(0), beyond, first), hi = vec2(at + 1) * size + mix(vec2(0), beyond, final);
+    // A cone that leaves the map at an angle reaches past the tiles next to it.
+    vec2 along = mix(vec2(0), aside, bvec2(first.y || final.y, first.x || final.x));
+    lo -= along;
+    hi += along;
     return overlaps(lo, hi, height);
 }
 bool anyTile(ivec2 from, ivec2 to, vec2 cost) {
@@ -297,18 +302,24 @@ bool reachable(vec3 a, vec3 b, vec3 d) {
     corner[2] = vec3((d.xy * 0.5 + 0.5) * float(side), lightZ * d.z + 2.0);
     top = max(max(corner[0].z, corner[1].z), corner[2].z);
     // The map knows the cone up to this height above the lowest receiver there can be.
-    float known = float(spreads * reach - 1) * min(cost.x, cost.y) + (lightZ > 0.0 ? 2.0 : 1.0);
+    float lowest = lightZ > 0.0 ? 2.0 : 1.0, known = float(spreads * reach - 1) * min(cost.x, cost.y) + lowest;
     vec3 u = corner[1] - corner[0], v = corner[2] - corner[0];
     float area = u.x * v.y - u.y * v.x;
     slope = vec3(0, 0, top);
     widen = max(top - known, 0.0) / cost;
-    top = min(top, known);
+    // In a deep and narrow projection, receivers themselves can lie above that.
+    top = min(top, max(known, lowest + 1.0));
     if (abs(area) > 1e-3 * max(dot(u.xy, u.xy), dot(v.xy, v.xy))) {
         slope.xy = vec2(u.z * v.y - v.z * u.y, v.z * u.x - u.z * v.x) / area;
         slope.z = corner[0].z - dot(slope.xy, corner[0].xy);
     }
     vec2 lo = min(min(corner[0].xy, corner[1].xy), corner[2].xy) - widen - 0.02;
     vec2 hi = max(max(corner[0].xy, corner[1].xy), corner[2].xy) + widen + 0.02;
+    // The way outside spends height that the way along the border can use as well.
+    vec2 outside = max(max(-lo, hi - float(side)), 0.0);
+    aside = min(outside.yx * cost.yx, vec2(max(top - lowest, 0.0))) / cost;
+    lo -= aside;
+    hi += aside;
     ivec2 from = ivec2(clamp(floor(lo), 0.0, float(side - 1))), to = ivec2(clamp(floor(hi), 0.0, float(side - 1)));
     if (all(lessThan(to - from, ivec2(block)))) return anyTile(from, to, cost);
     for (int y = from.y / block; y <= to.y / block; ++y)
