@@ -21,7 +21,7 @@ namespace sotr {
 std::atomic<unsigned> profiling{}, abVariant{};
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t maxMarks = 1024, maxStatistics = 128, maxPending = 12;
+constexpr uint32_t maxMarks = 1024, maxStatistics = 128;
 constexpr unsigned settleFrames = 6; // Recorded or in flight while the variant changed.
 constexpr const char* counterNames[] = {
     "command_buffers", "submits", "render_passes", "draws", "indirect_draws", "instances", "triangles", "dispatches",
@@ -64,7 +64,7 @@ struct Recording {
 struct Frame {
     std::vector<std::unique_ptr<Recording>> recordings;
     std::vector<uint32_t> submits; // First recording of each submission.
-    VkFence fence{};
+    uint64_t value{}; // Completion that covers every submission in it.
     Clock::time_point presented;
     ProfileFrame info{};
     unsigned variant{};
@@ -98,13 +98,12 @@ struct Output {
     std::FILE *frames{}, *segments{};
     Frame current;
     std::deque<Frame> pending;
-    std::vector<VkFence> fences;
     std::vector<FrameRow> rows;
     Counters totals{};
     std::array<double, size_t(Stall::Count)> stalls{};
     double recordMs{};
     Clock::time_point start{}, segment{}, lastPresent{};
-    uint64_t lastTick{}, frame{}, dropped{};
+    uint64_t lastTick{}, frame{};
     unsigned variant{}, settle{}, sinceFlip{};
 } out;
 
@@ -233,8 +232,8 @@ void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     const auto scale = savedScale();
     // The monotonic second at t = 0 lines these times up with other logs of the same session.
     std::fprintf(f, "{\"epoch\":%.6f,", std::chrono::duration<double>(out.start.time_since_epoch()).count());
-    std::fprintf(f, "\"variant\":%u,\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"dropped\":%" PRIu64 ",\"render\":[%u,%u],\"output\":[%u,%u],",
-                 out.variant, seconds(out.segment), seconds(now), frames, out.dropped, info.render.width, info.render.height,
+    std::fprintf(f, "\"variant\":%u,\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"render\":[%u,%u],\"output\":[%u,%u],",
+                 out.variant, seconds(out.segment), seconds(now), frames, info.render.width, info.render.height,
                  info.output.width, info.output.height);
     std::fprintf(f, "\"settings\":{\"fsr\":%u,\"generation\":%d,\"shadow_quality\":%u,\"adaptive_rays\":%d,\"cortao\":%d,\"anti_lag\":%d,\"quality\":%u},",
                  upscaler(), selected(Generation), shadowQuality(), selected(AdaptiveRays), selected(Cortao), selected(AntiLag), scale.quality);
@@ -279,7 +278,7 @@ void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     beginSegment(now);
 }
 
-// The frame's fence has signalled, so every query in it is final.
+// The frame has completed, so every query in it is final.
 void resolve(Frame& frame) {
     static const uint32_t sameSubmit = passId("gap: next command buffer"), newSubmit = passId("gap: new submit");
     if (frame.variant != out.variant) {
@@ -354,11 +353,8 @@ void resolve(Frame& frame) {
 void retire(bool all) {
     while (!out.pending.empty()) {
         auto& frame = out.pending.front();
-        if (all) vkWaitForFences(out.device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
-        else if (vkGetFenceStatus(out.device, frame.fence) != VK_SUCCESS) return;
+        if (!all && !completed(frame.value)) return;
         resolve(frame);
-        vkResetFences(out.device, 1, &frame.fence);
-        out.fences.push_back(frame.fence);
         out.pending.pop_front();
     }
 }
@@ -535,7 +531,7 @@ void addStall(Stall kind, Clock::duration time) {
     stallNs[size_t(kind)].fetch_add(uint64_t(std::chrono::nanoseconds(time).count()), std::memory_order_relaxed);
 }
 
-void profileFrame(const Device& gpu, VkQueue queue, const ProfileFrame& info) {
+void profileFrame(const Device& gpu, const ProfileFrame& info) {
     const auto now = Clock::now();
     if (out.start == Clock::time_point{}) out.start = out.segment = now;
     static const unsigned forced = [] {
@@ -564,23 +560,9 @@ void profileFrame(const Device& gpu, VkQueue queue, const ProfileFrame& info) {
         }
         for (size_t i = 0; i < frame.stalls.size(); ++i) frame.stalls[i] = stallNs[i].exchange(0) * 1e-6;
         for (size_t i = 0; i < frame.counters.size(); ++i) frame.counters[i] = loose[i].exchange(0);
-        if (!out.fences.empty()) {
-            frame.fence = out.fences.back();
-            out.fences.pop_back();
-        } else {
-            VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            if (vkCreateFence(gpu.device, &fence, nullptr, &frame.fence) != VK_SUCCESS) frame.fence = {};
-        }
-        if (frame.fence && out.pending.size() < maxPending &&
-            presentationSubmit(queue, 0, nullptr, frame.fence) == VK_SUCCESS) {
-            out.pending.push_back(std::move(frame));
-        } else {
-            // Without a fence nothing proves the queries final. Drop this frame's numbers.
-            ++out.dropped;
-            if (frame.fence) out.fences.push_back(frame.fence);
-            std::lock_guard lock(mutex);
-            for (auto& r : frame.recordings) spare.push_back(std::move(r));
-        }
+        // The game may already have submitted part of the next frame into this one.
+        frame.value = frameValue();
+        out.pending.push_back(std::move(frame));
         retire(false);
     }
     if (level == active) return;
@@ -609,7 +591,6 @@ void destroyProfile() {
         r->cb = VK_NULL_HANDLE;
         retirePools(r);
     }
-    for (auto fence : out.fences) vkDestroyFence(out.device, fence, nullptr);
     recordings.clear();
     framebuffers.clear();
     pipelines.clear();

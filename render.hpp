@@ -82,8 +82,12 @@ bool captureHud(const Device&, VkCommandBuffer, const Image& hud, const Image& l
 VkResult present(const Device&, VkQueue, uint32_t family, const VkPresentInfoKHR&, const VkSwapchainCreateInfoKHR&,
                  const Output&, uint32_t surfaceMinImages, bool fgRequested);
 PFN_vkVoidFunction presentationProc(const char*);
-VkResult presentationSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+VkResult finishFrame(VkQueue); // Before endFrame().
 VkResult drainPresentation();
+// For anything released later than it was last used. Keep frameValue() while recording that use;
+// once completed() says yes, the GPU has finished with it. Never blocks, any thread.
+uint64_t frameValue();
+bool completed(uint64_t frame);
 void forgetPresentationDevice(VkDevice);
 void sampleDisplayRefresh();
 // Also sample display refresh without AMD hardware. Return marker availability.
