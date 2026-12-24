@@ -1,6 +1,45 @@
 # Performance: what was slow, what changed, what it costs
 
-RESULTS
+## Results
+
+Real rendered FPS, generated frames not counted. "Before" is version 0.2.2. Radeon RX 7900 XTX, Ryzen 9 9950X3D, RADV Mesa 26.3.2, 3840x2160 output, FSR 4.1.2 INT8 Quality (2575x1448 inside), CORTAO, Anti-Lag 2, same saves and routes.
+
+**Ray-Traced Shadows on Ultra** (benchmark: mean of 3 runs each, village: 2 runs each)
+
+| Scene | Before | Now | Change | 1% low before | now | Slowest 1% of frames (P99) before | now |
+|---|---|---|---|---|---|---|---|
+| Village, walking | 72 | **107** | +49% | 41 | 80 | 22.8 ms | 11.9 ms |
+| Village, standing | 62 | **93** | +51% | 56 | 84 | 17.8 ms | 11.7 ms |
+| Village, moving camera | 67 | **98** | +46% | 51 | 74 | 18.5 ms | 12.7 ms |
+| Benchmark: Cozumel at night | 71 | **89** | +25% | 44 | 50 | 22.0 ms | 16.2 ms |
+| Benchmark: jungle | 94 | **118** | +26% | 72 | 88 | 13.4 ms | 11.2 ms |
+| Benchmark: overlook | 167 | **181** | +8% | 147 | 154 | 6.7 ms | 6.4 ms |
+| Benchmark: village | 93 | **116** | +24% | 62 | 83 | 16.0 ms | 11.8 ms |
+| Benchmark: market | 63 | **95** | +50% | 53 | 76 | 18.6 ms | 12.9 ms |
+
+**Other settings** (one run each)
+
+| Benchmark scene | High before | High now | Off before | Off now | Feral renderer alone |
+|---|---|---|---|---|---|
+| Cozumel | 82 | 94 | 146 | 154 | 230 |
+| Jungle | 121 | 132 | 160 | 167 | 270 |
+| Overlook | 192 | 205 | 211 | 225 | 448 |
+| Village | 129 | 143 | 154 | 168 | 257 |
+| Market | 80 | 104 | 144 | 155 | 226 |
+
+"Feral renderer alone" is the game without this layer: TAA and CAS at the same render size, no FSR 4, no ray tracing, no CORTAO. The difference to it is 2.0 to 2.3 ms per frame, and FSR 4 alone takes 2.3 ms.
+
+| Village, Ultra, frame generation on | Real FPS before | now | Shown FPS now |
+|---|---|---|---|
+| Walking | 61 | 83 | 166 |
+| Standing | 54 | 78 | 155 |
+
+- **Places outside the benchmark** (single runs, before and now): Paititi crowd 49 and 67, Cozumel streets 64 to 70 and 79 to 89, tombs 94 to 123 and 106 to 136, ambush in the jungle 125 and 150, photographer mode 67 and 68.
+- **120 real FPS at 4K** is reached at the overlook with Ultra, nearly in the jungle (118) and the benchmark village (116), and not in crowded places (89 to 107). With ray tracing off every scene is above 140.
+- **Video memory:** 1.4 GB less in the market.
+- **Standing in the village** stays at 92.3 FPS even when single passes get faster: frames near 10.83 ms lock onto a clock of the graphics card. This hides up to 3%.
+
+The raw numbers are in [performance.json](performance.json).
 
 ## Changes, one by one
 

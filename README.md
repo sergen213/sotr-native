@@ -41,7 +41,7 @@ Disable the toggle before removing the plugin to restore the previous launch opt
 
 - Use x86-64 Linux with a Vulkan 1.2 or newer driver. In Steam → **Properties → Compatibility**, don’t force Proton.
 - Install Git, `patch`, CMake 3.22+, Ninja, a C compiler, a C++20 compiler, Python 3.9+ and `glslangValidator`.
-- Install SDL2, SPIR-V and Vulkan development headers (including `vk_layer.h`, `VK_AMD_anti_lag` and `VK_KHR_compute_shader_derivatives`), plus [volk](https://github.com/zeux/volk) **with both `volk.c` and `volk.h`**.
+- Install SDL2, SPIR-V and Vulkan development headers (including `vk_layer.h`, `VK_AMD_anti_lag` and `VK_KHR_compute_shader_derivatives`), plus [volk](https://github.com/zeux/volk) **with both `volk.c` and `volk.h`**. The Vulkan headers in Ubuntu 24.04 (1.3.275) are too old; use current [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers).
 
 ## 2. Build outside the game folder
 
