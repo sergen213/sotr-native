@@ -4,6 +4,24 @@ An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam releas
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version.
 
+## New in 0.3.0
+
+- **Much faster ray-traced shadows.** The companion now leaves out every object that can’t cast a shadow on something you see.
+- **Better shadows.** They are closer to a high-quality reference, flicker less and trail less behind leaves and moving characters.
+- **Two new options** in the Graphics menu: **Adaptive Ray Tracing** and **Performance Diagnostics**.
+- **Less video memory:** about 1.4 GB less on a 24 GB card.
+- **Important fixes.** In 0.2.2, minimizing the game, leaving fullscreen or resizing the window could crash it or hang the graphics card, and FSR 4.1.2 could show a black picture. Please update.
+
+| Real FPS at 4K, FSR 4.1.2 INT8 Quality, Ultra ray-traced shadows | 0.2.2 | 0.3.0 |
+| --- | --- | --- |
+| Walking from a cave into a village | 72 | **107** |
+| Benchmark: market | 63 | **95** |
+| Benchmark: Cozumel at night | 71 | **89** |
+| Benchmark: jungle | 94 | **118** |
+| Benchmark: overlook | 167 | **181** |
+
+Measured on a Radeon RX 7900 XTX with RADV. Generated frames are not counted, and results on other GPUs will differ. [All results and what changed](docs/performance.md) · [Changelog](CHANGELOG.md)
+
 ## Install with the AppImage
 
 **[Download the x86-64 installer](https://github.com/sergen213/sotr-native/releases/latest/download/SOTR-Native-Installer-x86_64.AppImage)** · [All releases and checksums](https://github.com/sergen213/sotr-native/releases)
@@ -119,17 +137,18 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | **Display → Frame Generation** | Enabling it turns on FSR. Turning off FSR turns off frame generation. Menus and loading screens don’t use generated frames. |
 | **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
-| **Graphics → Adaptive Ray Tracing** | Off by default. Traces extra shadow rays only where light and shadow meet, and fewer lamp rays where contacts are short. Faster in places with several lamps; shadow edges can differ very slightly. |
+| **Graphics → Adaptive Ray Tracing** | Off by default. Traces extra shadow rays only where light and shadow meet, uses fewer lamp rays where contacts are short and skips smoothing over several frames. Faster in places with several lamps; shadow edges can differ very slightly. |
 | **Graphics → Ambient Occlusion** | Choose **CORTAO** for screen-space contact shading or **BTAO** for the original effect. Neither requires hardware ray tracing. |
 | **Graphics → Performance Diagnostics** | Off by default. Writes the time of every frame and GPU pass to `~/.local/state/sotr-native` while you play, about 60 MB per hour. [How to read it](docs/performance.md#how-to-measure-it-yourself). |
 
 FSR 3.1.4 remains the default. Both FSR 4.1.2 choices need Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
 
-On supported hardware, ray-traced shadows start at **High**. Frame generation, Anti-Lag and CORTAO start off. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
+On supported hardware, ray-traced shadows start at **High**. Frame generation, Anti-Lag, CORTAO and the two new options start off. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
 
 ## Disable or troubleshoot
 
 - **Return to the stock game:** Restore your previous Steam launch options. If you changed FSR Quality, turn FSR off in the game first to restore the previous resolution modifier.
+- **Crash when minimizing or resizing, or a black picture with FSR 4.1.2:** Update to 0.3.0 or newer.
 - **Window or input problems on Wayland:** Use `SOTR_WAYLAND=0 ./bin/sotr-native/run %command%` to keep the game's original display backend.
 - **Startup problems or missing Feral launcher:** Prefix the launch option with `SOTR_STEAM_RUNTIME=1 ` to keep Steam’s runtime instead of using host libraries. To bypass just the layer, use `SOTR_DISABLE=1 ` instead.
 - **No new menus:** Check that Steam launches the Linux executable, that `sotr-native.so` sits in `bin/` (not `bin/sotr-native/`), and that `run` is executable. The menu hook checks the executable’s build ID and original functions; an update can prevent it from loading.

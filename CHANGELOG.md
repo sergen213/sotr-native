@@ -16,7 +16,7 @@ Older versions are described in the [GitHub releases](https://github.com/sergen2
 
 ### Better picture
 
-- Ray-traced shadows are closer to the reference, flicker less and no longer trail behind leaves and moving characters.
+- Ray-traced shadows are closer to the reference, flicker less and trail less behind leaves and moving characters.
 
 ### Added
 
