@@ -134,3 +134,10 @@ On supported hardware, ray-traced shadows start at **High**. Frame generation, A
 - **Startup problems or missing Feral launcher:** Prefix the launch option with `SOTR_STEAM_RUNTIME=1 ` to keep Steam’s runtime instead of using host libraries. To bypass just the layer, use `SOTR_DISABLE=1 ` instead.
 - **No new menus:** Check that Steam launches the Linux executable, that `sotr-native.so` sits in `bin/` (not `bin/sotr-native/`), and that `run` is executable. The menu hook checks the executable’s build ID and original functions; an update can prevent it from loading.
 - **An option is unavailable:** Support depends on the GPU, driver and presentation format. If you start Steam from a terminal, look for `[SOTR]` lines reporting the swapchain, Anti-Lag support and menu options.
+
+## How it works
+
+- [Performance](docs/performance.md): what was slow, what changed, before and after numbers, and what was tried and left out.
+- [Compatibility](docs/compatibility.md): what each feature needs, what happens without it, and switches for troubleshooting.
+- [The game's engine](docs/engine.md), [its render passes](docs/passes.md) and [what can be left out](docs/visibility.md).
+- [Changelog](CHANGELOG.md)
