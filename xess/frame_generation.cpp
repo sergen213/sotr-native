@@ -85,6 +85,10 @@ struct FrameGeneration::Impl final : Screen {
     Com<ID3D12GraphicsCommandList> list;
     Com<ID3D12Fence> fence;
     Com<ID3D12Resource> discard;
+    // How far the DLL's own queue has got, which still copies a rendered picture when the generated one is long out.
+    std::mutex presenting;
+    Com<ID3D12Fence> presented;
+    uint64_t lastPresented = 0;
     Com<IDXGISwapChain3> swapchain; // The DLL's, in front of ours.
     Entry* current = nullptr;
     std::thread::id own;
@@ -112,6 +116,10 @@ struct FrameGeneration::Impl final : Screen {
     uint32_t target() override { return std::this_thread::get_id() == own && current ? uint32_t(current - entries) : slotCount; }
     ID3D12Resource* buffer(uint32_t i) override { return i < slotCount ? entries[i].generatedPicture.resource.get() : i == slotCount ? discard.get() : nullptr; }
     void present(ID3D12CommandQueue* from) override {
+        {
+            std::lock_guard one(presenting);
+            from->Signal(presented.get(), ++lastPresented);
+        }
         if (target() == slotCount) return;
         if (dx->signal(from, finished, lastFinished + 1)) current->result.value = ++lastFinished;
         else lost = true;
@@ -150,6 +158,7 @@ struct FrameGeneration::Impl final : Screen {
         desc.SampleDesc.Count = 1;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         if (FAILED(device->CreateCommandQueue(&direct, IID_OUT(queue))) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_OUT(fence))) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_OUT(presented))) ||
             FAILED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_OUT(discard))))
             return failed("Out of GPU memory");
         for (auto& e : entries) {
@@ -241,9 +250,9 @@ struct FrameGeneration::Impl final : Screen {
 
         e.result = {};
         current = &e;
-        const bool presented = show(frame.number);
+        const bool returned = show(frame.number);
         current = nullptr;
-        if (!presented || lost) return lost ? failed("D3D12 has lost the GPU") : false;
+        if (!returned || lost) return lost ? failed("D3D12 has lost the GPU") : false;
         queue->Signal(fence.get(), e.busyUntil = ++lastFence);
 
         xefg_swapchain_present_status_t status{};
@@ -254,10 +263,11 @@ struct FrameGeneration::Impl final : Screen {
         return true;
     }
     void stop() {
-        if (fence && lastFence) // Without an event this waits right here.
-            fence->SetEventOnCompletion(lastFence, nullptr);
+        // Without an event these wait right here.
+        if (fence && lastFence) fence->SetEventOnCompletion(lastFence, nullptr);
         swapchain.reset();
-        if (context) FG_TRY(xefgSwapChainDestroy, context);
+        if (context) FG_TRY(xefgSwapChainDestroy, context); // Also ends the thread that presents rendered pictures.
+        if (presented && lastPresented) presented->SetEventOnCompletion(lastPresented, nullptr);
     }
     void run() {
         host::enterThread();
