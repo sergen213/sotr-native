@@ -4,4 +4,13 @@ set -eu
 unset QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
 export QT_PLUGIN_PATH="$APPDIR/usr/lib/qt6/plugins"
 export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$APPDIR/usr/bin/sotr-native-installer" "$@"
+case $APPDIR in
+    */appimage_extracted_*) ;;
+    *) exec "$APPDIR/usr/bin/sotr-native-installer" "$@" ;;
+esac
+# Without FUSE the runtime unpacks into the temporary folder, often memory, and fails to clean up:
+# musl's nftw() does nothing when it is allowed no descriptors.
+status=0
+"$APPDIR/usr/bin/sotr-native-installer" "$@" || status=$?
+LD_LIBRARY_PATH= rm -rf -- "$APPDIR"
+exit "$status"
