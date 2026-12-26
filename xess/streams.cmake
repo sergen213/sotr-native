@@ -30,5 +30,6 @@ if(BUILD_TESTING)
         add_dependencies(test_xess_exceptions xess_exceptions_dlls)
     endif()
     add_test(NAME xess_exceptions COMMAND test_xess_exceptions ${dlls})
-    set_tests_properties(xess_exceptions PROPERTIES SKIP_RETURN_CODE 77)
+    # Exceptions live on the real stack, which AddressSanitizer would otherwise replace by one on the heap.
+    set_tests_properties(xess_exceptions PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
 endif()

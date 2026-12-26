@@ -16,6 +16,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/lsan_interface.h>
+#endif
 
 namespace sotr::host {
 // Replaced by streams.cpp where it is part of the build.
@@ -134,7 +137,9 @@ thread_local ThreadEnd threadEnd;
 
 // ---- Imports
 [[noreturn]] MSABI void missing(const char* dll, const char* name) {
-    escape((std::string("no stand-in for ") + dll + "!" + name).c_str());
+    char reason[256]; // No std::string: escape() does not come back to free it.
+    std::snprintf(reason, sizeof reason, "no stand-in for %s!%s", dll, name);
+    escape(reason);
 }
 
 struct Traps {
@@ -181,21 +186,20 @@ Exports& exports() {
 
 template <class T> T* at(const Module& module, uint64_t address) { return reinterpret_cast<T*>(module.image.base + address); }
 
-void bind(const Module& module, const Headers& headers) {
+void bind(Module& module, const Headers& headers) {
     Traps traps;
     auto directory = [&](int index) { return headers.directories[index].address; };
     auto each = [&](uint32_t dll, uint32_t names, uint32_t addresses, bool trap) {
         auto from = at<uint64_t>(module, names);
         auto to = at<void*>(module, addresses);
         for (; *from; ++from, ++to) {
-            const char *library = at<char>(module, dll), *name = at<char>(module, *from + 2);
+            const char *library = at<char>(module, dll), *name;
             void* found;
             if (*from >> 63) { // By number, which we call "some.dll#7".
-                auto& numbered = *new std::string(library); // Lives as long as the trap that names it.
-                numbered += "#" + std::to_string(*from & 0xffff);
+                auto& numbered = module.numbered.emplace_front(library + ("#" + std::to_string(*from & 0xffff)));
                 name = numbered.c_str() + std::strlen(library);
                 found = standIn(numbered.c_str());
-            } else found = standIn(name);
+            } else found = standIn(name = at<char>(module, *from + 2));
             if (found) *to = found;
             else if (trap) {
                 *to = traps.add(library, name);
@@ -293,6 +297,9 @@ const char* map(Module& module) {
     if (memory == MAP_FAILED) return "does not fit in memory";
     auto pages = static_cast<uint8_t*>(memory);
     auto fail = [&](const char* reason) {
+#ifdef __SANITIZE_ADDRESS__
+        if (module.image.base) __lsan_unregister_root_region(memory, span);
+#endif
         munmap(memory, span);
         return reason;
     };
@@ -325,6 +332,9 @@ const char* map(Module& module) {
     }
     module.image.base = base;
     module.image.size = size;
+#ifdef __SANITIZE_ADDRESS__
+    __lsan_register_root_region(pages, span); // Else what only the DLL's data points to counts as leaked.
+#endif
     if (!relocate(module, headers)) return fail("cannot be moved to a free address");
     if (auto [where, length] = headers.directories[exceptionTable]; where)
         module.image.functions = {at<RuntimeFunction>(module, where), length / sizeof(RuntimeFunction)};
@@ -487,12 +497,21 @@ void* symbol(Module* module, const char* name) {
     auto headers = at<Headers>(*module, *at<uint32_t>(*module, 60));
     auto [start, size] = headers->directories[exportTable];
     if (!start) return nullptr;
-    auto directory = at<ExportDirectory>(*module, start);
-    auto names = at<uint32_t>(*module, directory->names);
-    auto end = names + directory->nameCount; // Sorted, by the format's rules.
-    auto found = std::lower_bound(names, end, name, [&](uint32_t entry, const char* wanted) { return std::strcmp(at<char>(*module, entry), wanted) < 0; });
-    if (found == end || std::strcmp(at<char>(*module, *found), name)) return nullptr;
-    auto address = at<uint32_t>(*module, directory->functions)[at<uint16_t>(*module, directory->ordinals)[found - names]];
+    // Linkers put the table anywhere, also at odd addresses.
+    auto read = [&]<class T>(T, uint64_t where) {
+        T value;
+        std::memcpy(&value, module->image.base + where, sizeof value);
+        return value;
+    };
+    const auto directory = read(ExportDirectory{}, start);
+    uint32_t first = 0, last = directory.nameCount; // The names are sorted, by the format's rules.
+    while (first < last) {
+        const uint32_t middle = (first + last) / 2;
+        if (std::strcmp(at<char>(*module, read(0u, directory.names + 4ull * middle)), name) < 0) first = middle + 1;
+        else last = middle;
+    }
+    if (first == directory.nameCount || std::strcmp(at<char>(*module, read(0u, directory.names + 4ull * first)), name)) return nullptr;
+    const auto address = read(0u, directory.functions + 4ull * read(uint16_t(0), directory.ordinals + 2ull * first));
     // An address inside the directory names another DLL's function. XeSS has none.
     return !address || address - start < size ? nullptr : at<void>(*module, address);
 }

@@ -2,6 +2,7 @@
 #include "internal.hpp"
 
 #include <atomic>
+#include <forward_list>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,6 +24,7 @@ struct Module {
     const DllMain* tlsCallbacks = nullptr; // Ends with null.
     std::span<const uint8_t> tlsTemplate;
     size_t tlsSize = 0; // The template and its zeros. 0 without thread data.
+    std::forward_list<std::string> numbered; // Names of imports by number, for the traps.
     std::atomic<State> state = starting;
     std::atomic<bool> threadCalls = true; // Cleared by DisableThreadLibraryCalls.
 };
