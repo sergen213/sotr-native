@@ -609,6 +609,7 @@ int usage() {
               "             [--flip jx|jy|mx|my]... [--brightness 1] [--from and --to r11g11b10|rgba8|rgba16]\n"
               "             [--save folder for .png pictures] [--dll folder of libxess.dll] [--queues shows XeSS's queue calls]\n"
               "             [--wait for the GPU after every frame instead of having three in flight]\n"
+              "             [--time: no comparison, whose pauses let the GPU clock down and make every pass look slower]\n"
               "xess_upscale --check [--upscaler xess]     proves on a small picture that colour, jitter, depth and motion fit together\n"
               "xess_upscale --table [--output 3840x2160]  quality, GPU time and memory of every XeSS setting\n"
               "xess_upscale --lives                       one XeSS context after another, in several sizes");
@@ -699,6 +700,7 @@ int main(int argc, char** argv) {
         if (name == "--queues") { options.queues = true; continue; }
         if (name == "--wait") { options.wait = true; continue; }
         if (name == "--keep") { options.reset = false; continue; }
+        if (name == "--time") { options.judge = false; continue; }
         if (++i == argc) return usage();
         const std::string value = argv[i];
         const auto size = [&](VkExtent2D& out) { return std::sscanf(value.c_str(), "%ux%u", &out.width, &out.height) == 2; };
@@ -736,5 +738,5 @@ int main(int argc, char** argv) {
     if (job == "--check") return !conventions(gpu, options);
     if (job == "--table") return !table(gpu, options);
     if (job == "--lives") return !lives(gpu, options);
-    return show(options.upscaler, run(gpu, options)) <= 0;
+    return show(options.upscaler, run(gpu, options)) <= 0 && options.judge;
 }
