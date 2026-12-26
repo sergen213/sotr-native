@@ -187,7 +187,7 @@ void draw() {
     ++drawn;
 }
 bool makeGame() {
-    for (const uintptr_t page : {0x4579000, 0x39ed000, 0x3a77000, 0x6aa6000, 0x1197000, 0x1806000, 0x1807000})
+    for (const uintptr_t page : {0x4579000, 0x39ed000, 0x3a77000, 0x1197000, 0x1806000, 0x1807000})
         if (mmap(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != reinterpret_cast<void*>(page))
             return false;
     for (auto method : {loopTop, waitForRender, afterWait, renderBegins}) *reinterpret_cast<uint8_t*>(method) = 0xc3; // ret
@@ -230,7 +230,13 @@ void markers() {
 
     choice = sotr::AntiLag;
     for (int i = 0; i < 10; ++i) simulate(), pump(), present();
-    check(driverInputs == 10 && driverPresents == 10 && driverOn && asked.empty(), "Anti-Lag 2 as ever");
+    check(driverInputs == 10 && driverPresents == 10 && driverOn && asked.empty(), "Anti-Lag 2 waits once a frame");
+    for (int i = 0; i < 100; ++i) pump();
+    check(driverInputs == 10, "the event pump does not wait");
+    for (int i = 0; i < 5; ++i) simulate();
+    check(driverInputs == 12, "no more than two samples on their way");
+    for (int i = 0; i < 5; ++i) present();
+    driverInputs = 10;
 
     sotr::Xell xell;
     hire(xell);

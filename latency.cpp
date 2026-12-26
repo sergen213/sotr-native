@@ -27,31 +27,10 @@ using Pump = void (*)();
 const auto pumpSlot = reinterpret_cast<Pump*>(0x4579708);
 std::atomic<Pump> original{};
 
-// The game holds this recursive lock around SDL_PumpEvents, so the driver's
-// sleep holds it too. The simulation takes it to read the mouse while a menu or
-// prompt follows the pointer, often twice in a row.
-struct EventLock {
-    std::atomic<int> users; // Owner and waiters.
-    int64_t depth;
-};
-auto& eventLock = *reinterpret_cast<EventLock**>(0x6aa6fd8);
-const auto lockEvents = reinterpret_cast<bool (*)(EventLock*, double seconds)>(0x2592a40);
-const auto unlockEvents = reinterpret_cast<void (*)(EventLock*)>(0x25928a0);
-
-// The next pump follows within 40 us. Without a gap the second read can miss
-// it and wait out another sleep: a frame of 28 ms among 14 ms ones.
-void letSimulationRead() {
-    const auto events = eventLock;
-    if (!events || events->depth != 1) return;
-    unlockEvents(events);
-    std::this_thread::sleep_for(std::chrono::microseconds(200));
-    lockEvents(events, -1);
-}
-
 // The game's main loop runs on a thread of its own: input, simulation, a wait until the render thread takes the frame
 // before, then the draw lists. Each of these methods is called from one place, once a frame, and this is where the
-// method tables hold them. Two get the game's number of the frame. The pump above does not fit: it runs 100 times a second on another thread,
-// and the main loop does not wait for it.
+// method tables hold them. Two get the game's number of the frame. Waiting in the pump above does not help: it runs 100 times a second on
+// another thread, and the main loop does not wait for it.
 using Method = void (*)(void*, uint32_t);
 struct Hook {
     std::atomic<Method>& slot;
@@ -90,7 +69,7 @@ Markers markers;
 // Each snapshot carries its own marked frame index for beforePresent().
 std::array<Markers, 2> ready;
 unsigned queued{}, unpaired{};
-bool pumping{}, issuing{}, contended{}; // Only the pumping thread uses the last one.
+bool sampling{}, issuing{}; // Between the wait for an input sample and its place in the queue, and in the driver.
 uint64_t epoch{};
 
 Xell* xell{}; // Under the lock, like all below. Anti-Lag 2 is off while it is set.
@@ -107,10 +86,8 @@ const bool trace = [] {
 }();
 struct Counts {
     Clock::time_point start = Clock::now();
-    unsigned polls{}, inputs{}, full{}, busy{}, presents{}, paired{}, missed{}, maintenance{};
+    unsigned loops{}, inputs{}, full{}, busy{}, presents{}, paired{}, missed{}, maintenance{};
     long inputUs{};
-    void* site{};
-    void* other{};
 };
 thread_local Counts counts;
 
@@ -118,44 +95,41 @@ void report() {
     using namespace std::chrono;
     const auto elapsed = duration_cast<milliseconds>(Clock::now() - counts.start).count();
     if (elapsed < 1000) return;
-    std::fprintf(stderr, "[SOTR] Anti-Lag tid=%d ms=%ld site=%p other=%p polls=%u inputs=%u input_us=%ld "
+    std::fprintf(stderr, "[SOTR] Anti-Lag tid=%d ms=%ld loops=%u inputs=%u input_us=%ld "
                  "full=%u busy=%u presents=%u paired=%u missed=%u maintenance=%u\n",
-                 gettid(), long(elapsed), counts.site, counts.other, counts.polls, counts.inputs, counts.inputUs,
+                 gettid(), long(elapsed), counts.loops, counts.inputs, counts.inputUs,
                  counts.full, counts.busy, counts.presents, counts.paired, counts.missed, counts.maintenance);
     counts = {};
 }
 
 void pump() {
-    const Pump next = original.load();
     sampleDisplayRefresh();
+    original.load()();
+}
+
+// At the top of the main loop. The driver waits, then the game samples its input.
+void sampleInput() {
     if (trace) {
         report();
-        ++counts.polls;
-        auto site = __builtin_return_address(0);
-        if (!counts.site) counts.site = site;
-        else if (site != counts.site) counts.other = site;
+        ++counts.loops;
     }
     std::unique_lock guard(lock);
-    if (!driver.update || lowLatency() != AntiLag || limited() || pumping || queued == ready.size()) {
+    if (!driver.update || lowLatency() != AntiLag || limited() || sampling || queued == ready.size()) {
         if (trace) {
             counts.full += queued == ready.size();
-            counts.busy += pumping;
+            counts.busy += sampling;
         }
-        guard.unlock();
-        return next();
+        return;
     }
 
-    // Reserve the one producer before dropping the lock. Neither the driver
-    // sleep nor SDL (which can re-enter this hook) holds up a presentation.
+    // Reserve the one producer before dropping the lock. The driver's sleep does not hold up a presentation.
     const Driver send = driver;
     const auto generation = epoch;
     const bool first = !markers.on();
-    pumping = issuing = paced = true;
+    sampling = issuing = paced = true;
     guard.unlock();
-    if (contended) letSimulationRead();
     const auto begin = trace ? Clock::now() : Clock::time_point{};
     markers.beginInput(true, send);
-    contended = eventLock && eventLock->users.load(std::memory_order_relaxed) > 1;
     if (trace) {
         ++counts.inputs;
         counts.inputUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
@@ -163,17 +137,14 @@ void pump() {
     guard.lock();
     issuing = false;
     idle.notify_all();
+    // A present during the sleep belongs to an older sample. The device may have gone meanwhile: never publish across that.
+    if (generation == epoch) {
+        ready[queued++] = markers;
+        sampling = false;
+        unpaired = 0;
+    }
     guard.unlock();
     if (first) std::fprintf(stderr, "[SOTR] AMD Anti-Lag 2 on\n");
-    next();
-
-    // A present during the sleep or pump belongs to an older sample. An
-    // SDL filter can even destroy the device; never publish across teardown.
-    guard.lock();
-    if (generation != epoch) return;
-    ready[queued++] = markers;
-    pumping = false;
-    unpaired = 0;
 }
 
 // Runs number(pairs), then call(xell, that number) without the lock. Does nothing without XeLL or for number zero.
@@ -200,6 +171,7 @@ void beginFrame(void* self, uint32_t unused) {
         x.sleep(frame);
         x.mark(frame, Xell::Marker::SimulationStart);
     });
+    sampleInput();
     hooks[0].original(self, unused);
 }
 
@@ -238,7 +210,7 @@ void stop(std::unique_lock<std::mutex>& guard, bool removing) {
     const Driver retiring = std::exchange(driver, Driver{});
     idle.wait(guard, [] { return !issuing; });
     ++epoch;
-    pumping = false;
+    sampling = false;
     queued = unpaired = 0;
     if (removing) paced = false; // Nobody uses XeLL any more.
     guard.unlock();
@@ -267,7 +239,10 @@ bool installInputHook(const Device& gpu, bool antiLag) {
     original = next;
     if (!__atomic_compare_exchange_n(pumpSlot, &expected, &pump, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
-    if (!patchLoop(true)) std::fprintf(stderr, "[SOTR] XeLL: no matching main loop, so it cannot wait\n");
+    if (!patchLoop(true)) {
+        std::fprintf(stderr, "[SOTR] No matching main loop: neither Anti-Lag 2 nor XeLL can wait there\n");
+        fn = nullptr;
+    }
     driver = {gpu.device, fn};
     return fn != nullptr;
 }
@@ -322,10 +297,10 @@ void markPresentation() {
     }
 
     // No input was sampled for this image. Don't sleep on the render thread
-    // to manufacture a pair. Only prolonged, pump-free menu/load loops need
+    // to manufacture a pair. Only loading screens, which run without the main loop, need
     // servicing for older Mesa's eight-slot, one-slot-per-present timing ring.
     if (trace) ++counts.missed;
-    if (pumping || !markers.on() || ++unpaired < 3) return;
+    if (sampling || !markers.on() || ++unpaired < 3) return;
     if (inGameplay()) {
         // No simulation input for six possible downstream presents. Retire
         // the pacer before its ring fills; the next real poll restarts it.
@@ -333,13 +308,13 @@ void markPresentation() {
         return;
     }
     unpaired = 0;
-    pumping = true;
+    sampling = true;
     guard.unlock();
     if (trace) ++counts.maintenance;
     markers.beginInput(true, driver);
     markers.beforePresent(driver);
     guard.lock();
-    pumping = false;
+    sampling = false;
 }
 
 void removeInputHook() {
