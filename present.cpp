@@ -373,7 +373,8 @@ VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family, b
 
 // Keep all Vulkan calls downstream, including all presentations through MangoHud.
 // The worker never holds a queue or swapchain lock while waiting for the GPU or the next flip.
-std::mutex queueAccess, wsi;
+std::recursive_mutex queueAccess; // A flip sends the next piece of the scene before it lets go.
+std::mutex wsi;
 struct Pending {
     VkDevice device{};
     VkQueue queue{};
