@@ -3,6 +3,7 @@
 #include "../frame_generation.hpp"
 #include "../d3d12.hpp"
 #include "../latency.hpp"
+#include "../../halfway.hpp"
 #include "../../sync.hpp"
 #include "headless.hpp"
 
@@ -22,9 +23,8 @@
 
 using namespace sotr;
 namespace {
-#include "picture.h"
-#include "scene.h"
-#include "middle.h"
+#include "picture.comp.h"
+#include "scene.comp.h"
 
 double now() {
     timespec t;
@@ -148,28 +148,31 @@ FrameGeneration::Frame describe(uint32_t number, bool cut) {
     frame.motionScaleX = frame.motionScaleY = 1;
     frame.cut = cut;
     return frame;
-}// `from` holds colour, depth and motion one after the other.
+}
+// `from` holds colour, depth and motion one after the other. Those of the picture in the middle become the same.
 void fill(const Headless& game, VkCommandBuffer cb, VkBuffer from, const FrameGeneration::Slot& slot) {
-    const Image* pictures[]{&slot.color, &slot.depth, &slot.motion};
-    VkImageMemoryBarrier2 before[3], after[3];
-    for (int k = 0; k < 3; k++) {
-        before[k] = imageBarrier(pictures[k]->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, anyWrite, transferWrite);
-        after[k] = imageBarrier(pictures[k]->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pictures[k]->layout, transferWrite, untouched);
+    const VkDeviceSize color = VkDeviceSize(slot.color.size.width) * slot.color.size.height * 4, depth = VkDeviceSize(slot.depth.size.width) * slot.depth.size.height * 4;
+    const std::pair<const Image*, VkDeviceSize> pictures[]{{&slot.color, 0}, {&slot.depth, color}, {&slot.motion, color + depth}, {&slot.halfDepth, color}, {&slot.halfMotion, color + depth}};
+    const uint32_t count = slot.halfDepth.image ? 5 : 3;
+    VkImageMemoryBarrier2 before[5], after[5];
+    for (uint32_t k = 0; k < count; k++) {
+        const auto& picture = *pictures[k].first;
+        before[k] = imageBarrier(picture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, anyWrite, transferWrite);
+        after[k] = imageBarrier(picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, picture.layout, transferWrite, untouched);
         after[k].srcQueueFamilyIndex = game.family;
         after[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
     }
-    barrier(cb, {}, before);
-    VkDeviceSize offset = 0;
-    for (auto picture : pictures) {
-        VkBufferImageCopy region{offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {picture->size.width, picture->size.height, 1}};
-        vkCmdCopyBufferToImage(cb, from, picture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        offset += VkDeviceSize(picture->size.width) * picture->size.height * 4;
+    barrier(cb, {}, {before, count});
+    for (uint32_t k = 0; k < count; k++) {
+        const auto& picture = *pictures[k].first;
+        const VkBufferImageCopy region{pictures[k].second, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {picture.size.width, picture.size.height, 1}};
+        vkCmdCopyBufferToImage(cb, from, picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     }
-    barrier(cb, {}, after);
+    barrier(cb, {}, {after, count});
 }
 
 // As a player who switches it on and off in the menu, each time with another render size.
-bool cycle(const Headless& game, const char* folder, const char* library, VkExtent2D output, int number) {
+bool cycle(const Headless& game, const char* folder, const char* library, VkExtent2D output, int number, bool four) {
     const VkExtent2D render{output.width * uint32_t(50 + number % 3 * 17) / 100, output.height * uint32_t(50 + number % 3 * 17) / 100};
     auto blank = game.buffer((VkDeviceSize(output.width) * output.height + 2 * VkDeviceSize(render.width) * render.height) * 4);
     const auto cb = game.commands();
@@ -178,14 +181,15 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
     auto dx = D3d12::create(game.gpu, library, why);
     if (!dx) return std::printf("cycle %d: %s\n", number, why.c_str()), false;
     const double device = now();
-    Xell xell;
-    if (!Xell::load(folder) || xell.create(dx->device())) return std::printf("cycle %d: no XeLL\n", number), false;
+    Xell xell, second;
+    if (!Xell::load(folder) || xell.create(dx->device()) || (four && second.create(dx->device()))) return std::printf("cycle %d: no XeLL\n", number), false;
     const double latency = now();
-    auto fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120);
+    auto fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120, second.context());
     while (fg->state() == FrameGeneration::State::Starting) usleep(100);
     const double ready = now();
     if (fg->state() == FrameGeneration::State::Failed) return std::printf("cycle %d: %s\n", number, fg->reason()), false;
     xell.setMode(true, 0);
+    if (four) second.setMode(true, 0);
     int generated = 0;
     for (uint32_t i = 1; i <= 15; i++) {
         if (i == 11) fg->enable(false); // A menu, for two frames.
@@ -199,7 +203,7 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
         if (!slot) return std::printf("cycle %d: no free slot\n", number), false;
         game.submit(cb, [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *slot); }, fg->inputs(), slot->value);
         fg->submit(slot, describe(i, false));
-        const auto result = fg->result(slot, 1'000'000'000);
+        const auto result = fg->result(slot, 1'000'000'000, four ? 2 : 0); // The last one.
         if (result.state == FrameGeneration::Result::Pending || !game.wait(fg->inputs(), slot->value)) return std::printf("cycle %d: frame %u hangs\n", number, i), false;
         if (result.state == FrameGeneration::Result::Ready) {
             if (!game.wait(fg->outputs(), result.value)) return std::printf("cycle %d: picture %u never finishes\n", number, i), false;
@@ -229,7 +233,7 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
     const double used = videoMemory(), stop = now();
     fg.reset();
     const double stopped = now();
-    xell.destroy();
+    xell.destroy(), second.destroy();
     dx.reset();
     const double gone = now();
     std::printf("cycle %d, render size %ux%u: D3D12 %.1f ms, XeLL %.1f ms, constructor to Ready %.1f ms; %d of 15 generated; destructor %.1f ms, XeLL and D3D12 %.1f ms; video memory %.0f MB, before %.0f, after %.0f\n",
@@ -241,11 +245,11 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
 // Slots change hands as in the layer: this thread records, a second one submits, a third waits for the pictures and
 // gives the slots back, some of them while they are still pending. A frame without a slot is skipped. Every 100 frames
 // it is switched off or on, and every 1000 the window gets another size, with frames still on their way.
-bool passAround(const Headless& game, const char* folder, const char* library, VkExtent2D size, uint32_t frames, uint32_t pace) {
+bool passAround(const Headless& game, const char* folder, const char* library, VkExtent2D size, uint32_t frames, uint32_t pace, bool four) {
     std::string why;
     auto dx = D3d12::create(game.gpu, library, why);
-    Xell xell;
-    if (!dx || !Xell::load(folder) || xell.create(dx->device())) return std::printf("no D3D12 or XeLL: %s\n", why.c_str()), false;
+    Xell xell, second;
+    if (!dx || !Xell::load(folder) || xell.create(dx->device()) || (four && second.create(dx->device()))) return std::printf("no D3D12 or XeLL: %s\n", why.c_str()), false;
     std::unique_ptr<FrameGeneration> fg;
     auto blank = game.buffer(VkDeviceSize(size.width) * size.height * 12);
     struct Item {
@@ -279,9 +283,10 @@ bool passAround(const Headless& game, const char* folder, const char* library, V
     for (uint32_t first = 1; first <= frames && working; first += 1000) {
         const uint32_t part = first / 1000 % 3 + 2;
         const VkExtent2D output{size.width * part / 4 & ~1u, size.height * part / 4 & ~1u}, render{output.width * 2 / 3, output.height * 2 / 3};
-        fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120);
+        fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120, second.context());
         while (fg->state() == FrameGeneration::State::Starting) usleep(100);
         xell.setMode(true, 0);
+        if (four) second.setMode(true, 0);
         Line recorded, submitted;
         std::thread presenter([&] {
             for (Item item; (item = recorded.take()).number;) {
@@ -293,7 +298,7 @@ bool passAround(const Headless& game, const char* folder, const char* library, V
         });
         std::thread worker([&] {
             for (Item item; (item = submitted.take()).number;) {
-                const auto result = fg->result(item.slot, item.number % 7 ? 5'000'000'000 : 0);
+                const auto result = fg->result(item.slot, item.number % 7 ? 5'000'000'000 : 0, four ? 2 : 0);
                 if (result.state == FrameGeneration::Result::Ready) finished &= game.wait(fg->outputs(), result.value), generated++;
                 else (result.state == FrameGeneration::Result::Pending ? abandoned : item.number / 100 % 2 ? off : none)++;
                 fg->release(item.slot);
@@ -328,13 +333,12 @@ bool passAround(const Headless& game, const char* folder, const char* library, V
     }
     std::printf("%u frames through three threads: %u generated, %u given back early, %u without a slot, %u while switched off, %u not generated; video memory without a generator %.0f MB, at the end %.0f\n",
                 frames, generated, abandoned, skipped, off, none, memory[0], memory[1]);
-    xell.destroy();
+    xell.destroy(), second.destroy();
     for (auto fence : done) vkDestroyFence(game.gpu.device, fence, nullptr);
     game.destroy(blank);
     return working && finished && generated > frames / 5 && generated + abandoned + skipped + off + none == frames;
 }
-// ---- More than one picture between two rendered ones: a second generator, from a copy of the DLL, gets the first
-// one's picture in between as if it had been rendered.
+// ---- One or three pictures between two rendered ones of the scene in scene.comp, compared with the true ones.
 
 // A compute shader whose first bindings are sampled and whose others are storage images.
 struct Pass {
@@ -432,39 +436,38 @@ double place(const uint8_t* got, const std::vector<uint32_t>* truth, double at) 
     return at + 0.125 * (e[0] - e[2]) / (e[0] - 2 * e[1] + e[2]);
 }
 
-// images: 2 or 4 per rendered one. warp: move depth and motion halfway, or take them as they are. hard: scene.comp.
+// images: 2 or 4 per rendered one. hard: scene.comp.
 bool quarters(const Headless& game, const char* folder, const char* library, VkExtent2D output, VkExtent2D render, uint32_t frames, uint32_t pace,
-              int images, bool warp, bool hard, float speed, bool judge, bool keep) {
+              int images, bool hard, float speed, bool judge, bool keep) {
     std::string why;
     auto dx = D3d12::create(game.gpu, library, why);
     if (!dx || !Xell::load(folder)) return std::printf("no D3D12 or no XeLL: %s\n", why.c_str()), false;
-    const uint32_t stages = images == 4 ? 2 : 1;
+    const bool four = images == 4;
     Xell xell[2];
-    std::unique_ptr<FrameGeneration> fg[2];
-    for (uint32_t k = 0; k < stages; k++) {
-        const double before = videoMemory(), start = now();
-        if (const int r = xell[k].create(dx->device())) return std::printf("XeLL %u: %s\n", k, Xell::reason(r)), false;
-        fg[k] = std::make_unique<FrameGeneration>(dx.get(), xell[k].context(), folder, output, render, false, 120, k);
-        while (fg[k]->state() == FrameGeneration::State::Starting) usleep(200);
-        if (fg[k]->state() == FrameGeneration::State::Failed) return std::printf("generator %u: %s\n", k, fg[k]->reason()), false;
-        if (const int r = xell[k].setMode(true, 0)) return std::printf("XeLL %u: %s\n", k, Xell::reason(r)), false;
-        std::printf("generator %u ready after %.1f ms, %.0f MB\n", k, now() - start, videoMemory() - before);
-    }
+    for (auto& one : xell)
+        if (const int r = one.create(dx->device())) return std::printf("XeLL: %s\n", Xell::reason(r)), false;
+    const double before = videoMemory(), start = now();
+    auto fg = std::make_unique<FrameGeneration>(dx.get(), xell[0].context(), folder, output, render, false, 120, four ? xell[1].context() : nullptr);
+    while (fg->state() == FrameGeneration::State::Starting) usleep(200);
+    if (fg->state() == FrameGeneration::State::Failed) return std::printf("not available: %s\n", fg->reason()), false;
+    for (auto& one : xell)
+        if (const int r = one.setMode(true, 0)) return std::printf("XeLL: %s\n", Xell::reason(r)), false;
+    std::printf("ready after %.1f ms, %.0f MB\n", now() - start, videoMemory() - before);
+    Halfway halfway;
+    if (four && !halfway.create(game.gpu, render)) return std::printf("no pass for the middle\n"), false;
 
     const uint32_t loop = std::min(frames, 8u);
     const size_t colorBytes = size_t(output.width) * output.height * 4, smallBytes = size_t(render.width) * render.height * 4;
     constexpr auto cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    VkDeviceMemory places[6]{};
-    Image large, depth = game.image(render, VK_FORMAT_R32_SFLOAT, places[1]), motion = game.image(render, VK_FORMAT_R16G16_SFLOAT, places[2]),
-          nearest = game.image(render, VK_FORMAT_R32_UINT, places[3]), small;
-    VkCommandBuffer cbs[3][2], other = game.commands();
-    for (auto& pair : cbs) for (auto& cb : pair) cb = game.commands();
+    VkDeviceMemory places[4]{};
+    Image large, depth = game.image(render, VK_FORMAT_R32_SFLOAT, places[1]), motion = game.image(render, VK_FORMAT_R16G16_SFLOAT, places[2]), small;
+    VkCommandBuffer cbs[3]{game.commands(), game.commands(), game.commands()}, other = game.commands();
     // Truth[i][k]: k quarters after picture i.
     std::vector<Headless::Buffer> uploads;
     std::vector<std::vector<uint32_t>> truth[8];
-    if (hard) large = game.image(output, VK_FORMAT_R8G8B8A8_UNORM, places[0]), small = game.image(render, VK_FORMAT_R8G8B8A8_UNORM, places[4]);
+    if (hard) large = game.image(output, VK_FORMAT_R8G8B8A8_UNORM, places[0]), small = game.image(render, VK_FORMAT_R8G8B8A8_UNORM, places[3]);
     {
-        const Pass picture(game, picture_spv, 0, 1, sizeof(ScenePush)), inputs(game, scene_spv, 0, 3, sizeof(ScenePush));
+        const Pass picture(game, ::picture, 0, 1, sizeof(ScenePush)), inputs(game, ::scene, 0, 3, sizeof(ScenePush));
         const float elapsed = hard ? speed / 60 : speed;
         const Scene simple{output.width, output.height};
         for (uint32_t i = 0; i < loop; i++) {
@@ -519,106 +522,64 @@ bool quarters(const Headless& game, const char* folder, const char* library, VkE
         }
     }
 
-    const Pass middle(game, middle_spv, 2, 5, 12);
     auto read = game.buffer(3 * colorBytes, cached);
     struct Score {
         double generated{}, blend{}, held{}, worst{}, worstBlend{}, worstHeld{}, at{};
     } scores[3];
     std::vector<double> first, all; // Until the first picture that is shown is complete, and until the last one is.
-    uint32_t number = 0, judged = 0;
+    uint32_t judged = 0;
     double cpu = 0, compute = 0, graphics = 0;
     for (uint32_t i = 0; i < frames; i++) {
         const double frameStart = now();
         const uint32_t phase = i % loop;
         const bool cut = !phase;
         const auto& from = uploads[phase];
-        const auto take = [&](uint32_t stage) {
-            FrameGeneration::Slot* slot;
-            while (!(slot = fg[stage]->acquire())) usleep(50);
-            return slot;
-        };
-        const auto whole = take(0), half = stages > 1 ? take(1) : nullptr, late = stages > 1 ? take(1) : nullptr;
-        auto& cb = cbs[i % 3];
-        game.submit(cb[0], [&](VkCommandBuffer cb) {
-            fill(game, cb, from.buffer, *whole);
-            if (stages == 1) return;
-            fill(game, cb, from.buffer, *late);
-            if (cut) return;
-            const Image* const now[]{&depth, &motion};
-            VkImageMemoryBarrier2 before[5];
-            for (int k = 0; k < 2; k++) before[k] = imageBarrier(now[k]->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, computeRead, transferWrite);
-            before[2] = imageBarrier(nearest.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, computeWrite, transferWrite);
-            const Use later = warp ? computeRead | computeWrite : transferWrite;
-            before[3] = imageBarrier(half->depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, anyWrite, later);
-            before[4] = imageBarrier(half->motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, anyWrite, later);
+        FrameGeneration::Slot* slot;
+        while (!(slot = fg->acquire())) usleep(50);
+        game.submit(cbs[i % 3], [&](VkCommandBuffer cb) {
+            fill(game, cb, from.buffer, *slot);
+            if (!four) return;
+            // From pictures of their own, as D3D12 has got those of the slot by now.
+            VkImageMemoryBarrier2 before[]{imageBarrier(depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, computeRead, transferWrite),
+                                           imageBarrier(motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, computeRead, transferWrite),
+                                           imageBarrier(slot->halfDepth.image, VK_IMAGE_LAYOUT_UNDEFINED, slot->halfDepth.layout, anyWrite, computeWrite),
+                                           imageBarrier(slot->halfMotion.image, VK_IMAGE_LAYOUT_UNDEFINED, slot->halfMotion.layout, anyWrite, computeWrite)};
             barrier(cb, {}, before);
-            const VkBufferImageCopy regions[2]{{colorBytes, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {render.width, render.height, 1}},
-                                               {colorBytes + smallBytes, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {render.width, render.height, 1}}};
-            const Image* const target[]{warp ? &depth : &half->depth, warp ? &motion : &half->motion};
-            for (int k = 0; k < 2; k++) vkCmdCopyBufferToImage(cb, from.buffer, target[k]->image, VK_IMAGE_LAYOUT_GENERAL, 1, &regions[k]);
-            if (warp) {
-                const VkClearColorValue holes{.uint32 = {~0u, ~0u, ~0u, ~0u}};
-                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                vkCmdClearColorImage(cb, nearest.image, VK_IMAGE_LAYOUT_GENERAL, &holes, 1, &range);
-                struct {
-                    float back[2];
-                    uint32_t turn;
-                } push{{0.5f, 0.5f}, 0};
-                for (; push.turn < 3; push.turn++) {
-                    barrier(cb, transferWrite | computeWrite, computeRead | computeWrite);
-                    middle.run(cb, &push, render, {&depth, &motion, &nearest, &half->depth, &half->motion});
-                }
+            VkDeviceSize offset = colorBytes;
+            for (auto image : {&depth, &motion}) {
+                const VkBufferImageCopy region{offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {render.width, render.height, 1}};
+                vkCmdCopyBufferToImage(cb, from.buffer, image->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+                offset += smallBytes;
             }
-            VkImageMemoryBarrier2 after[2]{imageBarrier(half->depth.image, VK_IMAGE_LAYOUT_GENERAL, half->depth.layout, transferWrite | computeWrite, untouched),
-                                           imageBarrier(half->motion.image, VK_IMAGE_LAYOUT_GENERAL, half->motion.layout, transferWrite | computeWrite, untouched)};
+            barrier(cb, transferWrite, computeRead);
+            halfway.record(cb, depth, motion, {1, 1}, slot->halfDepth, slot->halfMotion);
+            VkImageMemoryBarrier2 after[]{imageBarrier(slot->halfDepth.image, slot->halfDepth.layout, slot->halfDepth.layout, computeWrite, untouched),
+                                          imageBarrier(slot->halfMotion.image, slot->halfMotion.layout, slot->halfMotion.layout, computeWrite, untouched)};
             for (auto& b : after) b.srcQueueFamilyIndex = game.family, b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
             barrier(cb, {}, after);
-        }, fg[0]->inputs(), whole->value);
-        if (!game.wait(fg[0]->inputs(), whole->value)) return std::printf("the game's own work hangs\n"), false; // So that only the generation is timed.
+        }, fg->inputs(), slot->value);
+        if (!game.wait(fg->inputs(), slot->value)) return std::printf("the game's own work hangs\n"), false; // So that only the generation is timed.
         const double sent = now();
-        auto frame = describe(i + 1, cut);
-        fg[0]->submit(whole, frame);
-        const auto one = fg[0]->result(whole, 5'000'000'000);
-        const bool made = one.state == FrameGeneration::Result::Ready;
-        if (made == cut) return std::printf("frame %u: %s\n", i, made ? "a picture across the cut" : one.reason ? one.reason : "no answer"), false;
-        if (stages > 1) {
-            game.submit(cb[1], [&](VkCommandBuffer cb) {
-                if (cut) return;
-                borrow(game, cb, whole->generated[0], false);
-                const auto before = imageBarrier(half->color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, anyWrite, transferWrite);
-                barrier(cb, {}, {&before, 1});
-                const VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {output.width, output.height, 1}};
-                vkCmdCopyImage(cb, whole->generated[0].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, half->color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-                auto after = imageBarrier(half->color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, half->color.layout, transferWrite, untouched);
-                after.srcQueueFamilyIndex = game.family, after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-                barrier(cb, {}, {&after, 1});
-                borrow(game, cb, whole->generated[0], true);
-            }, fg[1]->inputs(), late->value, made ? fg[0]->outputs() : VkSemaphore{}, one.value); // Also reaches the value of `half`.
-            frame.motionScaleX = frame.motionScaleY = 0.5f;
-            if (cut) fg[1]->release(half);
-            else frame.number = ++number, fg[1]->submit(half, frame);
-            frame.number = ++number;
-            fg[1]->submit(late, frame);
-            for (const auto slot : {half, late}) {
-                if (cut) break;
-                const auto more = fg[1]->result(slot, 5'000'000'000);
-                if (more.state != FrameGeneration::Result::Ready) return std::printf("frame %u, second generator: %s\n", i, more.reason ? more.reason : "no answer"), false;
-                if (!game.wait(fg[1]->outputs(), more.value)) return std::printf("frame %u never finishes\n", i), false;
-                (slot == half ? first : all).push_back(now() - sent);
-            }
-            if (cut) fg[1]->result(late, 5'000'000'000);
-        } else if (made) {
-            if (!game.wait(fg[0]->outputs(), one.value)) return std::printf("frame %u never finishes\n", i), false;
-            first.push_back(now() - sent), all.push_back(now() - sent);
+        fg->submit(slot, describe(i + 1, cut));
+        const uint32_t pictures = uint32_t(fg->times().size());
+        const bool made = !cut;
+        for (uint32_t k = 0; k < pictures; k++) {
+            const auto one = fg->result(slot, 5'000'000'000, k);
+            if ((one.state == FrameGeneration::Result::Ready) != made)
+                return std::printf("frame %u, picture %u: %s\n", i, k, cut ? "across the cut" : one.reason ? one.reason : "no answer"), false;
+            if (!made) continue;
+            if (!game.wait(fg->outputs(), one.value)) return std::printf("frame %u never finishes\n", i), false;
+            if (!k) first.push_back(now() - sent);
+            if (k == pictures - 1) all.push_back(now() - sent);
         }
         if (made && judge && i < loop) {
-            const FrameGeneration::Slot* const slots[3]{half, whole, late};
+            const Image* const pictures[3]{four ? &slot->generated[0] : nullptr, &slot->generated[four], four ? &slot->generated[2] : nullptr};
             game.submit(other, [&](VkCommandBuffer cb) {
                 for (int k = 0; k < 3; k++) {
-                    if (!slots[k]) continue;
-                    borrow(game, cb, slots[k]->generated[0], false);
-                    copyOut(cb, slots[k]->generated[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, VkDeviceSize(k) * colorBytes);
-                    borrow(game, cb, slots[k]->generated[0], true);
+                    if (!pictures[k]) continue;
+                    borrow(game, cb, *pictures[k], false);
+                    copyOut(cb, *pictures[k], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, VkDeviceSize(k) * colorBytes);
+                    borrow(game, cb, *pictures[k], true);
                 }
                 barrier(cb, transferWrite, hostRead);
             });
@@ -636,7 +597,7 @@ bool quarters(const Headless& game, const char* folder, const char* library, VkE
                 auto& s = scores[k];
                 s.blend += psnr(mixed, real, colorBytes), s.held += psnr(held, real, colorBytes);
                 s.worstBlend += worst(mixed, real, output), s.worstHeld += worst(held, real, output);
-                if (!slots[k]) continue;
+                if (!pictures[k]) continue;
                 s.generated += psnr(got, real, colorBytes), s.worst += worst(got, real, output), s.at += place(got, five + k, 0.25 * (k + 1));
                 if (keep && i == loop - 1) {
                     const std::string name = std::to_string(k + 1);
@@ -646,11 +607,7 @@ bool quarters(const Headless& game, const char* folder, const char* library, VkE
             }
             if (keep && i == loop - 1) save("before.ppm", bytes(five[0]), output.width, output.height), save("after.ppm", bytes(five[4]), output.width, output.height);
         }
-        fg[0]->release(whole);
-        if (stages > 1) {
-            if (!cut) fg[1]->release(half);
-            fg[1]->release(late);
-        }
+        fg->release(slot);
         if (i == loop) cpu = cpuTime(), compute = gpuTime("compute"), graphics = gpuTime("gfx"), first.clear(), all.clear();
         if (const double left = double(pace) - (now() - frameStart); left > 0) usleep(useconds_t(left * 1000));
     }
@@ -669,24 +626,25 @@ bool quarters(const Headless& game, const char* folder, const char* library, VkE
     }
     std::printf("the first shown picture is complete after %.2f ms (95%% %.2f), the last after %.2f ms (95%% %.2f)\n", median(first), median(first, 0.95), median(all), median(all, 0.95));
     VK_TRY(vkQueueWaitIdle(game.queue));
-    for (auto& one : fg) one.reset();
+    fg.reset();
+    halfway.destroy(game.gpu.device);
     for (auto& one : xell) one.destroy();
     for (auto& b : uploads) game.destroy(b);
     game.destroy(read);
     uint32_t k = 0;
-    for (auto image : {&large, &depth, &motion, &nearest, &small}) game.destroy(*image, places[k++]);
+    for (auto image : {&large, &depth, &motion, &small}) game.destroy(*image, places[k++]);
     return true;
 }
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) return std::printf("usage: %s <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [width= height= scale=%% or inwidth= inheight= frames= pace=ms save=1, or cycles=, or threads=frames, or images=2|4 warp=0|1 hard=0|1 speed=%% judge=0|1]\n", argv[0]), 1;
+    if (argc < 3) return std::printf("usage: %s <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [width= height= scale=%% or inwidth= inheight= frames= pace=ms save=1, or cycles= [images=4], or threads=frames [images=4], or images=2|4 hard=0|1 speed=%% judge=0|1]\n", argv[0]), 1;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::string folder = argv[1];
     Headless game;
     game.extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    features.features.shaderStorageImageWriteWithoutFormat = features.features.shaderStorageImageExtendedFormats = VK_TRUE;
+    features.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     game.features = &features;
     if (access((folder + "/libxess_fg.dll").c_str(), R_OK) || access(argv[2], R_OK) || !game.create()) return std::printf("skipped: no DLLs or no GPU\n"), 77;
     const VkExtent2D output{uint32_t(option(argc, argv, "width", 1280)), uint32_t(option(argc, argv, "height", 720))};
@@ -694,19 +652,20 @@ int main(int argc, char** argv) {
     const VkExtent2D render{uint32_t(option(argc, argv, "inwidth", int(output.width * scale / 100))), uint32_t(option(argc, argv, "inheight", int(output.height * scale / 100)))};
 
     std::string why;
+    const int images = option(argc, argv, "images", 0);
     if (const int cycles = option(argc, argv, "cycles", 0)) {
         for (int i = 0; i < cycles; i++)
-            if (!cycle(game, folder.c_str(), argv[2], output, i)) return 1;
+            if (!cycle(game, folder.c_str(), argv[2], output, i, images == 4)) return 1;
         game.destroy();
         return 0;
     }
     if (const int threaded = option(argc, argv, "threads", 0)) {
-        const bool good = passAround(game, folder.c_str(), argv[2], output, uint32_t(threaded), uint32_t(option(argc, argv, "pace", 3)));
+        const bool good = passAround(game, folder.c_str(), argv[2], output, uint32_t(threaded), uint32_t(option(argc, argv, "pace", 3)), images == 4);
         game.destroy();
         return good ? 0 : 1;
     }
-    if (const int images = option(argc, argv, "images", 0)) {
-        const bool good = quarters(game, folder.c_str(), argv[2], output, render, frames, pace, images, option(argc, argv, "warp", 1), option(argc, argv, "hard", 1),
+    if (images) {
+        const bool good = quarters(game, folder.c_str(), argv[2], output, render, frames, pace, images, option(argc, argv, "hard", 1),
                                    float(option(argc, argv, "speed", 100)) / 100, option(argc, argv, "judge", 1), option(argc, argv, "save", 0));
         game.destroy();
         return good ? 0 : 1;
