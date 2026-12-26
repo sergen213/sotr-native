@@ -8,7 +8,8 @@ public:
     // The buffer that the calling thread's next picture belongs in, and its number.
     virtual uint32_t target() = 0;
     virtual ID3D12Resource* buffer(uint32_t) = 0;
-    virtual void present(ID3D12CommandQueue*) = 0;
+    // The queue has got all commands that fill target(). The rest is what the caller asked of the display.
+    virtual void present(ID3D12CommandQueue*, UINT interval, UINT flags) = 0;
 protected:
     ~Screen() = default;
 };

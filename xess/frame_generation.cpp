@@ -110,7 +110,7 @@ struct FrameGeneration::Impl final : Screen {
     // ---- Screen: what the DLL takes for the display.
     uint32_t target() override { return std::this_thread::get_id() == own && current ? uint32_t(current - entries) : slotCount; }
     ID3D12Resource* buffer(uint32_t i) override { return i < slotCount ? entries[i].generatedPicture.resource.get() : i == slotCount ? discard.get() : nullptr; }
-    void present(ID3D12CommandQueue* from) override {
+    void present(ID3D12CommandQueue* from, UINT, UINT) override {
         {
             std::lock_guard one(presenting);
             from->Signal(presented.get(), ++lastPresented);
