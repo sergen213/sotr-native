@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <vector>
 
 // A Vulkan device as the game has one, without a window. For tests and tools.
 namespace sotr {
@@ -17,6 +18,9 @@ struct Headless {
     VkCommandPool pool{};
     VkPhysicalDeviceMemoryProperties memory{};
     float timestampPeriod{};
+    // To add to before create().
+    std::vector<const char*> instanceExtensions, extensions{VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
+    void* features{};
 
     bool create() { // False: no GPU that could run the DLLs.
         if (volkInitialize()) return false;
@@ -24,6 +28,8 @@ struct Headless {
         app.apiVersion = VK_API_VERSION_1_3;
         VkInstanceCreateInfo instance{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         instance.pApplicationInfo = &app;
+        instance.enabledExtensionCount = uint32_t(instanceExtensions.size());
+        instance.ppEnabledExtensionNames = instanceExtensions.data();
         if (vkCreateInstance(&instance, nullptr, &gpu.instance)) return false;
         volkLoadInstance(gpu.instance);
         VkPhysicalDevice all[8];
@@ -38,12 +44,11 @@ struct Headless {
         if (!gpu.physical) return false;
         const float priority = 1;
         VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &priority}; // Family 0 can do everything on the known drivers.
-        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, features};
         f13.synchronization2 = VK_TRUE;
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
         f12.timelineSemaphore = f12.hostQueryReset = VK_TRUE;
-        const char* extensions[]{VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
-        VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &q, 0, nullptr, 2, extensions};
+        VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &q, 0, nullptr, uint32_t(extensions.size()), extensions.data()};
         if (vkCreateDevice(gpu.physical, &device, nullptr, &gpu.device)) return false;
         volkLoadDevice(gpu.device);
         gpu.instanceProc = vkGetInstanceProcAddr;

@@ -1,6 +1,6 @@
 // What does xellSleep do? Runs a loop like the game's without a window and prints one line per configuration:
 // loads and frame limits, or with --markers what missing and late markers do.
-// Add --generate for XeSS Frame Generation. --sequence shows what switching does, see below.
+// --compare sets XeLL beside AMD Anti-Lag 2 and no pacing. Add --generate for XeSS Frame Generation. --sequence shows what switching does, see below.
 //
 // The main thread sleeps, samples input and simulates. The render thread works one frame behind: it records,
 // submits work for the GPU and presents. The next frame's submission waits until the GPU has finished the
@@ -77,6 +77,67 @@ struct Case {
     bool generate = false; // Only with a generator.
 };
 
+// A swap chain without a window, because AMD's driver counts frames by presents. Nobody looks at the pictures.
+class Display {
+    Headless& game;
+    VkSurfaceKHR surface{};
+    VkSwapchainKHR chain{};
+    VkSemaphore done[8]{};
+    unsigned at = 0;
+
+public:
+    Display(Headless& g) : game(g) {
+        const VkHeadlessSurfaceCreateInfoEXT nowhere{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+        VK_TRY(vkCreateHeadlessSurfaceEXT(game.gpu.instance, &nowhere, nullptr, &surface));
+        VkBool32 supported = false;
+        VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(game.gpu.physical, 0, surface, &supported));
+        NEED(supported);
+        VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        info.surface = surface;
+        info.minImageCount = 6;
+        info.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        info.imageExtent = {64, 64};
+        info.imageArrayLayers = 1;
+        info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        VK_TRY(vkCreateSwapchainKHR(game.gpu.device, &info, nullptr, &chain));
+        VkImage images[16];
+        uint32_t count = 16;
+        VK_TRY(vkGetSwapchainImagesKHR(game.gpu.device, chain, &count, images));
+        const auto cb = game.commands();
+        game.submit(cb, [&](VkCommandBuffer record) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto ready = imageBarrier(images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, untouched, untouched);
+                barrier(record, {}, {&ready, 1});
+            }
+        });
+        VK_TRY(vkQueueWaitIdle(game.queue));
+        const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (auto& s : done) VK_TRY(vkCreateSemaphore(game.gpu.device, &semaphore, nullptr, &s));
+    }
+    ~Display() {
+        vkQueueWaitIdle(game.queue);
+        for (auto s : done) vkDestroySemaphore(game.gpu.device, s, nullptr);
+        vkDestroySwapchainKHR(game.gpu.device, chain, nullptr);
+        vkDestroySurfaceKHR(game.gpu.instance, surface, nullptr);
+    }
+    VkSemaphore next() { return done[++at % 8]; } // For the submission that show(…, true) waits for.
+    void show(std::mutex& queueLock, bool wait = false) {
+        const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence;
+        VK_TRY(vkCreateFence(game.gpu.device, &info, nullptr, &fence));
+        uint32_t image;
+        VK_TRY(vkAcquireNextImageKHR(game.gpu.device, chain, 1'000'000'000, VK_NULL_HANDLE, fence, &image));
+        VK_TRY(vkWaitForFences(game.gpu.device, 1, &fence, VK_TRUE, 1'000'000'000));
+        vkDestroyFence(game.gpu.device, fence, nullptr);
+        const VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, wait, &done[at % 8], 1, &chain, &image, nullptr};
+        std::lock_guard hold(queueLock);
+        VK_TRY(vkQueuePresentKHR(game.queue, &present));
+    }
+};
+
 class Loop {
     static constexpr unsigned slots = 3;
     static constexpr VkDeviceSize copyBytes = 64 << 20;
@@ -90,11 +151,12 @@ class Loop {
     VkSemaphore timeline{};
     std::vector<uint64_t> gpuTimes;
     double gpuOffset{}, copyMs{};
-    uint64_t submitted{};
+    std::atomic<uint64_t> submitted{};
+    std::mutex queueLock;
 
     void waitFor(uint64_t value) { NEED(!value || game.wait(timeline, value)); }
     // Copies for about this long, and fills the slot. Its two time stamps go to `frame`.
-    void submit(unsigned frame, double ms, FrameGeneration::Slot* slot = nullptr) {
+    void submit(unsigned frame, double ms, FrameGeneration::Slot* slot = nullptr, VkSemaphore shown = VK_NULL_HANDLE) {
         waitFor(submitted > slots - 1 ? submitted - (slots - 1) : 0);
         const auto cb = commands[submitted % slots];
         const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -124,11 +186,14 @@ class Loop {
         }
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, 2 * frame + 1);
         VK_TRY(vkEndCommandBuffer(cb));
-        const VkSemaphore signals[]{timeline, slot ? generator->inputs() : VK_NULL_HANDLE};
-        const uint64_t values[]{++submitted, slot ? slot->value : 0};
-        const VkTimelineSemaphoreSubmitInfo timelines{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, slot ? 2u : 1u, values};
-        const VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timelines, 0, nullptr, nullptr, 1, &cb, slot ? 2u : 1u, signals};
+        const VkSemaphore signals[]{timeline, slot ? generator->inputs() : shown};
+        const uint64_t values[]{submitted + 1, slot ? slot->value : 0};
+        const uint32_t count = slot || shown ? 2 : 1;
+        const VkTimelineSemaphoreSubmitInfo timelines{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, count, values};
+        const VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timelines, 0, nullptr, nullptr, 1, &cb, count, signals};
+        std::lock_guard hold(queueLock);
         VK_TRY(vkQueueSubmit(game.queue, 1, &info, VK_NULL_HANDLE));
+        ++submitted;
     }
     void collect(unsigned frames) {
         gpuTimes.resize(2 * frames);
@@ -163,10 +228,14 @@ public:
         const auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         from = game.buffer(copyBytes, local), to = game.buffer(copyBytes, local);
         copyMs = .2;
-        for (int i = 0; i < 40; ++i) submit(i, 20); // Clocks up.
-        idle();
-        collect(40);
-        copyMs *= 20 / (gpuTime(79) - gpuTime(78));
+        for (int again = 0, steady = 0; again < 40 && steady < 5; ++again) { // The clocks take a second or two to come up.
+            for (int i = 0; i < 10; ++i) submit(i, 20);
+            idle();
+            collect(10);
+            const double wrong = 20 / (gpuTime(19) - gpuTime(18));
+            steady = std::abs(wrong - 1) < .03 ? steady + 1 : 0;
+            copyMs *= wrong;
+        }
     }
     ~Loop() {
         idle();
@@ -182,9 +251,138 @@ public:
     }
     // Null, or why there is no frame generation.
     const char* startGenerator(D3d12& d3d) {
-        generator = std::make_unique<FrameGeneration>(d3d, xell.context(), XESS_DLLS, output, input, false, 120);
+        generator = std::make_unique<FrameGeneration>(&d3d, xell.context(), XESS_DLLS, output, input, false, 120);
         while (generator->state() == FrameGeneration::State::Starting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return generator->state() == FrameGeneration::State::Failed ? generator->reason() : nullptr;
+    }
+
+    // What a player would notice, with frames shown the way the layer shows them: a thread of its own waits for the
+    // generated picture, shows it, and shows the rendered one half a frame later.
+    enum class Pacing { None, Xell, Driver };
+    struct Pace {
+        double frame, uneven, slowest, sleep, untilDone, untilShown, shownUneven;
+        unsigned generated;
+    };
+    Pace pace(Pacing pacing, double gpu, bool generate, unsigned frames, Display* display) {
+        static uint32_t number = 0;
+        idle();
+        std::vector<double> input(frames), sleeping(frames), shown(frames), everyShown;
+        std::mutex lock;
+        std::condition_variable changed;
+        std::deque<unsigned> waiting;
+        struct Pending { unsigned i; FrameGeneration::Slot* slot; };
+        std::deque<Pending> showing;
+        unsigned generated = 0;
+        const uint32_t first = number + 1;
+        number += frames;
+        const auto mark = [&](unsigned i, Marker marker) {
+            if (pacing == Pacing::Xell) xell.mark(first + i, marker);
+        };
+        const auto driver = [&](unsigned i, VkAntiLagStageAMD stage) {
+            const VkAntiLagPresentationInfoAMD info{VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, nullptr, stage, first + i};
+            const VkAntiLagDataAMD data{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, nullptr, VK_ANTI_LAG_MODE_ON_AMD, 0, &info};
+            if (pacing == Pacing::Driver) vkAntiLagUpdateAMD(game.gpu.device, &data);
+        };
+        std::thread presenter([&] {
+            double lastReal = 0, interval = gpu;
+            for (unsigned k = 0; generate && k < frames; ++k) {
+                std::unique_lock hold(lock);
+                changed.wait(hold, [&] { return !showing.empty(); });
+                const auto now_ = showing.front();
+                hold.unlock();
+                const auto result = generator->result(now_.slot, 1'000'000'000);
+                if (result.state == FrameGeneration::Result::Ready) {
+                    NEED(game.wait(generator->outputs(), result.value));
+                    ++generated;
+                    everyShown.push_back(now());
+                    if (display) display->show(queueLock);
+                    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::max(0., everyShown.back() + interval / 2 - now())));
+                }
+                shown[now_.i] = now();
+                everyShown.push_back(shown[now_.i]);
+                if (display) display->show(queueLock);
+                if (lastReal) interval += (std::min(shown[now_.i] - lastReal, 100.) - interval) / 8;
+                lastReal = shown[now_.i];
+                generator->release(now_.slot);
+                hold.lock();
+                showing.pop_front();
+                changed.notify_all();
+            }
+        });
+        std::thread renderer([&] {
+            for (unsigned i = 0; i < frames; ++i) {
+                std::unique_lock hold(lock);
+                changed.wait(hold, [&] { return !waiting.empty(); });
+                hold.unlock();
+                mark(i, Marker::SubmitStart);
+                work(3);
+                waitFor(submitted > slots - 1 ? submitted - (slots - 1) : 0);
+                FrameGeneration::Slot* slot = nullptr;
+                while (generate && !(slot = generator->acquire())) {
+                    if (generator->state() == FrameGeneration::State::Failed) std::fprintf(stderr, "%s\n", generator->reason()), std::_Exit(1);
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                submit(i, gpu, slot, display && !generate ? display->next() : VK_NULL_HANDLE);
+                mark(i, Marker::SubmitEnd);
+                driver(i, VK_ANTI_LAG_STAGE_PRESENT_AMD);
+                mark(i, Marker::PresentStart);
+                if (slot) {
+                    FrameGeneration::Frame frame{};
+                    frame.number = first + i;
+                    for (int k = 0; k < 4; ++k) frame.view[k * 5] = frame.projection[k * 5] = 1;
+                    frame.motionScaleX = frame.motionScaleY = 1;
+                    frame.cut = !i;
+                    generator->submit(slot, frame);
+                    hold.lock();
+                    changed.wait(hold, [&] { return showing.empty(); }); // One pair at a time.
+                    showing.push_back({i, slot});
+                    hold.unlock();
+                    changed.notify_all();
+                } else if (display) display->show(queueLock, true);
+                mark(i, Marker::PresentEnd);
+                hold.lock();
+                waiting.pop_front();
+                changed.notify_all();
+            }
+        });
+        for (unsigned i = 0; i < frames; ++i) {
+            if (i) mark(i - 1, Marker::SimulationEnd); // As in the layer: with the next frame.
+            const double before = now();
+            if (pacing == Pacing::Xell) xell.sleep(first + i);
+            driver(i, VK_ANTI_LAG_STAGE_INPUT_AMD);
+            input[i] = now();
+            ++alive;
+            sleeping[i] = input[i] - before;
+            mark(i, Marker::SimulationStart);
+            work(3);
+            std::unique_lock hold(lock);
+            changed.wait(hold, [&] { return waiting.empty(); });
+            waiting.push_back(i);
+            changed.notify_all();
+        }
+        renderer.join();
+        presenter.join();
+        const VkAntiLagDataAMD off{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, nullptr, VK_ANTI_LAG_MODE_OFF_AMD, 0, nullptr};
+        if (pacing == Pacing::Driver) vkAntiLagUpdateAMD(game.gpu.device, &off);
+        calibrate();
+        collect(frames);
+        const unsigned warm = frames / 4;
+        std::vector<double> done, seen, frame, between;
+        for (unsigned i = warm; i < frames; ++i) {
+            done.push_back(gpuTime(2 * i + 1) - input[i]);
+            seen.push_back((generate ? shown[i] : gpuTime(2 * i + 1)) - input[i]);
+            frame.push_back(gpuTime(2 * i + 1) - gpuTime(2 * i - 1));
+        }
+        for (size_t i = everyShown.size() / 4 + 1; i < everyShown.size(); ++i) between.push_back(everyShown[i] - everyShown[i - 1]);
+        const auto spread = [](const std::vector<double>& v) {
+            double mean = 0, square = 0;
+            for (double x : v) mean += x / double(v.size());
+            for (double x : v) square += (x - mean) * (x - mean) / double(v.size());
+            return std::sqrt(square);
+        };
+        sleeping.erase(sleeping.begin(), sleeping.begin() + warm);
+        return {(gpuTime(2 * frames - 1) - gpuTime(2 * warm - 1)) / (frames - warm), spread(frame), at(frame, .99), at(sleeping, .5), at(done, .5), at(seen, .5),
+                spread(generate ? between : frame), generated};
     }
 
     struct Result {
@@ -316,7 +514,15 @@ void print(const Case& c, const Loop::Result& r) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
         NEED(!access(XESS_DLLS "/libxell.dll", R_OK));
+    const auto wanted = [&](const char* option) { return std::any_of(argv + 1, argv + argc, [&](const char* a) { return !std::strcmp(a, option); }); };
+    const bool compare = wanted("--compare");
     Headless game;
+    VkPhysicalDeviceAntiLagFeaturesAMD antiLag{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD, nullptr, VK_TRUE};
+    if (compare) { // Needs AMD's driver.
+        game.instanceExtensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+        game.extensions.insert(game.extensions.end(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_AMD_ANTI_LAG_EXTENSION_NAME});
+        game.features = &antiLag;
+    }
     NEED(game.create());
     giveUp();
     std::string why;
@@ -326,7 +532,6 @@ int main(int argc, char** argv) {
     Xell xell;
     if (const int result = xell.create(d3d->device()); result < 0) return std::fprintf(stderr, "XeLL: %s\n", Xell::reason(result)), 1;
     Loop loop(game, xell);
-    const auto wanted = [&](const char* option) { return std::any_of(argv + 1, argv + argc, [&](const char* a) { return !std::strcmp(a, option); }); };
     const bool generate = wanted("--generate");
     if (generate) {
         if (const char* reason = loop.startGenerator(*d3d)) return std::fprintf(stderr, "XeSS-FG: %s\n", reason), 1;
@@ -339,6 +544,28 @@ int main(int argc, char** argv) {
         bool low = false;
         uint32_t limit = 1;
         return !(std::abs(a.frame - 10) < .2 && a.codes.size() == 1 && a.codes.count(0) && b.codes.size() == 1 && b.codes.count(0) && xell.mode(low, limit) >= 0 && low && !limit);
+    }
+
+    if (compare) {
+        Display display(game);
+        std::printf(" gpu  pacing      |   fps   change | frame  uneven    99%% |  sleep | input to done  to shown | shown uneven | generated\n");
+        for (const double gpu : {8., 12., 20.}) {
+            double before = 0;
+            for (const auto pacing : {Loop::Pacing::None, Loop::Pacing::Xell, Loop::Pacing::Driver}) {
+                if (generate) { // Every line starts with nothing learned.
+                    loop.stopGenerator();
+                    xell.destroy();
+                    if (xell.create(d3d->device()) < 0 || loop.startGenerator(*d3d)) return 1;
+                }
+                xell.setMode(generate || pacing == Loop::Pacing::Xell, 0);
+                const auto r = loop.pace(pacing, gpu, generate, 200, &display);
+                if (!before) before = r.frame;
+                static constexpr const char* names[]{"none", "XeLL", "Anti-Lag 2"};
+                std::printf("%4.0f  %-10s | %6.1f %+6.1f%% | %6.2f %5.2f %6.2f | %6.2f | %8.2f %14.2f | %7.2f | %u\n", gpu, names[int(pacing)], 1e3 / r.frame, 100 * (before / r.frame - 1),
+                    r.frame, r.uneven, r.slowest, r.sleep, r.untilDone, r.untilShown, r.shownUneven, r.generated);
+            }
+        }
+        return 0;
     }
 
     std::printf("XeLL %s\nlow   limit |  gpu  sim rend |   frame    fps |  sleep    99%% |    gpu  queue | latency | generated | markers\n", Xell::version());

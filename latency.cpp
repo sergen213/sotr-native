@@ -80,7 +80,7 @@ unsigned queued{}, unpaired{};
 bool pumping{}, issuing{}, contended{}; // Only the pumping thread uses the last one.
 uint64_t epoch{};
 
-Xell* xell{}; // Under the lock, like the three below. Anti-Lag 2 is off while it is set.
+Xell* xell{}; // Under the lock, like all below. Anti-Lag 2 is off while it is set.
 unsigned xellCalls{}; // Threads that are using it.
 FramePairs pairs;
 uint32_t simulating{}, presenting{}; // The numbers of the frame in simulation and of the last present.
