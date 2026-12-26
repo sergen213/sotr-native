@@ -2,6 +2,7 @@
 #include "completion.hpp"
 #include "cadence.hpp"
 #include "frames.hpp"
+#include "halfway.hpp"
 #include "intel.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
@@ -113,6 +114,7 @@ std::atomic<Clock::rep> beside{};
 struct Presentation {
     VkDevice device{};
     VkExtent2D size{};
+    Halfway halfway;
     std::array<Picture, mostGenerated> composed{}; // More than one only for a generator that works inside the scene's pass.
     VkSampler sampler{};
     VkDescriptorSetLayout descriptors{};
@@ -940,13 +942,15 @@ VkImageMemoryBarrier2 handOver(const Image &image, uint32_t from, uint32_t to, U
 void split(VkCommandBuffer cmd, uint32_t family, const GenerationPass &pass, const Output &made, const Interface &ui) {
     const auto &slot = *pass.slot;
     const auto inputs = memoryBarrier(effectWrite, effectUse);
-    VkImageMemoryBarrier2 begin[4], end[3];
-    for (unsigned i = 0; const auto *image : {&slot.color, &slot.depth, &slot.motion}) {
-        begin[i] = imageBarrier(image->image, VK_IMAGE_LAYOUT_UNDEFINED, image->layout, effectWrite, effectWrite);
-        end[i++] = handOver(*image, family, VK_QUEUE_FAMILY_EXTERNAL, effectWrite, untouched);
+    VkImageMemoryBarrier2 begin[6], end[5];
+    unsigned count = 0;
+    for (const auto *image : {&slot.color, &slot.depth, &slot.motion, &slot.halfDepth, &slot.halfMotion}) {
+        if (!image->image) continue;
+        begin[count] = imageBarrier(image->image, VK_IMAGE_LAYOUT_UNDEFINED, image->layout, effectWrite, effectWrite);
+        end[count++] = handOver(*image, family, VK_QUEUE_FAMILY_EXTERNAL, effectWrite, untouched);
     }
-    begin[3] = imageBarrier(pass.interface.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, computeRead, computeWrite);
-    barrier(cmd, {&inputs, 1}, begin);
+    begin[count] = imageBarrier(pass.interface.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, computeRead, computeWrite);
+    barrier(cmd, {&inputs, 1}, {begin, count + 1});
     auto pictures = screen(made.upscaled, ui);
     pictures[4] = stored(slot.color.view);
     pictures[6] = stored(pass.interface.view);
@@ -955,7 +959,9 @@ void split(VkCommandBuffer cmd, uint32_t family, const GenerationPass &pass, con
         const VkImageCopy copy{colorLayer, {}, colorLayer, {}, {from->size.width, from->size.height, 1}};
         vkCmdCopyImage(cmd, from->image, from->layout, to->image, to->layout, 1, &copy);
     }
-    barrier(cmd, {}, end);
+    if (slot.halfDepth.image)
+        state.halfway.record(cmd, made.depth, made.motion, {float(made.motion.size.width), float(made.motion.size.height)}, slot.halfDepth, slot.halfMotion);
+    barrier(cmd, {}, {end, count});
     if (profileLevel()) profileEffect(cmd, "companion: inputs for XeSS");
 }
 // In front of the copy to the screen: `picture` with the interface of its frame. All go through one image, in turn.
@@ -1010,6 +1016,8 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
     const auto times = source ? source->times() : generatedTimes(made.generating);
     if (xess) {
         if (!source) return;
+        if (times.size() > 1 && !state.halfway && !state.halfway.create(d, made.depth.size))
+            return disable("creating the pass for the picture in the middle", VK_ERROR_OUT_OF_DEVICE_MEMORY);
         // The frame that had the last one was never presented.
         if (pass.slot) source->release(pass.slot);
         pass.slot = source->acquire();
@@ -1326,12 +1334,20 @@ void releaseSwapchainCopies() {
 void forgetGeneration() {
     std::lock_guard lock(guard);
     drainPresentation();
+    beside = 0;
+    if (!state.device) return;
     for (auto &pass : passes) {
         pass.slot = {};
         pass.images = 0;
         destroy(state.device, pass.interface);
     }
-    beside = 0;
+    state.halfway.destroy(state.device);
+    for (unsigned i = 1; i < mostGenerated; ++i) {
+        auto &copies = state.copies[i];
+        if (!copies.empty()) vkFreeCommandBuffers(state.device, state.pool, uint32_t(copies.size()), copies.data());
+        copies.clear();
+        destroy(state.device, state.composed[i]);
+    }
 }
 
 void destroyPresentation() {

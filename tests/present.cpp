@@ -150,7 +150,7 @@ uint32_t presentedNumber() { return late ? presentNumber : 0; }
 struct FrameGeneration::Impl {};
 struct Stand {
     struct Entry : FrameGeneration::Slot {
-        Kept kept[6];
+        Kept kept[8];
         VkCommandBuffer cb;
         bool used{};
         uint64_t done{}, first{};
@@ -216,6 +216,7 @@ struct Run {
     bool xess;
     VkPresentModeKHR mode = VK_PRESENT_MODE_MAILBOX_KHR;
     std::vector<unsigned> missing{};
+    unsigned then = 0; // From the middle of the run on, so many images. Zero: no change.
     unsigned room = 0; // The swapchain is made for so many generated images. Zero: for all.
     int frames = 24;
     std::chrono::microseconds period{}; // Zero: as fast as it goes, and look at the pictures.
@@ -227,10 +228,15 @@ template <class F> F hook(const char* name) { return reinterpret_cast<F>(present
 void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept& hud, Kept (&upscaled)[3], Headless::Buffer& work) {
     scenario = std::string(run.xess ? "XeSS" : "FSR") + ", " + std::to_string(run.images) + " images" + (run.mode == VK_PRESENT_MODE_FIFO_KHR ? ", FIFO" : "") +
                (run.missing.empty() ? "" : ", without number " + std::to_string(run.missing[0]) + (run.missing.size() > 1 ? " and more" : "")) +
-               (run.room ? ", room for " + std::to_string(run.room) : "") + (run.period.count() ? ", timed" : "");
+               (run.room ? ", room for " + std::to_string(run.room) : "") + (run.then ? ", then " + std::to_string(run.then) : "") + (run.period.count() ? ", timed" : "");
     const auto device = game.gpu.device;
-    times.clear();
-    for (unsigned i = 1; i <= run.images; ++i) times.push_back(float(i) / float(run.images + 1));
+    const auto choose = [&](unsigned images) {
+        times.clear();
+        for (unsigned i = 1; i <= images; ++i) times.push_back(float(i) / float(images + 1));
+        // The real one has these for its second stage.
+        for (auto& e : stand->entries) e.halfDepth = images == 3 ? e.kept[6].image : Image{}, e.halfMotion = images == 3 ? e.kept[7].image : Image{};
+    };
+    choose(run.images);
     broken.assign(run.images, false);
     for (unsigned i : run.missing) broken[i] = true;
     late = run.xess;
@@ -241,7 +247,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
     VK_TRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(game.gpu.physical, surface, &caps));
     VkSwapchainCreateInfoKHR swap{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     swap.surface = surface;
-    swap.minImageCount = swapchainImages(caps.minImageCount, caps.minImageCount, caps.maxImageCount, run.room ? run.room : run.images);
+    swap.minImageCount = swapchainImages(caps.minImageCount, caps.minImageCount, caps.maxImageCount, run.room ? run.room : std::max(run.images, run.then));
     swap.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
     swap.imageExtent = size;
     swap.imageArrayLayers = 1;
@@ -306,8 +312,14 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
             if (scenes.size() == 3 * pieces) scenes.erase(scenes.begin(), scenes.begin() + pieces);
             for (int k = 0; k < int(pieces); ++k) scenes.emplace_back(t.scene[k], i * int(pieces) + k);
         }
+        if (run.then && i == run.frames / 2) { // As the layer does it, once nothing uses the last generator any more.
+            VK_TRY(waitForDevice(device));
+            forgetGeneration();
+            for (auto& e : stand->entries) e.used = false;
+            choose(run.then);
+        }
         const auto frame = gameFrames.record(t.scene[pieces - 1]);
-        Output made{picture.image, depth.image, motion.image, !i, run.xess ? unsigned(XessGenerator) : run.images > 1 ? unsigned(FsrThree) : unsigned(FsrGenerator)};
+        Output made{picture.image, depth.image, motion.image, !i, run.xess ? unsigned(XessGenerator) : times.size() > 1 ? unsigned(FsrThree) : unsigned(FsrGenerator)};
         Camera camera{};
         camera.jitterX = float(frameTime / 1000); // Tells the stand-in the time.
         auto shown = ui;
@@ -357,8 +369,10 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
     const unsigned most = run.room ? std::min(run.room, run.images) : run.images;
     std::vector<Clock::time_point> flips;
     for (const auto& e : events) if (e.kind == Event::Flip) flips.push_back(e.at);
-    CHECK(flips.size() == size_t(run.frames) * (most + 1));
-    if (look) {
+    if (run.then) CHECK(flips.size() == size_t(run.frames / 2) * (run.images + 1 + run.then + 1));
+    else CHECK(flips.size() == size_t(run.frames) * (most + 1));
+    if (run.then) {
+    } else if (look) {
         const auto near = [](double a, double b) { return std::abs(a - b) < 0.02; };
         for (size_t i = 0; i < seen.size(); ++i) {
             const double frame = double(i / (most + 1) + 1), flip = double(i % (most + 1) + 1);
@@ -453,7 +467,7 @@ int main() {
     VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->output));
     for (auto& e : stand->entries) {
         for (int k = 0; k < 4; ++k) e.kept[k] = keep(VK_FORMAT_R8G8B8A8_UNORM);
-        e.kept[4] = keep(VK_FORMAT_R32_SFLOAT), e.kept[5] = keep(VK_FORMAT_R16G16_SFLOAT);
+        for (int k : {4, 6}) e.kept[k] = keep(VK_FORMAT_R32_SFLOAT), e.kept[k + 1] = keep(VK_FORMAT_R16G16_SFLOAT);
         for (int k = 0; k < 3; ++k) e.generated[k] = e.kept[k].image;
         e.color = e.kept[3].image, e.depth = e.kept[4].image, e.motion = e.kept[5].image;
         e.cb = game.commands();
@@ -501,6 +515,7 @@ int main() {
         {.images = 1, .xess = true, .missing = {0}}, {.images = 3, .xess = true, .missing = {0}}, {.images = 3, .xess = true, .missing = {1}},
         {.images = 3, .xess = true, .missing = {2}}, {.images = 3, .xess = true, .missing = {0, 1, 2}}, {.images = 2, .xess = true, .missing = {0, 1}},
         {.images = 2, .xess = false, .room = 1}, {.images = 3, .xess = true, .room = 1}, {.images = 3, .xess = true, .room = 2},
+        {.images = 1, .xess = false, .then = 2}, {.images = 2, .xess = false, .then = 1}, {.images = 1, .xess = true, .then = 3}, {.images = 3, .xess = true, .then = 1},
         {.images = 1, .xess = false, .frames = 60, .period = 24ms}, {.images = 2, .xess = false, .frames = 60, .period = 24ms},
         {.images = 1, .xess = true, .frames = 60, .period = 24ms}, {.images = 2, .xess = true, .frames = 60, .period = 24ms}, {.images = 3, .xess = true, .frames = 60, .period = 24ms},
     };

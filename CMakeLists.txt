@@ -214,8 +214,8 @@ if(BUILD_TESTING)
     add_executable(test_upscaler tests/upscaler.cpp settings.cpp)
     add_test(NAME upscaler_settings COMMAND test_upscaler)
     # The next two need any Vulkan device, also one on the CPU. Skipped without one.
-    add_executable(test_present tests/present.cpp present.cpp memory.cpp completion.cpp ${VOLK_DIR}/volk.c
-        ${CMAKE_CURRENT_BINARY_DIR}/present.comp.h ${CMAKE_CURRENT_BINARY_DIR}/present_split.comp.h ${CMAKE_CURRENT_BINARY_DIR}/present_join.comp.h)
+    add_executable(test_present tests/present.cpp present.cpp halfway.cpp memory.cpp completion.cpp ${VOLK_DIR}/volk.c
+        ${CMAKE_CURRENT_BINARY_DIR}/present.comp.h ${CMAKE_CURRENT_BINARY_DIR}/present_split.comp.h ${CMAKE_CURRENT_BINARY_DIR}/present_join.comp.h ${CMAKE_CURRENT_BINARY_DIR}/halfway.comp.h)
     target_include_directories(test_present PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
     target_compile_definitions(test_present PRIVATE VK_NO_PROTOTYPES)
     target_link_libraries(test_present PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)

@@ -32,8 +32,9 @@ const std::string& library() {
 
 struct Session { // Released from the bottom up.
     std::unique_ptr<D3d12> d3d12;
-    Xell xell;
+    Xell xell, second; // The second one only belongs to the second copy of the DLL: the game sleeps and counts by the first.
     std::unique_ptr<FrameGeneration> frames;
+    unsigned generator{};
     VkExtent2D output{}, render{};
     bool ready{};
 
@@ -45,12 +46,14 @@ struct Session { // Released from the bottom up.
         d3d12 = D3d12::create(device, library().c_str(), why);
         if (!d3d12) return why;
         if (!Xell::load(folder.c_str())) return "libxell.dll cannot be loaded";
-        if (const int r = xell.create(d3d12->device()); r < 0) return Xell::reason(r);
-        frames = std::make_unique<FrameGeneration>(d3d12.get(), xell.context(), folder.c_str(), output, render, false, hertz);
+        for (auto* one : {&xell, &second})
+            if (const int r = one == &xell || generator == XessFour ? one->create(d3d12->device()) : 0; r < 0) return Xell::reason(r);
+        frames = std::make_unique<FrameGeneration>(d3d12.get(), xell.context(), folder.c_str(), output, render, false, hertz, second.context());
         const auto limit = Clock::now() + std::chrono::seconds(10);
         while (frames->state() == State::Starting && Clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (frames->state() != State::Ready) return frames->state() == State::Failed ? frames->reason() : "it did not start within 10 seconds";
-        if (const int r = xell.setMode(true, 0); r < 0) return Xell::reason(r);
+        for (auto* one : {&xell, &second})
+            if (const int r = one->context() ? one->setMode(true, 0) : 0; r < 0) return Xell::reason(r);
         return {};
     }
 };
@@ -65,11 +68,12 @@ bool intelGenerationInstalled() {
     return !library().empty() && !access((intelFolder() + "libxess_fg.dll").c_str(), R_OK) && !access((intelFolder() + "libxell.dll").c_str(), R_OK);
 }
 
-void startIntel(const Device& device, VkExtent2D output, VkExtent2D render, uint32_t hertz) {
+void startIntel(const Device& device, unsigned generator, VkExtent2D output, VkExtent2D render, uint32_t hertz) {
     const auto same = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
-    if (session && same(session->output, output) && same(session->render, render)) return;
+    if (session && session->generator == generator && same(session->output, output) && same(session->render, render)) return;
     stopIntel();
     session = std::make_unique<Session>();
+    session->generator = generator;
     session->output = output;
     session->render = render;
     const auto begin = Clock::now();
@@ -80,12 +84,12 @@ void startIntel(const Device& device, VkExtent2D output, VkExtent2D render, uint
     }
     if (why.empty()) {
         const std::chrono::duration<double, std::milli> took = Clock::now() - begin;
-        std::fprintf(stderr, "[SOTR] XeSS frame generation with XeLL %s: ready after %.0f ms\n", Xell::version(), took.count());
+        std::fprintf(stderr, "[SOTR] XeSS frame generation %s with XeLL %s: ready after %.0f ms\n", generator == XessFour ? "4x" : "2x", Xell::version(), took.count());
         useXell(&session->xell);
         session->ready = true;
     } else {
         std::fprintf(stderr, "[SOTR] XeSS frame generation is not available: %s\n", why.c_str());
-        withdraw(Generation, XessGenerator);
+        withdraw(Generation, generator);
     }
 }
 FrameGeneration* intelFrames() { return session && session->ready ? session->frames.get() : nullptr; }
