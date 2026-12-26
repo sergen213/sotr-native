@@ -80,10 +80,44 @@ void save(const char* path, const uint8_t* rgba, uint32_t width, uint32_t height
         std::fclose(f);
     }
 }
+double cpuTime() { // Of all threads, in ms.
+    timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
+}
 double median(std::vector<double> v, double at = 0.5) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
     return v[size_t(double(v.size() - 1) * at)];
+}
+
+FrameGeneration::Frame describe(uint32_t number, bool cut, float milliseconds) {
+    FrameGeneration::Frame frame{};
+    frame.number = number;
+    for (int k = 0; k < 4; k++) frame.view[k * 5] = frame.projection[k * 5] = 1;
+    frame.motionScaleX = frame.motionScaleY = 1;
+    frame.milliseconds = milliseconds;
+    frame.cut = cut;
+    return frame;
+}
+// `from` holds colour, depth and motion one after the other.
+void fill(const Headless& game, VkCommandBuffer cb, VkBuffer from, const FrameGeneration::Slot& slot) {
+    const Image* pictures[]{&slot.color, &slot.depth, &slot.motion};
+    VkImageMemoryBarrier2 before[3], after[3];
+    for (int k = 0; k < 3; k++) {
+        before[k] = imageBarrier(pictures[k]->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, anyWrite, transferWrite);
+        after[k] = imageBarrier(pictures[k]->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pictures[k]->layout, transferWrite, untouched);
+        after[k].srcQueueFamilyIndex = game.family;
+        after[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+    }
+    barrier(cb, {}, before);
+    VkDeviceSize offset = 0;
+    for (auto picture : pictures) {
+        VkBufferImageCopy region{offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {picture->size.width, picture->size.height, 1}};
+        vkCmdCopyBufferToImage(cb, from, picture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        offset += VkDeviceSize(picture->size.width) * picture->size.height * 4;
+    }
+    barrier(cb, {}, after);
 }
 template <class> struct Microsofts;
 template <class R, class... A> struct Microsofts<R(A...)> { using type = R(MSABI*)(A...); };
@@ -147,7 +181,7 @@ int main(int argc, char** argv) {
 
     std::vector<double> answered, finished, quality;
     uint32_t none = 0;
-    double begin = now();
+    double begin = now(), cpu = cpuTime();
     for (uint32_t i = 0; i < frames; i++) {
         const double frameStart = now();
         FrameGeneration::Slot* slot;
@@ -155,29 +189,10 @@ int main(int argc, char** argv) {
         const uint32_t phase = i % loop;
         const auto& from = uploads[phase];
         game.submit(cbs[i % 3], [&](VkCommandBuffer cb) {
-            const Image* pictures[]{&slot->color, &slot->depth, &slot->motion};
-            const VkDeviceSize offsets[]{0, colorBytes, colorBytes + smallBytes};
-            VkImageMemoryBarrier2 before[3], after[3];
-            for (int k = 0; k < 3; k++) {
-                before[k] = imageBarrier(pictures[k]->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, untouched, transferWrite);
-                after[k] = imageBarrier(pictures[k]->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pictures[k]->layout, transferWrite, untouched);
-                after[k].srcQueueFamilyIndex = game.family;
-                after[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            }
-            barrier(cb, {}, before);
-            for (int k = 0; k < 3; k++) {
-                VkBufferImageCopy region{offsets[k], 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {pictures[k]->size.width, pictures[k]->size.height, 1}};
-                vkCmdCopyBufferToImage(cb, from.buffer, pictures[k]->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            }
-            barrier(cb, {}, after);
+            fill(game, cb, from.buffer, *slot);
         }, fg->inputs(), slot->value);
         if (!game.wait(fg->inputs(), slot->value)) return std::printf("the game's own work hangs\n"), 1; // So that only the generation is timed.
-        FrameGeneration::Frame frame{};
-        frame.number = i + 1;
-        for (int k = 0; k < 4; k++) frame.view[k * 5] = frame.projection[k * 5] = 1;
-        frame.motionScaleX = frame.motionScaleY = 1;
-        frame.milliseconds = pace ? float(pace) : 0;
-        frame.cut = phase == 0;
+        const auto frame = describe(i + 1, phase == 0, float(pace));
         const double sent = now();
         fg->submit(slot, frame);
         const auto result = fg->result(slot, 5'000'000'000);
@@ -211,10 +226,12 @@ int main(int argc, char** argv) {
             if (fg->state() == FrameGeneration::State::Failed) return 1;
         }
         fg->release(slot);
-        if (pace) while (now() - frameStart < pace) usleep(100);
+        if (i == loop) cpu = cpuTime(); // Without the comparisons above.
+        if (const double left = double(pace) - (now() - frameStart); left > 0) usleep(useconds_t(left * 1000));
     }
     std::printf("%ux%u from %ux%u, %u frames in %.0f ms: %zu generated, %u not. Median quality %.1f dB, worst %.1f dB\n", output.width, output.height, render.width, render.height,
                 frames, now() - begin, answered.size(), none, median(quality), quality.empty() ? 0 : *std::min_element(quality.begin(), quality.end()));
+    if (pace && frames > loop + 1) std::printf("%.2f ms of processor time per frame, all threads\n", (cpuTime() - cpu) / (frames - loop - 1));
     std::printf("from submit() to the answer %.2f ms (95%% %.2f), to the finished picture %.2f ms (95%% %.2f)\n", median(answered), median(answered, 0.95), median(finished), median(finished, 0.95));
     fg.reset();
     host::call(XELL_RESULT_ERROR_UNKNOWN, xellDestroyContext_, xell);

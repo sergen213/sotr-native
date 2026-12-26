@@ -32,7 +32,7 @@ struct Headless {
         for (uint32_t i = 0; i < count; i++) {
             VkPhysicalDeviceProperties p;
             vkGetPhysicalDeviceProperties(all[i], &p);
-            if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && p.apiVersion >= VK_API_VERSION_1_3 && (!gpu.physical || p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU))
+            if (p.apiVersion >= VK_API_VERSION_1_3 && (!gpu.physical || p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU))
                 gpu.physical = all[i], timestampPeriod = p.limits.timestampPeriod;
         }
         if (!gpu.physical) return false;
@@ -88,7 +88,7 @@ struct Headless {
         VK_TRY(vkAllocateCommandBuffers(gpu.device, &info, &cb));
         return cb;
     }
-    // Records and submits. Signals the value on the timeline when given one.
+    // Records and submits. Signals the value on the timeline when given one. `cb` must not be running any more.
     void submit(VkCommandBuffer cb, const std::function<void(VkCommandBuffer)>& record, VkSemaphore timeline = {}, uint64_t value = 0) const {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VK_TRY(vkBeginCommandBuffer(cb, &begin));

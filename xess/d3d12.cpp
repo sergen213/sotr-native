@@ -64,7 +64,23 @@ VKAPI_ATTR VkResult VKAPI_CALL createSharingDevice(VkPhysicalDevice gpu, const V
     more.ppEnabledExtensionNames = names.data();
     return driverCreateDevice(gpu, &more, allocator, device);
 }
+// vkd3d-proton puts direct queues where graphics and compute are, so with `aside` only the compute family claims that.
+bool aside;
+PFN_vkGetPhysicalDeviceQueueFamilyProperties driverQueues;
+VKAPI_ATTR void VKAPI_CALL queuesBesideTheGames(VkPhysicalDevice gpu, uint32_t* count, VkQueueFamilyProperties* out) {
+    driverQueues(gpu, count, out);
+    if (!out || !aside) return;
+    const auto compute = std::find_if(out, out + *count, [](auto& f) { return (f.queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == VK_QUEUE_COMPUTE_BIT; });
+    if (compute == out + *count) return;
+    for (auto f = out; f != out + *count; f++)
+        if (f->queueFlags & VK_QUEUE_GRAPHICS_BIT) f->queueFlags = 0;
+    compute->queueFlags |= VK_QUEUE_GRAPHICS_BIT;
+}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gamesDriverProc(VkInstance instance, const char* name) {
+    if (!std::strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties")) {
+        driverQueues = driverProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instance, name);
+        return reinterpret_cast<PFN_vkVoidFunction>(queuesBesideTheGames);
+    }
     if (!std::strcmp(name, "vkGetInstanceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(gamesDriverProc);
     if (!std::strcmp(name, "vkEnumeratePhysicalDevices")) return reinterpret_cast<PFN_vkVoidFunction>(enumerateGamesGpu);
     if (!std::strcmp(name, "vkCreateDevice")) {
@@ -119,8 +135,9 @@ struct D3d12::Calls {
     }
 };
 
-std::unique_ptr<D3d12> D3d12::create(const Device& game, const char* library, std::string& why) {
+std::unique_ptr<D3d12> D3d12::create(const Device& game, const char* library, std::string& why, bool computeOnly) {
     std::lock_guard one(creating);
+    aside = computeOnly;
     if (!loadCore(library, why)) return nullptr;
     const auto gameProc = [&]<class F>(F& f, const char* name) { f = reinterpret_cast<F>(game.instanceProc(game.instance, name)); };
     PFN_vkGetPhysicalDeviceProperties2 properties;
@@ -143,7 +160,7 @@ std::unique_ptr<D3d12> D3d12::create(const Device& game, const char* library, st
     HRESULT result = E_FAIL;
     for (auto candidate : loadedDrivers()) {
         driver = candidate;
-        if (SUCCEEDED(result = core->CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_OUT(self->d3d)))) break;
+        if (SUCCEEDED(result = core->CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_OUT(self->d3d)))) break;
     }
     if (FAILED(result)) return why = "vkd3d-proton cannot use this GPU or driver", nullptr;
     VkInstance instance;
@@ -170,7 +187,7 @@ std::unique_ptr<D3d12> D3d12::create(const Device& game, const char* library, st
 }
 D3d12::~D3d12() = default;
 
-bool D3d12::share(Picture& out, VkFormat format, DXGI_FORMAT same, VkExtent2D size, bool target) {
+bool D3d12::share(Picture& out, VkFormat format, DXGI_FORMAT same, VkExtent2D size, VkImageUsageFlags more) {
     VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external};
     image.imageType = VK_IMAGE_TYPE_2D;
@@ -178,8 +195,7 @@ bool D3d12::share(Picture& out, VkFormat format, DXGI_FORMAT same, VkExtent2D si
     image.extent = {size.width, size.height, 1};
     image.mipLevels = image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
-    image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (target) image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | more;
     out.image = {VK_NULL_HANDLE, VK_NULL_HANDLE, size, format, VK_IMAGE_LAYOUT_UNDEFINED};
     if (ours->vkCreateImage(ours->device, &image, nullptr, &out.twin) || games->vkCreateImage(games->device, &image, nullptr, &out.image.image)) return false;
 
@@ -216,7 +232,7 @@ bool D3d12::share(Picture& out, VkFormat format, DXGI_FORMAT same, VkExtent2D si
     desc.DepthOrArraySize = desc.MipLevels = 1;
     desc.Format = same;
     desc.SampleDesc.Count = 1;
-    if (target) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (more & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (FAILED(extended->CreateResourceFromBorrowedHandle(&desc, reinterpret_cast<uint64_t>(out.twin), out.resource.put()))) return false;
     interop->GetVulkanImageLayout(out.resource.get(), D3D12_RESOURCE_STATE_COMMON, &out.image.layout);
     return true;

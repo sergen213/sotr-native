@@ -47,7 +47,7 @@ MSABI void logMessage(const char* message, xefg_swapchain_logging_level_t, void*
 } // namespace
 
 struct FrameGeneration::Impl final : Screen {
-    static constexpr uint32_t slotCount = 3;
+    static constexpr uint32_t slotCount = 4;
     struct Entry : Slot {
         enum { Free, Filling, Queued, Done } use = Free;
         D3d12::Picture colorPicture, depthPicture, motionPicture, generatedPicture;
@@ -65,7 +65,11 @@ struct FrameGeneration::Impl final : Screen {
 
     mutable std::mutex lock;
     std::condition_variable changed;
-    std::deque<Entry*> queued;
+    struct Job {
+        Entry* entry; // Null: just a number to present.
+        uint32_t number;
+    };
+    std::deque<Job> queued;
     bool stopping = false;
     std::atomic<State> state = State::Starting;
     std::string why;
@@ -84,7 +88,8 @@ struct FrameGeneration::Impl final : Screen {
     Com<IDXGISwapChain3> swapchain; // The DLL's, in front of ours.
     Entry* current = nullptr;
     std::thread::id own;
-    uint32_t lastFrame = 0;
+    bool enabled = false, lost = false;
+    uint32_t lastPictures = 0; // The number of the last frame that had some.
     uint64_t lastFence = 0, lastFinished = 0;
     std::thread thread;
 
@@ -106,7 +111,9 @@ struct FrameGeneration::Impl final : Screen {
     uint32_t target() override { return std::this_thread::get_id() == own && current ? uint32_t(current - entries) : slotCount; }
     ID3D12Resource* buffer(uint32_t i) override { return i < slotCount ? entries[i].generatedPicture.resource.get() : i == slotCount ? discard.get() : nullptr; }
     void present(ID3D12CommandQueue* from) override {
-        if (target() < slotCount && dx.signal(from, finished, lastFinished + 1)) current->result.value = ++lastFinished;
+        if (target() == slotCount) return;
+        if (dx.signal(from, finished, lastFinished + 1)) current->result.value = ++lastFinished;
+        else lost = true;
     }
 
     // ---- The thread.
@@ -145,10 +152,10 @@ struct FrameGeneration::Impl final : Screen {
             return failed("Out of GPU memory");
         for (auto& e : entries) {
             if (FAILED(device->CreateCommandAllocator(direct.Type, IID_OUT(e.allocator))) ||
-                !dx.share(e.colorPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, false) ||
-                !dx.share(e.depthPicture, VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, render, false) ||
-                !dx.share(e.motionPicture, VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, render, false) ||
-                !dx.share(e.generatedPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, true))
+                !dx.share(e.colorPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_STORAGE_BIT) ||
+                !dx.share(e.depthPicture, VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, render) ||
+                !dx.share(e.motionPicture, VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, render) ||
+                !dx.share(e.generatedPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
                 return failed("The two Vulkan devices cannot share pictures");
             e.color = e.colorPicture.image;
             e.depth = e.depthPicture.image;
@@ -196,10 +203,16 @@ struct FrameGeneration::Impl final : Screen {
         data.incomingState = D3D12_RESOURCE_STATE_COMMON;
         return FG_TRY(xefgSwapChainD3D12TagFrameResource, context, nullptr, frame, &data);
     }
+    bool show(uint32_t number) {
+        if (!FG_TRY(xefgSwapChainSetPresentId, context, number)) return false;
+        HRESULT result = E_FAIL;
+        auto present = [&] { result = swapchain->Present(0, 0x200); }; // DXGI_PRESENT_ALLOW_TEARING
+        const bool returned = host::guarded([](void* p) { (*static_cast<decltype(present)*>(p))(); }, &present);
+        return (returned && SUCCEEDED(result)) || failed("XeSS-FG cannot present");
+    }
     // The DLL gets the picture without the HUD as its back buffer, so nothing in it knows of a HUD.
     bool generate(Entry& e) {
         const auto& frame = e.frame;
-        if (!lastFrame && !FG_TRY(xefgSwapChainSetEnabled, context, 1)) return false;
         Com<ID3D12Resource> back;
         if (!dx.wait(queue.get(), input, e.value) || FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_OUT(back))) ||
             FAILED(e.allocator->Reset()) || FAILED(list->Reset(e.allocator.get(), nullptr))) return failed("D3D12 has lost the GPU");
@@ -218,25 +231,23 @@ struct FrameGeneration::Impl final : Screen {
         constants.jitterOffsetY = frame.jitterY;
         constants.motionVectorScaleX = frame.motionScaleX;
         constants.motionVectorScaleY = frame.motionScaleY;
-        constants.resetHistory = frame.cut || frame.number != lastFrame + 1;
+        constants.resetHistory = frame.cut || frame.number != lastPictures + 1;
         constants.frameRenderTime = frame.milliseconds;
         if (!tag(frame.number, XEFG_SWAPCHAIN_RES_DEPTH, e.depthPicture) || !tag(frame.number, XEFG_SWAPCHAIN_RES_MOTION_VECTOR, e.motionPicture) ||
-            !FG_TRY(xefgSwapChainTagFrameConstants, context, frame.number, &constants) || !FG_TRY(xefgSwapChainSetPresentId, context, frame.number)) return false;
-        lastFrame = frame.number;
+            !FG_TRY(xefgSwapChainTagFrameConstants, context, frame.number, &constants)) return false;
+        lastPictures = frame.number;
 
         e.result = {};
         current = &e;
-        HRESULT presented = E_FAIL;
-        auto show = [&] { presented = swapchain->Present(0, 0x200); }; // DXGI_PRESENT_ALLOW_TEARING
-        const bool returned = host::guarded([](void* p) { (*static_cast<decltype(show)*>(p))(); }, &show);
+        const bool presented = show(frame.number);
         current = nullptr;
-        if (!returned || FAILED(presented)) return failed("XeSS-FG cannot present");
+        if (!presented || lost) return lost ? failed("D3D12 has lost the GPU") : false;
         queue->Signal(fence.get(), e.busyUntil = ++lastFence);
 
         xefg_swapchain_present_status_t status{};
         if (!FG_TRY(xefgSwapChainGetLastPresentStatus, context, &status)) return false;
         // With a single picture, the thread presented the rendered one itself.
-        if (status.framesPresented > 1 && status.frameGenResult >= 0 && e.result.value) e.result.state = Result::Ready;
+        if (status.framesPresented > 1 && status.frameGenResult >= 0) e.result.state = Result::Ready;
         else e.result = {Result::None, 0, describe(status.frameGenResult)};
         return true;
     }
@@ -254,16 +265,18 @@ struct FrameGeneration::Impl final : Screen {
         for (std::unique_lock hold(lock);;) {
             changed.wait(hold, [&] { return stopping || !queued.empty(); });
             if (stopping) break;
-            auto& e = *queued.front();
+            const auto job = queued.front();
             queued.pop_front();
             if (working) {
                 hold.unlock();
-                working = generate(e);
+                if (!enabled) enabled = working = FG_TRY(xefgSwapChainSetEnabled, context, 1);
+                working = working && (job.entry ? generate(*job.entry) : show(job.number));
                 if (!working) state = State::Failed;
                 hold.lock();
             }
-            if (!working) e.result = {Result::None, 0, why.c_str()};
-            e.use = Entry::Done;
+            if (!job.entry) continue;
+            if (!working) job.entry->result = {Result::None, 0, why.c_str()};
+            job.entry->use = Entry::Done;
             changed.notify_all();
         }
         stop();
@@ -299,7 +312,14 @@ void FrameGeneration::submit(Slot* slot, const Frame& frame) {
         e.frame = frame;
         e.result = {};
         e.use = Impl::Entry::Queued;
-        impl->queued.push_back(&e);
+        impl->queued.push_back({&e, frame.number});
+    }
+    impl->changed.notify_all();
+}
+void FrameGeneration::skip(uint32_t number) {
+    {
+        std::lock_guard hold(impl->lock);
+        impl->queued.push_back({nullptr, number});
     }
     impl->changed.notify_all();
 }

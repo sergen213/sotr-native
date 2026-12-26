@@ -43,7 +43,9 @@ public:
 class D3d12 {
 public:
     // `library` is the path of libvkd3d-proton-d3d12core.so. Null with the reason in `why`.
-    static std::unique_ptr<D3d12> create(const Device& game, const char* library, std::string& why);
+    // `aside`: also what D3D12 calls a direct queue runs on the GPU's compute queues, beside the game's graphics.
+    // That is all XeSS needs, but nothing can draw or clear a render target then.
+    static std::unique_ptr<D3d12> create(const Device& game, const char* library, std::string& why, bool aside = true);
     ~D3d12();
     D3d12(const D3d12&) = delete;
     D3d12& operator=(const D3d12&) = delete;
@@ -56,7 +58,8 @@ public:
         VkImage twin{};
         VkDeviceMemory memory{}, twinMemory{};
     };
-    bool share(Picture&, VkFormat, DXGI_FORMAT, VkExtent2D, bool target);
+    // Both can copy and sample it. `more` is what else it is used for on either side.
+    bool share(Picture&, VkFormat, DXGI_FORMAT, VkExtent2D, VkImageUsageFlags more = 0);
     void destroy(Picture&); // The GPU has to be done with it on both sides.
 
     // A timeline semaphore that both devices see.
