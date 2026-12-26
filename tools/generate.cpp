@@ -23,8 +23,6 @@ namespace sotr {
 std::atomic<unsigned> profiling{}, abVariant{};
 void profileEffect(VkCommandBuffer, const char*) {}
 void withdraw(Feature, unsigned) {}
-QuietQueue::QuietQueue(VkDevice) {}
-QuietQueue::~QuietQueue() {}
 PFN_vkVoidFunction VKAPI_PTR sharedDeviceProc(VkDevice device, const char* name) { return vkGetDeviceProcAddr(device, name); }
 VkDeviceMemory allocateMemory(const Device& d, const VkMemoryRequirements& need, VkMemoryPropertyFlags wanted, VkMemoryAllocateFlags) {
     VkPhysicalDeviceMemoryProperties memory;
