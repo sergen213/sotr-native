@@ -106,8 +106,17 @@ void forgetPresentationDevice(VkDevice);
 void sampleDisplayRefresh();
 // Also sample display refresh without AMD hardware. Return marker availability.
 bool installInputHook(const Device&, bool antiLag);
-void markPresentation();
 void removeInputHook();
+void markPresentation(); // Before a present of the game.
+void markPresented(); // After it, also when it only handed the images on.
+void markSubmission(); // Before every submission of the game.
+void markLastSubmission(); // After the one that signals the semaphore of the frame's present.
+class Xell;
+// The latency limiter of XeSS frame generation, or null when it stops. Any thread. Waits for a sleep in progress;
+// afterwards nobody uses the old one any more. Anti-Lag 2 pauses meanwhile.
+void useXell(Xell*);
+// For the frame that is presented now. Counts up by one per present while a Xell is in use, zero otherwise.
+uint32_t presentedNumber();
 void releaseSwapchainCopies(); // Only what belongs to the current swapchain.
 void destroyPresentation();
 }
