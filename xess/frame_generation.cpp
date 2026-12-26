@@ -56,7 +56,7 @@ struct FrameGeneration::Impl final : Screen {
         Frame frame;
         Result result;
     };
-    D3d12& dx;
+    D3d12* dx; // May be null, start() finds out.
     _xell_context_handle_t* latency;
     std::string folder;
     VkExtent2D output, render;
@@ -93,7 +93,7 @@ struct FrameGeneration::Impl final : Screen {
     uint64_t lastFence = 0, lastFinished = 0;
     std::thread thread;
 
-    Impl(D3d12& d3d, _xell_context_handle_t* xell, const char* from, VkExtent2D out, VkExtent2D in, bool reversed, uint32_t rate)
+    Impl(D3d12* d3d, _xell_context_handle_t* xell, const char* from, VkExtent2D out, VkExtent2D in, bool reversed, uint32_t rate)
         : dx(d3d), latency(xell), folder(from), output(out), render(in), reversedDepth(reversed), hertz(rate), thread([this] { run(); }) {}
     ~Impl() {
         {
@@ -102,9 +102,10 @@ struct FrameGeneration::Impl final : Screen {
         }
         changed.notify_all();
         thread.join();
+        if (!dx) return;
         for (auto& e : entries)
-            for (auto picture : {&e.colorPicture, &e.depthPicture, &e.motionPicture, &e.generatedPicture}) dx.destroy(*picture);
-        dx.destroy(input), dx.destroy(finished);
+            for (auto picture : {&e.colorPicture, &e.depthPicture, &e.motionPicture, &e.generatedPicture}) dx->destroy(*picture);
+        dx->destroy(input), dx->destroy(finished);
     }
 
     // ---- Screen: what the DLL takes for the display.
@@ -112,7 +113,7 @@ struct FrameGeneration::Impl final : Screen {
     ID3D12Resource* buffer(uint32_t i) override { return i < slotCount ? entries[i].generatedPicture.resource.get() : i == slotCount ? discard.get() : nullptr; }
     void present(ID3D12CommandQueue* from) override {
         if (target() == slotCount) return;
-        if (dx.signal(from, finished, lastFinished + 1)) current->result.value = ++lastFinished;
+        if (dx->signal(from, finished, lastFinished + 1)) current->result.value = ++lastFinished;
         else lost = true;
     }
 
@@ -135,7 +136,8 @@ struct FrameGeneration::Impl final : Screen {
 #define X(name) if (!(fg.name = reinterpret_cast<decltype(fg.name)>(host::symbol(module, #name)))) return failed("libxess_fg.dll has no " #name);
         FG_CALLS(X)
 #undef X
-        const auto device = dx.device();
+        if (!dx || !latency) return failed("There is no D3D12 or no XeLL to work with");
+        const auto device = dx->device();
         D3D12_COMMAND_QUEUE_DESC direct{};
         D3D12_HEAP_PROPERTIES local{};
         local.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -152,17 +154,17 @@ struct FrameGeneration::Impl final : Screen {
             return failed("Out of GPU memory");
         for (auto& e : entries) {
             if (FAILED(device->CreateCommandAllocator(direct.Type, IID_OUT(e.allocator))) ||
-                !dx.share(e.colorPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_STORAGE_BIT) ||
-                !dx.share(e.depthPicture, VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, render) ||
-                !dx.share(e.motionPicture, VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, render) ||
-                !dx.share(e.generatedPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                !dx->share(e.colorPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_STORAGE_BIT) ||
+                !dx->share(e.depthPicture, VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, render) ||
+                !dx->share(e.motionPicture, VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, render) ||
+                !dx->share(e.generatedPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
                 return failed("The two Vulkan devices cannot share pictures");
             e.color = e.colorPicture.image;
             e.depth = e.depthPicture.image;
             e.motion = e.motionPicture.image;
             e.generated = e.generatedPicture.image;
         }
-        if (!dx.share(input) || !dx.share(finished)) return failed("The two Vulkan devices cannot share semaphores");
+        if (!dx->share(input) || !dx->share(finished)) return failed("The two Vulkan devices cannot share semaphores");
         if (FAILED(device->CreateCommandList(0, direct.Type, entries[0].allocator.get(), nullptr, IID_OUT(list))) || FAILED(list->Close()))
             return failed("D3D12 cannot record commands");
 
@@ -214,7 +216,7 @@ struct FrameGeneration::Impl final : Screen {
     bool generate(Entry& e) {
         const auto& frame = e.frame;
         Com<ID3D12Resource> back;
-        if (!dx.wait(queue.get(), input, e.value) || FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_OUT(back))) ||
+        if (!dx->wait(queue.get(), input, e.value) || FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_OUT(back))) ||
             FAILED(e.allocator->Reset()) || FAILED(list->Reset(e.allocator.get(), nullptr))) return failed("D3D12 has lost the GPU");
         barrier(back.get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyResource(back.get(), e.colorPicture.resource.get());
@@ -283,7 +285,7 @@ struct FrameGeneration::Impl final : Screen {
     }
 };
 
-FrameGeneration::FrameGeneration(D3d12& dx, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz)
+FrameGeneration::FrameGeneration(D3d12* dx, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz)
     : impl(std::make_unique<Impl>(dx, latency, folder, output, render, reversedDepth, hertz)) {}
 FrameGeneration::~FrameGeneration() = default;
 FrameGeneration::State FrameGeneration::state() const { return impl->state; }

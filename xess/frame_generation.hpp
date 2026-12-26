@@ -41,9 +41,10 @@ public:
         const char* reason; // None: why.
     };
 
-    // Returns at once; state() tells how it went. `latency` belongs to a Xell on the same D3d12, which has to be
+    // Returns at once; state() tells how it went. Without D3D12, a DLL or support by the GPU that is Failed with a
+    // reason(), and everything below stays harmless: acquire() gives nothing. `latency` belongs to a Xell on the same D3d12, which has to be
     // switched on before the first submit() and to outlive this. `folder` holds libxess_fg.dll.
-    FrameGeneration(D3d12&, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
+    FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
     ~FrameGeneration(); // The game's GPU work on the slots has to be done.
     FrameGeneration(const FrameGeneration&) = delete;
     FrameGeneration& operator=(const FrameGeneration&) = delete;
