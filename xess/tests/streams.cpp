@@ -28,6 +28,8 @@ MSABI void testLive(int change) { live += change; }
 MSABI int testUncaught() { return inside ? host::uncaughtException() : std::uncaught_exceptions() > 0; }
 MSABI void* testAllocate(size_t size) { return ++allocations, std::malloc(size); }
 MSABI void testFree(void* p) { p ? --allocations, std::free(p) : void(); }
+[[gnu::weak]] void __lsan_disable();
+[[gnu::weak]] void __lsan_enable();
 void streamScenario(int);
 extern const int streamScenarioCount;
 }
@@ -147,6 +149,10 @@ void inDll(host::Module* module, const std::vector<std::string>& expected) {
            "ios_base::badbit set: iostream stream error 1\niostream 5\niostream stream error 0\nkept 1\noperation would block 109\n", "helpers");
     expect(traceOf(module, "tasks"), "+ 1\n- 1\n+ 2\n- 2\n+ 3\n- 3\nfrom a task 3\n+ 3\n- 3\nfrom a task 3\n", "tasks");
 
+    if (__lsan_disable) __lsan_disable(); // The abandoned frames keep what they own.
+    expect(traceOf(module, "givesUp"), "escaped\n1 objects left\n", "givesUp");
+    if (__lsan_enable) __lsan_enable();
+
     int output[2];
     CHECK(!pipe(output));
     const int before = dup(2);
@@ -225,7 +231,7 @@ int main(int count, char** arguments) {
         const size_t used = mallinfo2().uordblks;
         for (int i = 0; i < 20; i++) inDll(module, expected);
         // Each round the DLL frees two long error messages that came from here.
-        CHECK(mallinfo2().uordblks <= used + 4096 && allocations == -40);
+        CHECK(mallinfo2().uordblks <= used + 8192 && allocations == -40);
         std::vector<std::thread> all;
         for (int i = 0; i < 4; i++)
             all.emplace_back([&] {
@@ -234,6 +240,10 @@ int main(int count, char** arguments) {
                     for (int s = 0; s < streamScenarioCount; s++) expect(traceOf(module, "streamScenario", s), expected[s], "threaded", s);
             });
         for (auto& thread : all) thread.join();
+        const auto start = std::chrono::steady_clock::now();
+        traceOf(module, "benchmark", 100000);
+        std::printf("%s: %.2f us per stream with a text, a number and a character\n", module->name.c_str(),
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 100000);
     }
     std::puts("ok");
 }

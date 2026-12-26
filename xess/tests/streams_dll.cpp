@@ -153,6 +153,30 @@ API void pointersAndErrors() {
     std::cerr << "from " << 1 << " DLL" << std::endl;
 }
 
+IMPORT void _purecall();
+API void givesUp() { // Not an exception: the stream must not swallow it.
+    struct Buffer : Memory {
+        int overflow(int) override {
+            _purecall();
+            return 0;
+        }
+    } buffer;
+    Plain out(&buffer);
+    out << 1;
+    testNote("wrong", 0);
+}
+API void benchmark(int count) {
+    for (int i = 0; i < count; i++) {
+        char room[64];
+        struct Fixed : std::streambuf {
+            Fixed(char* p) { setp(p, p, p + 64); }
+        } buffer(room);
+        Plain out(&buffer);
+        out << "number " << i;
+        out.put(';');
+    }
+}
+
 // std::function<void()>, for the PPL.
 struct Callable {
     virtual Callable* copy(void*) const = 0;
