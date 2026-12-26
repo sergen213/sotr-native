@@ -15,6 +15,8 @@ struct Device {
     bool geometry; // Geometry shaders may store to buffers.
     VkExtent2D outputExtent{};
 };
+// The functions of the next layer, except that queues are shared with the presenter. For libraries that call Vulkan themselves.
+PFN_vkVoidFunction VKAPI_PTR sharedDeviceProc(VkDevice, const char* name);
 struct Image {
     VkImage image{};
     VkImageView view{};
@@ -25,19 +27,22 @@ struct Image {
 struct Camera {
     float jitterX, jitterY, nearPlane, farPlane, verticalFov;
     bool reversed;
+    // Rows of matrices that multiply from the right, in cm. The projection has no jitter, and 0 is near.
+    float view[16], projection[16];
 };
 struct TemporalFrame {
     Image color, velocity, depth;
     Camera camera;
     VkExtent2D outputSize;
     uint64_t serial;
-    bool generate;
+    unsigned generator; // As generator(), Off while paused.
     bool directColor;
     unsigned upscaler; // As upscaler(), never Off.
 };
 struct Output {
-    Image upscaled;
-    bool generating; // generate() can make an image between this frame and the last one.
+    Image upscaled, depth, motion; // The last two as the upscaler got them.
+    bool reset; // The frame before shows something else.
+    unsigned generating; // The generator for the image between this frame and the last one. FSR: generate().
 };
 Output temporal(const Device&, VkCommandBuffer, const TemporalFrame&);
 Image generate(VkCommandBuffer); // For the frame upscaled last. No view when there is nothing to show yet.
@@ -87,15 +92,19 @@ struct Interface {
     Image hud, lut, overlay; // The overlay goes below the grading, if there is one.
     VkBuffer constants;
     VkDeviceSize offset;
+    float gamma; // Also in the constants, which the game has overwritten when XeSS answers.
 };
 // Record frame generation for a frame of gameFrames whose interface the game has just drawn into `composite`.
 void recordGeneration(const Device&, uint32_t family, uint64_t frame, VkCommandBuffer composite, const Interface&,
-                      VkExtent2D size, VkFormat swapFormat);
+                      const Output&, const Camera&, VkFormat swapFormat);
 enum class Generating { Off, Paused, On };
 // Shows `frame` of gameFrames, or none, with the generated image in front if there is one.
 VkResult present(const Device&, VkQueue, uint32_t family, const VkPresentInfoKHR&, const VkSwapchainCreateInfoKHR&,
                  uint64_t frame, uint32_t surfaceMinImages, Generating);
 PFN_vkVoidFunction presentationProc(const char*);
+// The worker, the game and libraries share one queue, so nobody may use it without going through here.
+VkResult presentAlone(VkQueue, const VkPresentInfoKHR*);
+VkResult waitForDevice(VkDevice);
 VkResult finishFrame(VkQueue); // Before endFrame().
 VkResult drainPresentation();
 // For anything released later than it was last used. Keep frameValue() while recording that use;
@@ -104,6 +113,7 @@ uint64_t frameValue();
 bool completed(uint64_t frame);
 void forgetPresentationDevice(VkDevice);
 void sampleDisplayRefresh();
+uint32_t displayRefresh(); // In Hz, zero when unknown.
 // Also sample display refresh without AMD hardware. Return marker availability.
 bool installInputHook(const Device&, bool antiLag);
 void removeInputHook();
@@ -118,5 +128,6 @@ void useXell(Xell*);
 // For the frame that is presented now. Counts up by one per present while a Xell is in use, zero otherwise.
 uint32_t presentedNumber();
 void releaseSwapchainCopies(); // Only what belongs to the current swapchain.
+void forgetGeneration(); // What belongs to frame generation alone.
 void destroyPresentation();
 }

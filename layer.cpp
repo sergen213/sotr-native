@@ -4,6 +4,7 @@
 #include "disk.hpp"
 #include "engine.hpp"
 #include "frames.hpp"
+#include "intel.hpp"
 #include "light.hpp"
 #include "menu.hpp"
 #include "probe_light.hpp"
@@ -13,6 +14,7 @@
 #include "sync.hpp"
 #include "tracking.hpp"
 #include "world.hpp"
+#include "xess/super_resolution.hpp"
 #include <atomic>
 #include <algorithm>
 #include <array>
@@ -24,6 +26,7 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -159,7 +162,7 @@ uint64_t temporalResetAt{}; // The same for the upscaler alone, after another ve
 uint64_t generationResetAt{}; // The same for frame generation alone, after it was switched off or to another one.
 VkSwapchainCreateInfoKHR surface{};
 uint32_t surfaceMinImages{}, pushLimit{};
-bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
+bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, xessAvailable{}, xessGenerationAvailable{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
 std::atomic<bool> rt{}, fg{}, tracedLight{};
 std::atomic<unsigned> fsr{};
 Generating generation{};
@@ -187,6 +190,7 @@ unsigned inputUpscaler{};
 // imports two views per dispatch into seven slots; keep the same three frames.
 struct Recorded {
     Output output{};
+    Camera camera{};
     bool ready{}, displayed{}; // Upscaled, and copied into the game's picture.
     uint64_t done{}; // As waitFrame(): the GPU has finished with this slot.
 };
@@ -203,7 +207,8 @@ void updateOptions() {
     }
     // The game may composite front-end UI after the HUD draw we intercept.
     // Never interpolate a menu, loading screen, or the transition into one.
-    generation=!wanted?Generating::Off:inGameplay() && !resetAt && !generationResetAt?Generating::On:Generating::Paused;
+    const bool able=!resetAt && !generationResetAt && (wanted!=XessGenerator || intelFrames());
+    generation=!wanted?Generating::Off:inGameplay() && able?Generating::On:Generating::Paused;
     fg=generation==Generating::On;
     if(resetAt){
         rt=tracedLight=false;
@@ -241,32 +246,50 @@ VkDescriptorBufferInfo buffer(const BoundSet& set,const Bindings& b,unsigned slo
     }
     return result;
 }
+const unsigned char* mappedUniform(const VkDescriptorBufferInfo& info,VkDeviceSize bytes){
+    if(!info.buffer || info.range<bytes)return nullptr;
+    const auto buf=lookup(resources.buffers,info.buffer);
+    const auto map=lookup(resources.maps,buf.memory);
+    if(!map.ptr || buf.offset+info.offset<map.offset)return nullptr;
+    const auto offset=buf.offset+info.offset-map.offset;
+    if(offset>map.size || bytes>map.size-offset)return nullptr;
+    return map.ptr+offset;
+}
 bool getCamera(const VkDescriptorBufferInfo& info,VkExtent2D size,Camera& camera) {
     // idx_uniforms2_cs: r18.zw are distances in centimetres. r75..78
     // contain this draw's projection, including the jitter actually applied.
-    auto buf=lookup(resources.buffers,info.buffer);
-    auto map=lookup(resources.maps,buf.memory);
-    constexpr size_t bytes=78*16;
-    if(!map.ptr || info.range<bytes || buf.offset+info.offset<map.offset) return false;
-    auto offset=buf.offset+info.offset-map.offset;
-    if(offset>map.size || bytes>map.size-offset) return false;
+    // r79..81 are the axes of the camera in the world, r82 its position.
+    const auto* mapped=mappedUniform(info,83*16);
+    if(!mapped)return false;
     auto value=[&](unsigned row,unsigned col) {
         float result;
-        std::memcpy(&result,map.ptr+offset+row*16+col*4,4);
+        std::memcpy(&result,mapped+row*16+col*4,4);
         return result;
     };
     camera={value(77,0)*size.width*.5f,-value(77,1)*size.height*.5f,
-            value(18,2)*.01f,value(18,3)*.01f,2.f*std::atan(1.f/value(76,1)),value(77,2)<0};
+            value(18,2)*.01f,value(18,3)*.01f,2.f*std::atan(1.f/value(76,1)),value(77,2)<0,{},{}};
+    for(unsigned axis=0;axis<3;++axis)
+        for(unsigned i=0;i<3;++i){
+            camera.view[i*4+axis]=value(79+axis,i);
+            camera.view[12+axis]-=value(82,i)*value(79+axis,i);
+        }
+    camera.view[15]=1;
+    for(unsigned i=0;i<4;++i){
+        for(unsigned k=0;k<4;++k)camera.projection[i*4+k]=value(75+i,k);
+        // prepare.comp turns the depth of the game around, so that 0 is near.
+        if(camera.reversed)camera.projection[i*4+2]=value(75+i,3)-value(75+i,2);
+    }
+    camera.projection[8]=camera.projection[9]=0;
     return camera.nearPlane>0 && camera.farPlane>camera.nearPlane && camera.verticalFov>0 && camera.verticalFov<3.14f &&
            std::abs(camera.jitterX)<1.1f && std::abs(camera.jitterY)<1.1f;
 }
 void resetTemporal() {
-    drainPresentation();
-    vkDeviceWaitIdle(gpu.device);
+    waitForDevice(gpu.device);
     generationResetAt=0;
     gameFrames.forget();
     destroyPresentation();
     destroyTemporal();
+    stopIntel();
     recorded={}; newest=0; inputSize={}; proven=false;
 }
 void resetEffects() {
@@ -278,8 +301,7 @@ void resetEffects() {
     destroyScene();
 }
 void releaseSwapchain() {
-    drainPresentation();
-    vkDeviceWaitIdle(gpu.device);
+    waitForDevice(gpu.device);
     releaseSwapchainCopies();
 }
 void restore(VkCommandBuffer cb,const Command& cmd) {
@@ -349,10 +371,11 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     }
     inputSize=f.color.size;
     inputUpscaler=mode;
-    f.serial=++serial; f.generate=fg;
+    if(madeGenerator==XessGenerator && !generationResetAt)startIntel(gpu,f.outputSize,f.color.size,displayRefresh());
+    f.serial=++serial; f.generator=fg?madeGenerator:NoGenerator;
     const auto output=temporal(gpu,cb,f);
     const bool ready=output.upscaled.image!=VK_NULL_HANDLE;
-    slot={output,ready,false,frameValue()};
+    slot={output,f.camera,ready,false,frameValue()};
     if(ready)newest=gameFrames.record(cb);
     restore(cb,cmd);
     if(!scaled || serial%600==0) std::fprintf(stderr,"[SOTR] TAA %lu: %ux%u -> %ux%u jitter %.3f %.3f clip %.3f..%.1f fov %.3f reverse %d; FSR %d FG %d\n",serial,inputSize.width,inputSize.height,f.outputSize.width,f.outputSize.height,f.camera.jitterX,f.camera.jitterY,f.camera.nearPlane,f.camera.farPlane,f.camera.verticalFov,f.camera.reversed,ready,output.generating);
@@ -412,15 +435,6 @@ void shadowRecording(VkCommandBuffer cb,Command& cmd,ShadowFrame& frame){
     if(!cmd.recording)cmd.recording=++resources.nextRecording;
     frame.recording=cmd.recording;
     frame.commandPool=lookup(resources.commandPools,cb);
-}
-const unsigned char* mappedUniform(const VkDescriptorBufferInfo& info,VkDeviceSize bytes){
-    if(!info.buffer || info.range<bytes)return nullptr;
-    const auto buf=lookup(resources.buffers,info.buffer);
-    const auto map=lookup(resources.maps,buf.memory);
-    if(!map.ptr || buf.offset+info.offset<map.offset)return nullptr;
-    const auto offset=buf.offset+info.offset-map.offset;
-    if(offset>map.size || bytes>map.size-offset)return nullptr;
-    return map.ptr+offset;
 }
 ShadowFrame getShadow(VkCommandBuffer cb,Command& cmd) {
     const auto& set=cmd.graphics[0];
@@ -882,11 +896,13 @@ void cmdEndRenderPass(VkCommandBuffer cb){
     if(cmd.nativeResolve){onScale(cb,cmd,true);cmd.nativeResolve=false;}
     if(!fg)return;
     if(!cmd.hud.view || !cmd.lut.view || !cmd.constants.buffer)return;
+    float gamma=1;
+    if(std::shared_lock guard(resources.mutex);const auto* display=mappedUniform(cmd.constants,32))std::memcpy(&gamma,display,sizeof(gamma));
     std::lock_guard guard(effects);
     const auto& frame=recorded[newest%recorded.size()];
     if(newest && frame.displayed && frame.output.generating)
-        recordGeneration(gpu,presentFamily,newest,cb,{cmd.hud,cmd.lut,cmd.sceneOverlay,cmd.constants.buffer,cmd.constants.offset},
-                         frame.output.upscaled.size,surface.imageFormat);
+        recordGeneration(gpu,presentFamily,newest,cb,{cmd.hud,cmd.lut,cmd.sceneOverlay,cmd.constants.buffer,cmd.constants.offset,gamma},
+                         frame.output,frame.camera,surface.imageFormat);
     cmd.hud={};
 }
 
@@ -1415,9 +1431,11 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
         // Full INT8 has a nondeterministic border prepass on odd output sizes.
         const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
-        configureGraphics({.fsr=fsrAvailable,.fsr4=fsr4Available && evenExtent,.generation=canGenerate,.antiLag=latency,
+        configureGraphics({.fsr=fsrAvailable,.fsr4=fsr4Available && evenExtent,.xess=xessAvailable,.generation=canGenerate,
+                           .xessGeneration=xessGenerationAvailable && canGenerate && hooked,.antiLag=latency,.xell=false,
                            .shadows=rtAvailable,.light=lightAvailable,.cortao=cortaoAvailable});
         std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",offered(Upscaling,Fsr4Int8) ? "available" : "unsupported or disabled");
+        std::fprintf(stderr,"[SOTR] Intel XeSS %s: %s\n",Xess::version(),xessAvailable ? "available" : "unsupported, disabled or not installed");
         std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
                      antiLagAvailable ? "no matching input hook" : "unsupported or disabled");
         updateOptions();
@@ -1440,10 +1458,10 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
         family=lookup(resources.queues,q);
     }
     std::lock_guard guard(effects);
-    if(antiLagAvailable)markPresentation();
+    markPresentation();
     if(!swapchain || info->swapchainCount!=1 || info->pSwapchains[0]!=swapchain){
         if(drainPresentation()!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
-        return vkQueuePresentKHR(q,info);
+        return presentAlone(q,info);
     }
     if(rtAvailable)advanceCasterFrame();
     if(lightAvailable)advanceWorld();
@@ -1453,6 +1471,7 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     const auto shown=gameFrames.present();
     auto& frame=recorded[shown%recorded.size()];
     auto result=present(gpu,q,family,*info,surface,shown,surfaceMinImages,generation);
+    markPresented();
     if(!shown)++serial; // A skipped TAA pass must invalidate history on the next dispatch.
     if(const auto status=finishFrame(q);status!=VK_SUCCESS){
         if(info->pResults)*info->pResults=status;
@@ -1473,7 +1492,9 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
         resetTemporal();
         temporalResetAt=0;
     }else if(generationResetAt && completed(generationResetAt)){
+        forgetGeneration();
         destroyGeneration();
+        stopIntel();
         generationResetAt=0;
         std::fprintf(stderr,"[SOTR] Frame generation: memory released\n");
     }
@@ -1486,7 +1507,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         std::lock_guard guard(effects);
         if(swapchain || effectsKept)resetEffects();
         else destroyShadows();
-        vkDeviceWaitIdle(d);
+        waitForDevice(d);
         destroyLight();
         for(const auto& [image,view]:resources.motionViews)vkDestroyImageView(d,view,nullptr);
         resources.motionViews.clear();
@@ -1535,8 +1556,8 @@ VkResult createInstance(const VkInstanceCreateInfo* i,const VkAllocationCallback
     active=game();
     if(active){
         if(i->pApplicationInfo)app=*i->pApplicationInfo;
-        const bool wantFsr4=enabled("SOTR_FSR") && enabled("SOTR_FSR4");
-        app.apiVersion=std::max(app.apiVersion,wantFsr4 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2);
+        const bool newUpscalers=enabled("SOTR_FSR") && (enabled("SOTR_FSR4") || enabled("SOTR_XESS"));
+        app.apiVersion=std::max(app.apiVersion,newUpscalers ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2);
         config.pApplicationInfo=&app;
     }
     auto r=create(&config,a,out);
@@ -1568,6 +1589,35 @@ bool enableFeature(VkDeviceCreateInfo& config,T& feature,Fields... fields){
     feature={feature.sType,const_cast<void*>(config.pNext)};
     ((feature.*fields=VK_TRUE),...);
     config.pNext=&feature;
+    return true;
+}
+// The DLL asks for more on GPUs that nobody could try yet. Those do without it, and the log says why.
+bool meets(const Xess::Needs& needs,const VkPhysicalDeviceFeatures& core){
+    if(!needs.instanceExtensions.empty()){
+        std::fprintf(stderr,"[SOTR] XeSS needs the instance extension %s\n",needs.instanceExtensions[0]);
+        return false;
+    }
+    const VkPhysicalDeviceFeatures2 v10{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,nullptr,core};
+    VkPhysicalDeviceVulkan12Features v12{};
+    v12.shaderInt8=v12.scalarBlockLayout=VK_TRUE;
+    VkPhysicalDeviceVulkan13Features v13{};
+    v13.shaderIntegerDotProduct=VK_TRUE;
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mixed{};
+    mixed.mutableDescriptorType=VK_TRUE;
+    for(auto p=static_cast<const VkBaseInStructure*>(needs.features);p;p=p->pNext){
+        // These structures are nothing but switches behind their header.
+        const auto covered=[&](const void* enabled,size_t count){
+            const auto* asked=reinterpret_cast<const VkBool32*>(p+1);
+            return std::equal(asked,asked+count,reinterpret_cast<const VkBool32*>(static_cast<const VkBaseInStructure*>(enabled)+1),
+                              [](VkBool32 needed,VkBool32 on){return !needed || on;});
+        };
+        if(p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 ? covered(&v10,55) :
+           p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES ? covered(&v12,47) :
+           p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ? covered(&v13,15) :
+           p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT && covered(&mixed,1))continue;
+        std::fprintf(stderr,"[SOTR] XeSS needs more device features than on tested GPUs (structure %u)\n",p->sType);
+        return false;
+    }
     return true;
 }
 VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAllocationCallbacks* a,VkDevice* out){
@@ -1703,6 +1753,27 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         core.shaderStorageImageExtendedFormats=VK_TRUE;
         config=requested;
     }
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mixed{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT};
+    VkPhysicalDeviceScalarBlockLayoutFeatures scalar{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,&mixed};
+    VkPhysicalDeviceShaderIntegerDotProductFeatures products{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,&scalar};
+    VkPhysicalDeviceShaderFloat16Int8Features bytes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,&products};
+    if(fsrAvailable && enabled("SOTR_XESS") && props.apiVersion>=VK_API_VERSION_1_3 && advertised(VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)){
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&bytes};
+        vkGetPhysicalDeviceFeatures2(ph,&query);
+        requested=config;
+        Device probe=gpu;
+        probe.physical=ph;
+        Xess::Needs needs;
+        xessAvailable=(v12 ? v12->shaderInt8 && v12->scalarBlockLayout :
+                enableFeature(requested,bytes,&VkPhysicalDeviceShaderFloat16Int8Features::shaderInt8) &&
+                enableFeature(requested,scalar,&VkPhysicalDeviceScalarBlockLayoutFeatures::scalarBlockLayout)) &&
+            (v13 ? v13->shaderIntegerDotProduct :
+                enableFeature(requested,products,&VkPhysicalDeviceShaderIntegerDotProductFeatures::shaderIntegerDotProduct)) &&
+            enableFeature(requested,mixed,&VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT::mutableDescriptorType) &&
+            !intelFolder().empty() && Xess::load(intelFolder().c_str()) && Xess::needs(probe,needs)>=0 && meets(needs,core) &&
+            std::all_of(needs.deviceExtensions.begin(),needs.deviceExtensions.end(),add);
+        if(xessAvailable)config=requested;
+    }
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
     bool timelineAvailable=enabled("SOTR_TIMELINE") && props.apiVersion>=VK_API_VERSION_1_2;
     if(timelineAvailable){
@@ -1711,6 +1782,9 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         timelineAvailable=v12 ? v12->timelineSemaphore :
             enableFeature(config,timeline,&VkPhysicalDeviceTimelineSemaphoreFeatures::timelineSemaphore);
     }
+    // Its D3D12 device shares pictures and semaphores with this one.
+    xessGenerationAvailable=fgAvailable && timelineAvailable && enabled("SOTR_XESS") && intelGenerationInstalled() &&
+        std::ranges::all_of(FrameGeneration::deviceExtensions(),add);
     antiLagAvailable=lag.antiLag && enableFeature(config,lag,&VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
     const bool preciseBarriers=enabled("SOTR_SYNC2") && sync2Known && (wantFsr4 || add(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) &&
         (v13 ? v13->synchronization2 : enableFeature(config,sync2,&VkPhysicalDeviceSynchronization2Features::synchronization2));

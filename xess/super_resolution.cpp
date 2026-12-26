@@ -6,6 +6,8 @@
 
 #include <xess/xess_vk.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -186,8 +188,9 @@ int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image&
     run.depthTexture = view(depth);
     run.velocityTexture = view(motion);
     run.outputTexture = view(target);
-    run.jitterOffsetX = frame.camera.jitterX;
-    run.jitterOffsetY = frame.camera.jitterY;
+    // The DLL refuses more than half a pixel.
+    run.jitterOffsetX = std::clamp(frame.camera.jitterX, -0.5f, 0.5f);
+    run.jitterOffsetY = std::clamp(frame.camera.jitterY, -0.5f, 0.5f);
     run.exposureScale = exposure;
     run.resetHistory = reset;
     run.inputWidth = color.size.width;

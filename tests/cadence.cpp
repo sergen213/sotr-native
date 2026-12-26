@@ -22,22 +22,28 @@ bool splits() {
     // Cutting by number put nearly all work on one side and halved the frame rate.
     const uint64_t light[]{600, 700, 900, 800, 1000, 5500, 200, 3000};
     SceneSplit split;
-    auto cuts = split.early(8, 0, 150, 0);
+    auto cuts = split.early(8, 0, 150, 0, 0);
     split.measure(8, play(light, cuts), cuts, 0);
-    cuts = split.early(8, 0, 150, 1);
+    cuts = split.early(8, 0, 150, 0, 1);
     const auto between = sum(light, cuts.generated, cuts.real), whole = sum(light, 0, 8) + 150;
     if (std::max(between, whole - between) > whole * 53 / 100) {
         std::fprintf(stderr, "Uneven halves: %llu of %llu\n", static_cast<unsigned long long>(between), static_cast<unsigned long long>(whole));
         return false;
     }
     // With room below the display's limit nothing may delay the pair.
-    cuts = split.early(8, 9000, 150, 1);
+    cuts = split.early(8, 9000, 150, 0, 1);
     if (cuts.generated || std::max(sum(light, 0, cuts.real), whole - sum(light, 0, cuts.real)) > 9000) {
         std::fputs("Delayed the pair without need\n", stderr);
         return false;
     }
+    // XeSS works on the image beside the queue. Without enough scene in front of the flip the queue would idle.
+    cuts = split.early(8, 0, 150, 2500, 1);
+    if (sum(light, 0, cuts.generated) + whole * 4 / 100 < 2500) {
+        std::fputs("Left the queue idle while XeSS works\n", stderr);
+        return false;
+    }
     // More geometry buffers than ever measured: the upscaler stays in the last but two.
-    const auto more = split.early(12, 0, 150, 1);
+    const auto more = split.early(12, 0, 150, 0, 1);
     if (more.real != 11 && more.real != 10) {
         std::fprintf(stderr, "Lost the end of the scene: %u of 12\n", more.real);
         return false;

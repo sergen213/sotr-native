@@ -19,6 +19,8 @@ constexpr Use computeRead{VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 constexpr Use computeWrite{VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
 constexpr Use transferRead{VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
 constexpr Use transferWrite{VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+// The upscalers and frame generation compute, copy and clear.
+constexpr Use effectWrite = computeWrite | transferWrite, effectUse = effectWrite | computeRead | transferRead;
 constexpr Use uniformRead{VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT};
 constexpr Use indirectRead{VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
 // Whatever the game may have done. Only for memory whose writers are unknown.
