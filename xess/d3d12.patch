@@ -1,6 +1,7 @@
 vkd3d-proton (LGPL-2.1, https://github.com/HansKristian-Work/vkd3d-proton), commit f5210c14b390d2d8000f5d234a3e4d97b3e6d415.
 1. COM methods use Microsoft's calling convention in the native Linux build too, so that a Windows DLL can call them.
 2. The host may supply vkGetInstanceProcAddr, to stay below its own Vulkan layer and any overlay.
+3. No shader cache in the current folder, which is the game's. VKD3D_SHADER_CACHE_PATH still turns it on.
 
 diff --git a/include/vkd3d_windows.h b/include/vkd3d_windows.h
 index 09070685..55f10627 100644
@@ -50,3 +51,20 @@ index fa299e33..7f3f708a 100644
      {
  #ifdef _WIN32
          /* If possible, load winevulkan directly in order to bypass
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+index 2ab97aa0..b950e659 100644
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -3230,6 +3230,12 @@ HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_dis
+     vkd3d_get_env_var("VKD3D_SHADER_CACHE_PATH", path_buf, sizeof(path_buf));
+     path = *path_buf != '\0' ? path_buf : NULL;
+ 
++#ifndef _WIN32
++    /* As a guest in somebody else's process, leave no files where it happens to run. */
++    if (!path)
++        return S_OK;
++#endif
++
+     if (path)
+     {
+         separator = &path[strlen(path) - 1];
