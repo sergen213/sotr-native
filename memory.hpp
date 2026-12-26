@@ -32,11 +32,14 @@ void destroyPicture(VkDevice, Picture&); // The GPU no longer uses it.
 void retire(const Device&, Block&);
 void retire(const Device&, Picture&);
 void retire(const Device&, VkAccelerationStructureKHR);
-// What the game frees. Our rays, builds and lookups read its meshes, matrices and textures up to a frame after the
-// game's own last use: the game presents on another thread, so its frames and ours are not told apart exactly.
-void retire(const Device&, VkDeviceMemory);
+// What the game destroys. Frames that are recorded already can still read it: the textures and materials of a cascade
+// that is held for one more frame, and the meshes and matrices of the traced level, which are known by address only.
+void retire(const Device&, VkObjectType, uint64_t handle);
 void collectRetired(); // Once per frame.
-void finishMemory(); // The device is idle: destroy what is left and stop the thread.
+bool freeRetired(); // Room for the game: destroy now what the GPU is through with. False when there is nothing.
+// The device is idle: destroy what is left and stop the thread. What the game destroyed takes its normal turn, since a
+// recorded frame may not be submitted yet, unless `all`.
+void finishMemory(bool all = false);
 
 // GPU memory whose contents live for one frame. It follows the demand: a
 // background thread allocates the replacement, a frame start adopts it.

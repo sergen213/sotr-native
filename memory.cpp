@@ -97,13 +97,22 @@ struct Retired {
     VkAccelerationStructureKHR structure;
     Block block;
     Picture picture;
-    VkDeviceMemory memory;
+    VkObjectType type; // Of the game's.
+    uint64_t handle;
 };
+template <class T> T theirs(const Retired& r) { return reinterpret_cast<T>(r.handle); }
 void destroy(Retired& r) {
     if (r.structure) vkDestroyAccelerationStructureKHR(r.device, r.structure, nullptr);
     if (r.block.buffer) destroyBlock(r.device, r.block);
     if (r.picture.image.image) destroyPicture(r.device, r.picture);
-    if (r.memory) vkFreeMemory(r.device, r.memory, nullptr);
+    switch (r.type) {
+    case VK_OBJECT_TYPE_DEVICE_MEMORY: return vkFreeMemory(r.device, theirs<VkDeviceMemory>(r), nullptr);
+    case VK_OBJECT_TYPE_BUFFER: return vkDestroyBuffer(r.device, theirs<VkBuffer>(r), nullptr);
+    case VK_OBJECT_TYPE_IMAGE: return vkDestroyImage(r.device, theirs<VkImage>(r), nullptr);
+    case VK_OBJECT_TYPE_IMAGE_VIEW: return vkDestroyImageView(r.device, theirs<VkImageView>(r), nullptr);
+    case VK_OBJECT_TYPE_SAMPLER: return vkDestroySampler(r.device, theirs<VkSampler>(r), nullptr);
+    default: return;
+    }
 }
 // Bytes the driver would still give this process. Negative when it uses too much already.
 bool freeMemory(const Device& d, int64_t& bytes) {
@@ -169,11 +178,10 @@ struct MemoryWorker {
 };
 static MemoryWorker worker;
 
-static void retire(const Device& d, VkAccelerationStructureKHR structure, const Block& block, const Picture& picture,
-                   VkDeviceMemory memory = VK_NULL_HANDLE) {
+static void retire(const Device& d, VkAccelerationStructureKHR structure, const Block& block, const Picture& picture) {
     std::lock_guard lock(worker.mutex);
     worker.start(d);
-    worker.retired.push_back({frameValue(), d.device, structure, block, picture, memory});
+    worker.retired.push_back({frameValue(), d.device, structure, block, picture, {}, 0});
 }
 void retire(const Device& d, Block& block) {
     if (block.buffer) retire(d, VK_NULL_HANDLE, std::exchange(block, {}), {});
@@ -184,31 +192,53 @@ void retire(const Device& d, Picture& picture) {
 void retire(const Device& d, VkAccelerationStructureKHR structure) {
     if (structure) retire(d, structure, {}, {});
 }
-void retire(const Device& d, VkDeviceMemory memory) {
-    if (memory) retire(d, VK_NULL_HANDLE, {}, {}, memory);
+void retire(const Device& d, VkObjectType type, uint64_t handle) {
+    if (!handle) return;
+    std::lock_guard lock(worker.mutex);
+    worker.start(d);
+    // One frame more than for ours: this comes from any thread, also in the middle of a present that does not count yet.
+    worker.retired.push_back({frameValue() + 1, d.device, {}, {}, {}, type, handle});
+}
+// With the mutex. Moves out what the GPU is through with.
+static void takeDone(std::vector<Retired>& to) {
+    const auto done = std::ranges::partition(worker.retired, [](const Retired& r) { return !completed(r.frame); });
+    to.insert(to.end(), done.begin(), done.end());
+    worker.retired.erase(done.begin(), done.end());
 }
 void collectRetired() {
     std::lock_guard lock(worker.mutex);
-    if (!worker.thread.joinable()) return;
-    const auto done = std::ranges::partition(worker.retired, [](const Retired& r) { return !completed(r.frame); });
-    worker.dead.insert(worker.dead.end(), done.begin(), done.end());
-    worker.retired.erase(done.begin(), done.end());
+    if (worker.retired.empty() && !worker.thread.joinable()) return;
+    worker.start(worker.device); // finishMemory() can have stopped it and left something of the game.
+    takeDone(worker.dead);
     if (++worker.frames % 128 == 0) worker.look = true;
     if (worker.look || !worker.dead.empty()) worker.wake.notify_one();
 }
-void finishMemory() {
-    if (worker.thread.joinable()) {
-        worker.thread.request_stop();
-        worker.thread.join();
-        worker.thread = {};
+bool freeRetired() {
+    std::vector<Retired> done;
+    {
+        std::lock_guard lock(worker.mutex);
+        done.swap(worker.dead);
+        takeDone(done);
     }
-    for (auto* list : {&worker.retired, &worker.dead}) {
-        for (auto& r : *list) destroy(r);
-        list->clear();
+    for (auto& r : done) destroy(r);
+    return !done.empty();
+}
+void finishMemory(bool all) {
+    std::jthread thread;
+    std::vector<Retired> done;
+    {
+        std::lock_guard lock(worker.mutex);
+        thread.swap(worker.thread);
+        done.swap(worker.dead);
+        const auto ours = std::ranges::partition(worker.retired, [all](const Retired& r) { return r.handle && !all; });
+        done.insert(done.end(), ours.begin(), ours.end());
+        worker.retired.erase(ours.begin(), ours.end());
+        worker.requests.clear();
+        worker.look = false;
+        worker.pressure = false;
     }
-    worker.requests.clear();
-    worker.look = false;
-    worker.pressure = false;
+    thread = {}; // Stops and joins. The game's threads can start a new one meanwhile.
+    for (auto& r : done) destroy(r);
 }
 
 bool ResizableBlock::open(const Device& d, VkBufferUsageFlags use, VkDeviceSize start, VkDeviceSize most) {

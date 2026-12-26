@@ -166,6 +166,7 @@ uint32_t surfaceMinImages{}, pushLimit{};
 // What the size of the swapchain depends on, besides the generator that it was made for.
 struct { uint32_t game{}, most{}, asked{}; } sizing;
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, xessAvailable{}, xessGenerationAvailable{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
+bool framesCounted{}; // The traced level learns from the game's render thread when a frame begins.
 std::atomic<bool> rt{}, fg{}, tracedLight{};
 std::atomic<unsigned> fsr{};
 Generating generation{};
@@ -1200,11 +1201,17 @@ PFN_vkAllocateMemory allocateBelow;
 VkResult allocateGameMemory(VkDevice d,const VkMemoryAllocateInfo* i,const VkAllocationCallbacks* a,VkDeviceMemory* out){
     auto p=static_cast<const VkBaseInStructure*>(i->pNext);
     while(p && p->sType!=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)p=p->pNext;
-    if(p)return allocateBelow(d,i,a,out);
     auto info=*i;
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,i->pNext,VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-    info.pNext=&flags;
-    return allocateBelow(d,&info,a,out);
+    if(lightAvailable && !p)info.pNext=&flags;
+    const auto r=allocateBelow(d,&info,a,out);
+    // What the game freed to make room can still be waiting for our frames.
+    return r==VK_ERROR_OUT_OF_DEVICE_MEMORY && freeRetired()?allocateBelow(d,&info,a,out):r;
+}
+// For what the game destroys and ours may still read, see retire(). Callbacks of the game cannot wait.
+template<auto& destroy,class T> void drop(VkObjectType type,VkDevice d,T obj,const VkAllocationCallbacks* a){
+    if(!a && d==gpu.device && (rtAvailable || lightAvailable))retire(gpu,type,reinterpret_cast<uint64_t>(obj));
+    else destroy(d,obj,a);
 }
 VkResult bindBufferMemory(VkDevice d,VkBuffer b,VkDeviceMemory m,VkDeviceSize offset){
     auto r=vkBindBufferMemory(d,b,m,offset);
@@ -1226,8 +1233,11 @@ VkResult mapMemory(VkDevice d,VkDeviceMemory m,VkDeviceSize offset,VkDeviceSize 
     return r;
 }
 void freeMemory(VkDevice d,VkDeviceMemory m,const VkAllocationCallbacks* a){
-    if(!a && d==gpu.device && (rtAvailable || lightAvailable))retire(gpu,m);
-    else vkFreeMemory(d,m,a);
+    {
+        std::lock_guard guard(resources.mutex);
+        resources.maps.erase(m);
+    }
+    drop<vkFreeMemory>(VK_OBJECT_TYPE_DEVICE_MEMORY,d,m,a);
 }
 void unmapMemory(VkDevice d,VkDeviceMemory m){
     {std::lock_guard guard(resources.mutex);resources.maps.erase(m);}
@@ -1356,11 +1366,13 @@ VkResult createComputePipelines(VkDevice d,VkPipelineCache cache,uint32_t count,
     }
     return r;
 }
-#define DESTROY(type,field,extra) \
+#define FORGET(type,field,extra,end) \
 void destroy##type(VkDevice d,Vk##type obj,const VkAllocationCallbacks* a){ \
     { std::lock_guard guard(resources.mutex); resources.field.erase(obj); } \
-    extra; vkDestroy##type(d,obj,a); \
+    extra; end; \
 }
+#define DESTROY(type,field,extra) FORGET(type,field,extra,vkDestroy##type(d,obj,a))
+#define DROP(type,TYPE,field,extra) FORGET(type,field,extra,drop<vkDestroy##type>(VK_OBJECT_TYPE_##TYPE,d,obj,a))
 DESTROY(ShaderModule,modules,{
     std::lock_guard guard(resources.mutex);
     resources.hashes.erase(obj);
@@ -1389,19 +1401,21 @@ void destroyFramebuffer(VkDevice d,VkFramebuffer fb,const VkAllocationCallbacks*
     vkDestroyFramebuffer(d,fb,a);
 }
 DESTROY(RenderPass,layouts,{std::lock_guard guard(resources.mutex);resources.sunLayouts.erase(obj);resources.atlasClears.erase(obj);resources.geometryPasses.erase(obj);})
-DESTROY(Sampler,samplers,)
-DESTROY(ImageView,views,)
-DESTROY(Image,images,{
+DROP(Sampler,SAMPLER,samplers,)
+DROP(ImageView,IMAGE_VIEW,views,)
+DROP(Image,IMAGE,images,{
     std::lock_guard guard(resources.mutex);
     resources.shadowImages.erase(obj);
     if(auto view=resources.motionViews.extract(obj)) {
         if(resources.motion==view.mapped())resources.motion={};
-        vkDestroyImageView(d,view.mapped(),nullptr);
+        drop<vkDestroyImageView>(VK_OBJECT_TYPE_IMAGE_VIEW,d,view.mapped(),nullptr);
     }
 })
-DESTROY(Buffer,buffers,if(lightAvailable)forgetMeshes(obj))
+DROP(Buffer,BUFFER,buffers,if(lightAvailable)forgetMeshes(obj))
 DESTROY(DescriptorUpdateTemplate,templates,templateVersion.fetch_add(1,std::memory_order_release))
+#undef DROP
 #undef DESTROY
+#undef FORGET
 
 void getDeviceQueue(VkDevice d,uint32_t family,uint32_t index,VkQueue* out){
     vkGetDeviceQueue(d,family,index,out);
@@ -1438,7 +1452,8 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         vkGetPhysicalDeviceProperties(gpu.physical,&props);
         // Handhelds save their battery instead.
         if(enabled("SOTR_DISK_AWAKE") && props.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)keepDiskAwake(true);
-        const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
+        const bool latency=hooked && (antiLagAvailable || canGenerate || lightAvailable) && installInputHook(gpu,antiLagAvailable);
+        framesCounted=hooked && lightAvailable && countFrames(advanceWorld);
         // Full INT8 has a nondeterministic border prepass on odd output sizes.
         const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
         configureGraphics({.fsr=fsrAvailable,.fsr4=fsr4Available && evenExtent,.xess=xessAvailable,.generation=canGenerate,
@@ -1474,7 +1489,8 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
         return presentAlone(q,info);
     }
     if(rtAvailable)advanceCasterFrame();
-    if(lightAvailable)advanceWorld();
+    // Too late while the last frame waits for its present and the next one is recorded already, but better than nothing.
+    if(lightAvailable && !framesCounted)advanceWorld();
     updateOptions();
     presenter=std::this_thread::get_id();
     presentFamily=family;
@@ -1531,7 +1547,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         else destroyShadows();
         waitForDevice(d);
         destroyLight();
-        finishMemory();
+        finishMemory(true);
         for(const auto& [image,view]:resources.motionViews)vkDestroyImageView(d,view,nullptr);
         resources.motionViews.clear();
         swapchain={};
@@ -1857,10 +1873,10 @@ PFN_vkVoidFunction route(const char* n){
     PROC(CmdEndRenderPass,cmdEndRenderPass);
     PROC(CmdBindPipeline,cmdBindPipeline);
     PROC(CmdBindDescriptorSets,cmdBindDescriptorSets);
+    if(rtAvailable || lightAvailable)PROC(AllocateMemory,allocateGameMemory);
     if(lightAvailable){
         PROC(CmdBindIndexBuffer,cmdBindIndexBuffer);
         PROC(CmdPushConstants,cmdPushConstants);
-        PROC(AllocateMemory,allocateGameMemory);
     }
     PROC(CmdDraw,cmdDraw);
     PROC(CmdDrawIndexed,cmdDrawIndexed);

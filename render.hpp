@@ -120,6 +120,8 @@ void sampleDisplayRefresh();
 uint32_t displayRefresh(); // In Hz, zero when unknown.
 // Also sample display refresh without AMD hardware. Return marker availability.
 bool installInputHook(const Device&, bool antiLag);
+// After it: calls `begins` on the game's render thread before each frame is recorded. False when that place was not found.
+bool countFrames(void (*begins)());
 void removeInputHook();
 void markPresentation(); // Before a present of the game.
 void markPresented(); // After it, also when it only handed the images on.

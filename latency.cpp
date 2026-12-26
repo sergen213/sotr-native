@@ -212,7 +212,9 @@ void drawFrame(void* self, uint32_t frame) {
     hooks[2].original(self, frame);
 }
 
+std::atomic<void (*)()> recording{}; // See countFrames().
 void renderFrame(void* self, uint32_t frame) {
+    if (const auto begins = recording.load(std::memory_order_acquire)) begins();
     if (std::lock_guard guard(lock); true) pairs.render(frame - 1), hold.render(frame - 1); // The game has counted on since it was drawn.
     hooks[3].original(self, frame);
 }
@@ -277,6 +279,13 @@ bool installInputHook(const Device& gpu, bool antiLag) {
     }
     driver = {gpu.device, fn};
     return fn != nullptr;
+}
+
+bool countFrames(void (*begins)()) {
+    std::lock_guard guard(lock);
+    const bool found = hooks[3].slot == hooks[3].ours;
+    recording.store(found ? begins : nullptr, std::memory_order_release);
+    return found;
 }
 
 void holdFrames(std::chrono::nanoseconds shortest) { hold.limit(shortest); }
@@ -352,6 +361,7 @@ void markPresentation() {
 }
 
 void removeInputHook() {
+    recording = nullptr;
     useXell(nullptr);
     std::unique_lock guard(lock);
     if (!driver.device) return;
