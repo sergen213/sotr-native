@@ -95,6 +95,7 @@ constexpr SystemModule systemModules[] = {
     {"msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z"},
     {"dxgi.dll", "CreateDXGIFactory1"},
     {"d3d12.dll", "D3D12SerializeVersionedRootSignature"},
+    {"d3d12.dll", "D3D12CreateRootSignatureDeserializer"}, // All of it that Super Resolution on Vulkan needs.
     {"vulkan-1.dll", "vkGetInstanceProcAddr"},
 };
 constexpr SystemModule apiSet{"api-ms-win.dll", "GetLastError"}; // Every "api-ms-win-..." name.
