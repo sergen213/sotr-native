@@ -39,7 +39,7 @@ public:
     int open(const Device&);
     // The input that a setting wants for an output.
     int sizes(VkExtent2D output, Quality, Sizes&) const;
-    // Starts building pipelines in the background. The output image is R8G8B8A8_UNORM or, at the size of the input, B10G11R11.
+    // Once per object: another size needs a new one. Starts building pipelines in the background. The output image is R8G8B8A8_UNORM or, at the size of the input, B10G11R11.
     int create(const Device&, VkExtent2D render, VkExtent2D output);
     // Ask every frame until it is not 0: 1 is ready for dispatch(), negative has failed. Once the pipelines
     // are built it also uploads the network, which submits to the graphics queue and waits for that.

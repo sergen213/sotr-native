@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,36 +44,67 @@ void check(VkResult result, const char* what) {
 
 struct Options {
     VkExtent2D output{1920, 1080}, input{};
-    float scale = 2, speed = 1, brightness = 1;
+    float scale = 2, brightness = 1;
+    bool camera = true, objects = true; // What moves.
     int frames = 96;
+    int cut = 0; // From this frame on another view.
+    bool reset = true; // Tell the upscaler about it.
+    bool judge = true; // Compare with the reference. Without, only the GPU time counts.
     VkFormat from = VK_FORMAT_B10G11R11_UFLOAT_PACK32, to = from; // Colour, before and after.
-    bool sizes = false; // Only show what the settings want.
     bool queues = false, wait = false;
     std::string upscaler = "temporal", save, dll;
     float flip[4]{1, 1, 1, 1}; // Jitter x and y, motion x and y.
 };
+
+constexpr const char* settingNames[]{"Ultra Performance", "Performance", "Balanced", "Quality", "Ultra Quality", "Ultra Quality Plus", "Native AA"};
 
 struct Buffer {
     VkBuffer buffer{};
     uint32_t* data{};
 };
 
-// With --queues: which calls the DLL makes that the layer has to share with the game and its presenter.
+// What the DLL does with the device, seen from the functions that it gets from us.
+bool showQueues = false;
 const char* phase = "creation";
-const auto firstThread = std::this_thread::get_id();
+std::thread::id caller; // Of the call into the DLL.
 template <auto* function> struct Watched;
 template <class R, class... A, R (VKAPI_PTR** function)(A...)> struct Watched<function> {
     static inline const char* name;
     static R VKAPI_PTR call(A... args) {
-        std::printf("%s during %s, on %s\n", name, phase, std::this_thread::get_id() == firstThread ? "the caller's thread" : "a thread of its own");
+        if (showQueues) std::printf("%s during %s, on %s\n", name, phase, std::this_thread::get_id() == caller ? "the caller's thread" : "a thread of its own");
         return (*function)(args...);
     }
 };
-PFN_vkVoidFunction VKAPI_PTR watchQueues(VkDevice device, const char* name) {
+struct Memory {
+    std::mutex lock;
+    std::map<VkDeviceMemory, VkDeviceSize> blocks;
+    VkDeviceSize bytes() {
+        std::lock_guard guard(lock);
+        VkDeviceSize sum = 0;
+        for (auto& block : blocks) sum += block.second;
+        return sum;
+    }
+} allocated;
+VkResult VKAPI_PTR countAllocation(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* callbacks, VkDeviceMemory* out) {
+    const auto result = vkAllocateMemory(device, info, callbacks, out);
+    std::lock_guard guard(allocated.lock);
+    if (result == VK_SUCCESS) allocated.blocks[*out] = info->allocationSize;
+    return result;
+}
+void VKAPI_PTR countFree(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* callbacks) {
+    {
+        std::lock_guard guard(allocated.lock);
+        allocated.blocks.erase(memory);
+    }
+    vkFreeMemory(device, memory, callbacks);
+}
+PFN_vkVoidFunction VKAPI_PTR watch(VkDevice device, const char* name) {
 #define WATCH(function) if (!std::strcmp(name, #function)) return Watched<&function>::name = #function, reinterpret_cast<PFN_vkVoidFunction>(&Watched<&function>::call);
     WATCH(vkGetDeviceQueue) WATCH(vkGetDeviceQueue2) WATCH(vkQueueSubmit) WATCH(vkQueueSubmit2) WATCH(vkQueueSubmit2KHR)
     WATCH(vkQueueWaitIdle) WATCH(vkDeviceWaitIdle) WATCH(vkQueueBindSparse) WATCH(vkWaitForFences) WATCH(vkWaitSemaphores)
 #undef WATCH
+    if (!std::strcmp(name, "vkAllocateMemory")) return reinterpret_cast<PFN_vkVoidFunction>(countAllocation);
+    if (!std::strcmp(name, "vkFreeMemory")) return reinterpret_cast<PFN_vkVoidFunction>(countFree);
     return vkGetDeviceProcAddr(device, name);
 }
 
@@ -87,7 +120,7 @@ void feature(const VkBaseInStructure* f) {
     for (size_t i = 0; i < count; ++i) if (bits[i]) std::printf(" #%zu", i);
 }
 
-// Everything lives until the process ends.
+// Images and buffers live for one run(), the rest until the process ends.
 struct Gpu {
     Device layer{}; // As the layer would hand it over.
     VkInstance& instance = layer.instance;
@@ -106,10 +139,13 @@ struct Gpu {
     std::array<Slot, 3> slots;
     uint32_t current{};
     VkCommandBuffer cmd{}; // Of the current slot.
-    double milliseconds{};
-    int timed{};
+    std::vector<double> milliseconds; // Of the timed frames.
     VkSampler sampler{};
     VkPhysicalDeviceMemoryProperties memory{};
+    std::vector<VkImage> images; // What release() destroys, with the next three.
+    std::vector<VkImageView> views;
+    std::vector<VkBuffer> buffers;
+    std::vector<VkDeviceMemory> memories;
 
     explicit Gpu(const Options& options) {
         NEED(volkInitialize() == VK_SUCCESS);
@@ -137,7 +173,8 @@ struct Gpu {
         }
         const float priority = 1;
         layer.instanceProc = vkGetInstanceProcAddr;
-        layer.deviceProc = options.queues ? watchQueues : vkGetDeviceProcAddr;
+        layer.deviceProc = watch;
+        showQueues = options.queues;
         std::vector<const char*> extensions{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
         if (!options.dll.empty()) {
             NEED(Xess::load(options.dll.c_str()));
@@ -195,7 +232,15 @@ struct Gpu {
         VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, needs.size, type};
         VkDeviceMemory result{};
         check(type < memory.memoryTypeCount ? vkAllocateMemory(device, &info, nullptr, &result) : VK_ERROR_UNKNOWN, "vkAllocateMemory");
+        memories.push_back(result);
         return result;
+    }
+    void release() {
+        for (auto view : views) vkDestroyImageView(device, view, nullptr);
+        for (auto image : images) vkDestroyImage(device, image, nullptr);
+        for (auto buffer : buffers) vkDestroyBuffer(device, buffer, nullptr);
+        for (auto block : memories) vkFreeMemory(device, block, nullptr);
+        views.clear(), images.clear(), buffers.clear(), memories.clear();
     }
     Image image(VkExtent2D size, VkFormat format) {
         Image out;
@@ -213,6 +258,7 @@ struct Gpu {
         check(vkBindImageMemory(device, out.image, allocate(needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), 0), "vkBindImageMemory");
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, out.image, VK_IMAGE_VIEW_TYPE_2D, format, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         check(vkCreateImageView(device, &view, nullptr, &out.view), "vkCreateImageView");
+        images.push_back(out.image), views.push_back(out.view);
         return out;
     }
     Buffer buffer(VkDeviceSize size) {
@@ -224,6 +270,7 @@ struct Gpu {
         const auto mapped = allocate(needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         check(vkBindBufferMemory(device, out.buffer, mapped, 0), "vkBindBufferMemory");
         check(vkMapMemory(device, mapped, 0, size, 0, reinterpret_cast<void**>(&out.data)), "vkMapMemory");
+        buffers.push_back(out.buffer);
         return out;
     }
 
@@ -234,7 +281,7 @@ struct Gpu {
         slot.busy = false;
         uint64_t times[2]{};
         if (!slot.timed || vkGetQueryPoolResults(device, slot.queries, 0, 2, sizeof(times), times, 8, VK_QUERY_RESULT_64_BIT)) return;
-        milliseconds += double(times[1] - times[0]) * tick, ++timed;
+        milliseconds.push_back(double(times[1] - times[0]) * tick);
     }
     void begin() {
         current = (current + 1) % slots.size();
@@ -251,7 +298,10 @@ struct Gpu {
         submit.pCommandBuffers = &cmd;
         check(vkQueueSubmit(queue, 1, &submit, slots[current].fence), "vkQueueSubmit");
         slots[current].busy = true;
-        if (idle) for (auto& slot : slots) wait(slot);
+        if (idle) finishAll();
+    }
+    void finishAll() {
+        for (auto& slot : slots) wait(slot);
     }
     void stamp(uint32_t which) {
         if (!which) vkCmdResetQueryPool(cmd, slots[current].queries, 0, 2);
@@ -330,7 +380,7 @@ struct Pass {
 
 // As in the shaders.
 struct ScenePush {
-    float size[2], jitter[2], time, elapsed, detail, brightness, motionScale[2], aspect;
+    float size[2], jitter[2], camera[2], objects[2], motionScale[2], detail, brightness, aspect;
     int32_t samples;
 };
 struct ResolvePush {
@@ -345,7 +395,11 @@ float halton(int index, int base) {
 }
 
 struct Score {
-    double psnr{}, ssim{}, milliseconds{};
+    double psnr{}, ssim{};
+    double flicker{}; // How much the error changes from one frame to the next, of 255. Zero for a perfectly stable picture.
+    double milliseconds{};  // Of the GPU, median.
+    VkDeviceSize memory{};  // That the DLL has allocated.
+    uint64_t picture{};     // A hash of the last one.
 };
 // Both on the picture as a screen would show it, 8 bits per channel. SSIM on luma, in windows of 8x8.
 Score compare(const uint32_t* a, const uint32_t* b, VkExtent2D size) {
@@ -370,15 +424,42 @@ Score compare(const uint32_t* a, const uint32_t* b, VkExtent2D size) {
     return {10 * std::log10(255 * 255 / std::max(error, 1e-9)), sum / double(std::max<size_t>(windows, 1))};
 }
 
+// PNG without compression, which needs no library.
 void write(const std::string& path, const uint32_t* pixels, VkExtent2D size) {
+    std::vector<uint8_t> rows, file{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, data{0x78, 1};
+    for (uint32_t y = 0; y < size.height; ++y) {
+        rows.push_back(0);
+        for (uint32_t x = 0; x < size.width; ++x)
+            for (int c = 0; c < 3; ++c) rows.push_back(uint8_t(pixels[size_t(y) * size.width + x] >> 8 * c));
+    }
+    const auto big = [](std::vector<uint8_t>& out, uint32_t v) { for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(v >> shift)); };
+    uint32_t a = 1, b = 0;
+    for (auto byte : rows) a = (a + byte) % 65521, b = (b + a) % 65521;
+    for (size_t at = 0; at < rows.size(); at += 65535) {
+        const auto n = uint16_t(std::min<size_t>(rows.size() - at, 65535));
+        data.insert(data.end(), {uint8_t(at + n == rows.size()), uint8_t(n), uint8_t(n >> 8), uint8_t(~n), uint8_t(~n >> 8)});
+        data.insert(data.end(), rows.begin() + ptrdiff_t(at), rows.begin() + ptrdiff_t(at + n));
+    }
+    big(data, b << 16 | a);
+    const auto chunk = [&](const char* name, const std::vector<uint8_t>& content) {
+        big(file, uint32_t(content.size()));
+        const size_t from = file.size();
+        file.insert(file.end(), name, name + 4);
+        file.insert(file.end(), content.begin(), content.end());
+        uint32_t crc = ~0u;
+        for (size_t i = from; i < file.size(); ++i) {
+            crc ^= file[i];
+            for (int bit = 0; bit < 8; ++bit) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
+        }
+        big(file, ~crc);
+    };
+    std::vector<uint8_t> header;
+    big(header, size.width), big(header, size.height);
+    header.insert(header.end(), {8, 2, 0, 0, 0}); // 8 bits, RGB.
+    chunk("IHDR", header), chunk("IDAT", data), chunk("IEND", {});
     auto* f = std::fopen(path.c_str(), "wb");
-    if (!f) return std::perror(path.c_str());
-    std::fprintf(f, "P6\n%u %u\n255\n", size.width, size.height);
-    std::vector<uint8_t> rgb;
-    for (size_t i = 0; i < size_t(size.width) * size.height; ++i)
-        for (int c = 0; c < 3; ++c) rgb.push_back(uint8_t(pixels[i] >> 8 * c));
-    std::fwrite(rgb.data(), 1, rgb.size(), f);
-    std::fclose(f);
+    if (!f || std::fwrite(file.data(), 1, file.size(), f) != file.size()) std::perror(path.c_str());
+    if (f) std::fclose(f);
 }
 
 Score run(Gpu& gpu, const Options& options) {
@@ -404,41 +485,37 @@ Score run(Gpu& gpu, const Options& options) {
     if (xess) {
         const auto start = std::chrono::steady_clock::now();
         const auto passed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
-        if (options.sizes) {
-            const char* names[]{"Ultra Performance", "Performance", "Balanced", "Quality", "Ultra Quality", "Ultra Quality Plus", "Native AA"};
-            scaler.open(gpu.layer);
-            for (int i = 0; i < 7; ++i) {
-                Xess::Sizes s;
-                const int result = scaler.sizes(output, Xess::Quality(100 + i), s);
-                std::printf("%-20s %ux%u, from %ux%u to %ux%u (%d)\n", names[i], s.best.width, s.best.height, s.smallest.width, s.smallest.height,
-                            s.largest.width, s.largest.height, result);
-            }
-            return {};
-        }
+        // Create on one thread, ask on another, record on a third: the game's layer promises no particular one.
+        int result = 0;
         phase = "create()";
-        int result = scaler.create(gpu.layer, render, output);
+        std::thread([&] { caller = std::this_thread::get_id(), result = scaler.create(gpu.layer, render, output); }).join();
         phase = "ready()";
+        caller = std::this_thread::get_id();
         const auto created = passed();
         double asked = 0;
         while (result >= 0 && (asked = passed(), !(result = scaler.ready())) && passed() < 10000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         std::printf("XeSS %ux%u -> %ux%u: %d, created in %.1f ms, ready after %.1f ms, the last %.1f of them in ready()\n", render.width, render.height, output.width, output.height, result, created, passed(), passed() - asked);
-        if (result <= 0) return {};
+        if (result <= 0) return gpu.release(), Score{};
     }
-    gpu.milliseconds = gpu.timed = 0;
+    gpu.milliseconds.clear();
+    std::vector<int16_t> error(options.judge ? bytes : 0); // Of the last judged frame.
     double recording = 0;
 
     // Intel asks for at least this many different offsets.
     const int sequence = std::max(8, int(std::ceil(8.0f * output.height / render.height * output.height / render.height)));
     const float aspect = float(output.width) / float(output.height);
     Score total;
-    int scored = 0;
+    total.memory = allocated.bytes();
+    int scored = 0, pairs = 0, judged = -9;
     for (int frame = 0; frame < options.frames; ++frame) {
         const float jitter[2]{halton(frame % sequence + 1, 2) - 0.5f, halton(frame % sequence + 1, 3) - 0.5f};
-        const float elapsed = options.speed / 60, time = float(frame) * elapsed;
-        const ScenePush view{{float(render.width), float(render.height)}, {jitter[0], jitter[1]}, time, elapsed, float(output.height), options.brightness,
-                             {options.flip[2], options.flip[3]}, aspect, 1};
+        const float elapsed = 1 / 60.f, time = float(frame) * elapsed + (options.cut && frame >= options.cut ? 3.f : 0.f);
+        const bool still = !options.camera && !options.objects, forget = !frame || (frame == options.cut && options.reset);
+        const float moving = options.camera ? time : 0, own = options.objects ? time : 0;
+        const ScenePush view{{float(render.width), float(render.height)}, {jitter[0], jitter[1]}, {moving, options.camera ? elapsed : 0}, {own, options.objects ? elapsed : 0},
+                             {options.flip[2], options.flip[3]}, float(output.height), options.brightness, aspect, 1};
         const ResolvePush up{{float(output.width), float(output.height)}, {jitter[0] * options.flip[0], jitter[1] * options.flip[1]}, options.brightness,
-                             frame == 0 ? 1u : elapsed == 0 ? 2u : 0u};
+                             forget ? 1u : still ? 2u : 0u};
         gpu.begin();
         if (!frame) for (auto* image : {&upscaled, &truth, &history[0], &history[1]}) gpu.transition(*image, general);
         for (auto* image : inputs) gpu.transition(*image, general);
@@ -454,8 +531,9 @@ Score run(Gpu& gpu, const Options& options) {
             int result = 0;
             phase = "dispatch()";
             const auto record = [&] {
+                caller = std::this_thread::get_id();
                 const auto start = std::chrono::steady_clock::now();
-                result = scaler.dispatch(gpu.cmd, info, color, depth, motion, upscaled, frame == 0);
+                result = scaler.dispatch(gpu.cmd, info, color, depth, motion, upscaled, forget);
                 recording += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
             };
             if (frame & 1) std::thread(record).join();
@@ -471,12 +549,12 @@ Score run(Gpu& gpu, const Options& options) {
         gpu.stamp(1);
         gpu.slots[gpu.current].timed = frame >= options.frames / 2;
 
-        // Late frames only, when the past is complete.
+        // Pairs of late frames, when the past is complete. Around a cut all of them.
         const bool last = frame == options.frames - 1;
-        const bool judge = last || (frame >= options.frames / 2 && (frame - options.frames / 2) % 8 == 0);
+        const bool judge = options.judge && (options.cut ? frame >= options.cut - 2 : last || (frame >= options.frames / 2 && (options.frames - frame + 7) % 8 <= 1));
         const ResolvePush show{{float(output.width), float(output.height)}, {}, options.brightness, 0};
         if (judge) {
-            const ScenePush large{{float(output.width), float(output.height)}, {}, time, elapsed, float(output.height), options.brightness, {}, aspect, 8};
+            const ScenePush large{{float(output.width), float(output.height)}, {}, {moving}, {own}, {}, float(output.height), options.brightness, aspect, 8};
             reference.run(large, output, {&truth});
             display.run(show, output, {&upscaled, nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
             display.run(show, output, {&truth, nullptr, nullptr, nullptr, nullptr, nullptr}, &expected);
@@ -485,99 +563,178 @@ Score run(Gpu& gpu, const Options& options) {
         if (!judge) continue;
         const auto score = compare(result.data, expected.data, output);
         total.psnr += score.psnr, total.ssim += score.ssim, ++scored;
+        double change = 0;
+        const auto* have = reinterpret_cast<const uint8_t*>(result.data);
+        const auto* want = reinterpret_cast<const uint8_t*>(expected.data);
+        for (size_t i = 0; i < bytes; ++i) {
+            const auto now = int16_t(have[i] - want[i]);
+            change += std::pow(now - error[i], 2);
+            error[i] = now;
+        }
+        change = std::sqrt(change / (double(bytes) * 3 / 4)); // Alpha never differs.
+        if (judged == frame - 1) total.flicker += change, ++pairs;
+        judged = frame;
+        if (options.cut) std::printf("frame %d%s PSNR %6.2f dB  SSIM %.4f\n", frame - options.cut, forget ? " (reset)" : "", score.psnr, score.ssim);
+        if (last) {
+            total.picture = 14695981039346656037u;
+            for (size_t i = 0; i < bytes / 4; ++i) total.picture = (total.picture ^ result.data[i]) * 1099511628211u;
+        }
         if (!last || options.save.empty()) continue;
-        write(options.save + "/" + options.upscaler + ".ppm", result.data, output);
-        write(options.save + "/reference.ppm", expected.data, output);
+        write(options.save + "/" + options.upscaler + ".png", result.data, output);
+        write(options.save + "/reference.png", expected.data, output);
         const char* names[]{"input", "depth", "motion"};
         for (uint32_t i = 0; i < 3; ++i) {
             gpu.begin();
             const ResolvePush small{{float(render.width), float(render.height)}, {}, options.brightness, i};
             display.run(small, render, {inputs[i], nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
             gpu.finish(true);
-            write(options.save + "/" + names[i] + ".ppm", result.data, render);
+            write(options.save + "/" + names[i] + ".png", result.data, render);
         }
     }
     phase = "destruction";
-    if (xess) std::printf("recording took %.0f us of CPU time per frame\n", recording / options.frames);
-    return {total.psnr / scored, total.ssim / scored, gpu.milliseconds / gpu.timed};
+    caller = std::this_thread::get_id();
+    if (xess && showQueues) std::printf("recording took %.0f us of CPU time per frame\n", recording / options.frames);
+    gpu.finishAll();
+    gpu.release();
+    auto& times = gpu.milliseconds;
+    std::ranges::sort(times);
+    total.milliseconds = times.empty() ? 0 : times[times.size() / 2];
+    total.psnr /= std::max(scored, 1), total.ssim /= std::max(scored, 1), total.flicker /= std::max(pairs, 1);
+    return total;
 }
 
 int usage() {
-    std::puts("xess_upscale [--output 1920x1080] [--scale 2] [--frames 96] [--speed 1, 0 stands still]\n"
-              "             [--upscaler bilinear|temporal|xess] [--dll folder of libxess.dll] [--input 1130x636 instead of --scale]\n"
-              "             [--brightness 1] [--flip jx|jy|mx|my]... [--from and --to r11g11b10|rgba8|rgba16]\n"
-              "             [--save folder for .ppm pictures] [--queues shows XeSS's queue calls]\n"
+    std::puts("xess_upscale [--upscaler bilinear|temporal|xess] [--output 1920x1080] [--scale 2 or --input 1130x636] [--frames 96]\n"
+              "             [--still camera|objects|all] [--cut 48: another view from this frame on] [--keep: without telling the upscaler]\n"
+              "             [--flip jx|jy|mx|my]... [--brightness 1] [--from and --to r11g11b10|rgba8|rgba16]\n"
+              "             [--save folder for .png pictures] [--dll folder of libxess.dll] [--queues shows XeSS's queue calls]\n"
               "             [--wait for the GPU after every frame instead of having three in flight]\n"
-              "xess_upscale --sizes [--output 1920x1080]   the input size of every XeSS setting\n"
-              "xess_upscale --check [--upscaler xess]   proves on a small picture that colour, jitter, depth and motion fit together");
+              "xess_upscale --check [--upscaler xess]     proves on a small picture that colour, jitter, depth and motion fit together\n"
+              "xess_upscale --table [--output 3840x2160]  quality, GPU time and memory of every XeSS setting\n"
+              "xess_upscale --lives                       one XeSS context after another, in several sizes");
     return 2;
 }
-} // namespace
 
-int main(int argc, char** argv) {
-    Options options;
-    bool checking = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string name = argv[i];
-        if (name == "--check") { checking = true; continue; }
-        if (name == "--wait") { options.wait = true; continue; }
-        if (name == "--queues") { options.queues = true; continue; }
-        if (name == "--sizes") { options.sizes = true; options.upscaler = "xess"; continue; }
-        if (++i == argc) return usage();
-        const char* value = argv[i];
-        if (name == "--output") { if (std::sscanf(value, "%ux%u", &options.output.width, &options.output.height) != 2) return usage(); }
-        else if (name == "--input") { if (std::sscanf(value, "%ux%u", &options.input.width, &options.input.height) != 2) return usage(); }
-        else if (name == "--scale") options.scale = float(std::atof(value));
-        else if (name == "--from" || name == "--to") {
-            const char* names[]{"r11g11b10", "rgba8", "rgba16"};
-            constexpr VkFormat formats[]{VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
-            const auto found = std::find(names, names + 3, std::string(value)) - names;
-            if (found == 3) return usage();
-            (name == "--from" ? options.from : options.to) = formats[found];
-        } else if (name == "--brightness") options.brightness = float(std::atof(value));
-        else if (name == "--frames") options.frames = std::atoi(value);
-        else if (name == "--speed") options.speed = float(std::atof(value));
-        else if (name == "--dll") options.dll = value;
-        else if (name == "--upscaler") options.upscaler = value;
-        else if (name == "--save") options.save = value;
-        else if (name == "--flip") {
-            const char* axes[]{"jx", "jy", "mx", "my"};
-            const auto axis = std::find(axes, axes + 4, std::string(value)) - axes;
-            if (axis == 4) return usage();
-            options.flip[axis] = -1;
-        } else return usage();
-    }
-    if (options.scale < 1 || options.frames < 1 || !options.output.width || !options.output.height ||
-        (options.upscaler != "bilinear" && options.upscaler != "temporal" && options.upscaler != "xess")) return usage();
-    if (options.upscaler == "xess" && options.dll.empty()) options.dll = XESS_DLLS;
-    if (!options.save.empty()) std::filesystem::create_directories(options.save);
+double show(const std::string& name, const Score& s) {
+    std::printf("%-24s PSNR %6.2f dB  SSIM %.4f  flicker %5.2f  GPU %.2f ms", name.c_str(), s.psnr, s.ssim, s.flicker, s.milliseconds);
+    if (s.memory) std::printf("  %.0f MB", double(s.memory) / (1 << 20));
+    std::puts("");
+    return s.psnr;
+}
 
-    Gpu gpu(options);
-    const auto show = [&](const char* name, const Options& o) {
-        const auto score = run(gpu, o);
-        std::printf("%-24s PSNR %6.2f dB  SSIM %.4f  GPU %.2f ms\n", name, score.psnr, score.ssim, score.milliseconds);
-        return score.psnr;
-    };
-    if (!checking) return show(options.upscaler.c_str(), options) <= 0 && !options.sizes;
-
-    // Standing still shows whether the jitter is right, moving whether the motion is.
+// Standing still shows whether the jitter is right, moving whether the motion is.
+bool conventions(Gpu& gpu, Options options) {
     options.output = {640, 360};
     options.frames = 64;
     const auto judged = options.upscaler;
     bool good = true;
     for (const bool moving : {false, true}) {
-        options.speed = moving;
+        const std::string how = moving ? "moving, " : "still, ";
+        options.camera = options.objects = moving;
         options.upscaler = "bilinear";
-        const auto plain = show(moving ? "moving, bilinear" : "still, bilinear", options);
+        const auto plain = show(how + options.upscaler, run(gpu, options));
         options.upscaler = judged;
-        const auto right = show((std::string(moving ? "moving, " : "still, ") + judged).c_str(), options);
+        const auto right = show(how + judged, run(gpu, options));
         good &= right > plain + (moving ? 0.2 : 4);
         for (int axis = moving ? 2 : 0; axis < (moving ? 4 : 2); ++axis) {
-            const char* names[]{"still, wrong jitter x", "still, wrong jitter y", "moving, wrong motion x", "moving, wrong motion y"};
+            const char* names[]{"wrong jitter x", "wrong jitter y", "wrong motion x", "wrong motion y"};
             auto wrong = options;
             wrong.flip[axis] = -1;
-            good &= show(names[axis], wrong) < right - (moving ? 1 : 3);
+            good &= show(how + names[axis], run(gpu, wrong)) < right - (moving ? 1 : 3);
         }
     }
-    return !good;
+    return good;
+}
+
+bool table(Gpu& gpu, Options options) {
+    Xess scaler;
+    bool good = scaler.open(gpu.layer) >= 0;
+    std::puts("| Setting | Input | GPU ms | Memory MB | PSNR | SSIM | Flicker | Bilinear PSNR | SSIM | Flicker |\n|---|---|---|---|---|---|---|---|---|---|");
+    for (int i = 0; good && i < 7; ++i) {
+        Xess::Sizes sizes;
+        good = scaler.sizes(options.output, Xess::Quality(int(Xess::Quality::UltraPerformance) + i), sizes) >= 0;
+        options.input = sizes.best;
+        options.upscaler = "bilinear";
+        const auto plain = run(gpu, options);
+        options.upscaler = "xess";
+        const auto score = run(gpu, options);
+        auto quick = options; // Nothing in between lets the GPU slow down.
+        quick.judge = false;
+        quick.frames = 400;
+        const auto timing = run(gpu, quick);
+        std::printf("| %s | %ux%u | %.2f | %.0f | %.2f | %.4f | %.2f | %.2f | %.4f | %.2f |\n", settingNames[i], sizes.best.width, sizes.best.height,
+                    timing.milliseconds, double(score.memory) / (1 << 20), score.psnr, score.ssim, score.flicker, plain.psnr, plain.ssim, plain.flicker);
+        std::fflush(stdout);
+        good &= score.psnr > 0;
+    }
+    return good;
+}
+
+// Nothing of a context may survive it, and nothing of an earlier one may change the picture of a later one.
+bool lives(Gpu& gpu, Options options) {
+    options.upscaler = "xess";
+    options.frames = 24;
+    bool good = true;
+    uint64_t pictures[2]{};
+    constexpr VkExtent2D sizes[]{{1920, 1080}, {2560, 1440}};
+    for (int life = 0; life < 6; ++life) {
+        const auto which = life % 2;
+        options.output = sizes[which];
+        const auto score = run(gpu, options);
+        show(std::to_string(options.output.width) + "x" + std::to_string(options.output.height), score);
+        good &= score.psnr > 0 && score.memory && !allocated.bytes() && (life < 2 || score.picture == pictures[which]);
+        pictures[which] = score.picture;
+    }
+    std::puts(good ? "every life gave the same picture and returned all its memory" : "the lives differ");
+    return good;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    Options options;
+    std::string job;
+    for (int i = 1; i < argc; ++i) {
+        const std::string name = argv[i];
+        if (name == "--check" || name == "--table" || name == "--lives") { job = name; continue; }
+        if (name == "--queues") { options.queues = true; continue; }
+        if (name == "--wait") { options.wait = true; continue; }
+        if (name == "--keep") { options.reset = false; continue; }
+        if (++i == argc) return usage();
+        const std::string value = argv[i];
+        const auto size = [&](VkExtent2D& out) { return std::sscanf(value.c_str(), "%ux%u", &out.width, &out.height) == 2; };
+        const auto among = [&](auto& names) { return std::find(std::begin(names), std::end(names), value) - std::begin(names); };
+        if (name == "--output") { if (!size(options.output)) return usage(); }
+        else if (name == "--input") { if (!size(options.input)) return usage(); }
+        else if (name == "--scale") options.scale = float(std::atof(value.c_str()));
+        else if (name == "--brightness") options.brightness = float(std::atof(value.c_str()));
+        else if (name == "--frames") options.frames = std::atoi(value.c_str());
+        else if (name == "--cut") options.cut = std::atoi(value.c_str());
+        else if (name == "--dll") options.dll = value;
+        else if (name == "--upscaler") options.upscaler = value;
+        else if (name == "--save") options.save = value;
+        else if (name == "--from" || name == "--to") {
+            const std::string names[]{"r11g11b10", "rgba8", "rgba16"};
+            constexpr VkFormat formats[]{VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+            if (among(names) == 3) return usage();
+            (name == "--from" ? options.from : options.to) = formats[among(names)];
+        } else if (name == "--still") {
+            if (value != "camera" && value != "objects" && value != "all") return usage();
+            if (value != "objects") options.camera = false;
+            if (value != "camera") options.objects = false;
+        } else if (name == "--flip") {
+            const std::string axes[]{"jx", "jy", "mx", "my"};
+            if (among(axes) == 4) return usage();
+            options.flip[among(axes)] = -1;
+        } else return usage();
+    }
+    if (options.scale < 1 || options.frames < 1 || !options.output.width || !options.output.height ||
+        (options.upscaler != "bilinear" && options.upscaler != "temporal" && options.upscaler != "xess")) return usage();
+    if (options.dll.empty() && (options.upscaler == "xess" || job == "--table" || job == "--lives")) options.dll = XESS_DLLS;
+    if (!options.save.empty()) std::filesystem::create_directories(options.save);
+
+    Gpu gpu(options);
+    if (job == "--check") return !conventions(gpu, options);
+    if (job == "--table") return !table(gpu, options);
+    if (job == "--lives") return !lives(gpu, options);
+    return show(options.upscaler, run(gpu, options)) <= 0;
 }
