@@ -15,6 +15,7 @@
 // (its record, its object, its Exception node) lives on the stack of the throw, and a catch block runs
 // deeper than that, so nothing here allocates and "deeper than" tells what is already finished.
 namespace sotr::host {
+[[noreturn]] void throwCxx(const Context* caller, void* object, const void* throwInfo);
 namespace {
 struct Exception;
 struct Guard;
@@ -208,6 +209,7 @@ struct Exception {
 };
 struct Guard {
     Guard* previous;
+    ExceptionPointers* keep; // Where attempt() wants the exception. Null for guarded().
     jmp_buf jump;
 };
 struct Thread {
@@ -289,9 +291,9 @@ void release(const void* end, const Exception* keep = nullptr) {
         if (!shared && destroy) callDll(sealed, at(nullptr, record.parameter[3] + destroy), record.parameter[1]);
     }
 }
-[[noreturn]] void leave() {
-    Guard* guard = thread.guard;
+[[noreturn]] void leave(Guard* guard) {
     if (!guard) std::abort();
+    thread.guard = guard;
     release(guard);
     _longjmp(guard->jump, 1);
 }
@@ -522,6 +524,8 @@ void unwind(const Context& start, uint64_t target, uint64_t targetPc, const Reco
     sotr_load_context(&context);
 }
 
+void storeOrBad(ExceptionPointers* to, const Record&);
+
 // The first phase. Returns when a handler wants the thread to go on where it was. A handler that takes the
 // exception starts the second phase itself and does not come back.
 void raise(const Context& context, Record& record) {
@@ -544,6 +548,11 @@ void raise(const Context& context, Record& record) {
         if (answer != continueSearch) escape("An exception handler gave an invalid answer");
     }
     // Nobody wants it. The DLL still gets to unlock and free what its frames hold.
+    if (Guard* guard = thread.guard; guard && guard->keep) {
+        storeOrBad(guard->keep, record);
+        unwind(context, 0, 0, record, 0);
+        leave(guard);
+    }
     char what[256], text[320];
     describe(record, what);
     std::snprintf(text, sizeof(text), "Unhandled %s", what);
@@ -879,14 +888,13 @@ MSABI int seHandler(Record* record, uint64_t frame, const Context* thrown, Dispa
     return continueSearch;
 }
 
-struct ExceptionPointers { // std::exception_ptr: 16 bytes, of which only we know the meaning.
-    struct Stored {
-        std::atomic<int> references;
-        Record record;
-        alignas(16) uint8_t object[];
-    }* stored;
-    void* unused;
+} // namespace
+struct Stored {
+    std::atomic<int> references;
+    Record record;
+    alignas(16) uint8_t object[];
 };
+namespace {
 const Catchable* wholeType(const Record& record) {
     return findCatchable(record, [](const Catchable&) { return true; });
 }
@@ -939,9 +947,9 @@ bool copyWhole(const Record& record, void* to) {
 }
 bool store(ExceptionPointers& to, const Record& record) {
     const uint32_t size = record.cxx() ? wholeType(record)->size : 0;
-    auto* stored = static_cast<ExceptionPointers::Stored*>(std::malloc(sizeof(ExceptionPointers::Stored) + size));
+    auto* stored = static_cast<Stored*>(std::malloc(sizeof(Stored) + size));
     if (!stored) return false;
-    new (stored) ExceptionPointers::Stored{1, record};
+    new (stored) Stored{1, record};
     if (record.cxx()) {
         if (!copyWhole(record, stored->object)) {
             std::free(stored);
@@ -953,9 +961,37 @@ bool store(ExceptionPointers& to, const Record& record) {
     return true;
 }
 
-StdClass exceptionClass(".?AVexception@std@@", nullptr, reinterpret_cast<void*>(copyStd<exceptionClass>));
-StdClass badException(".?AVbad_exception@std@@", &exceptionClass, reinterpret_cast<void*>(copyStd<badException>));
-StdClass badCast(".?AVbad_cast@std@@", &exceptionClass, reinterpret_cast<void*>(copyStd<badCast>));
+} // namespace
+void copyText(const StdException& from, StdException& to);
+// A copy made for a handler of a base class becomes that base class.
+template <StdClass& Class>
+MSABI void* copyStd(StdException* to, const StdException* from) {
+    std::memcpy(to + 1, from + 1, Class.catchable.size - sizeof(StdException));
+    copyText(*from, *to);
+    to->vtable = Class.vtable();
+    return to;
+}
+// In one file, so that parents are ready before their children.
+extern StdClass exceptionClass, badException, badCast, logicError, runtimeError, systemErrorBase;
+#define SOTR_CLASS(variable, name, parent, ...) \
+    StdClass variable(".?AV" name "@std@@", parent, reinterpret_cast<void*>(copyStd<variable>) __VA_OPT__(, sizeof(__VA_ARGS__)))
+SOTR_CLASS(exceptionClass, "exception", nullptr);
+SOTR_CLASS(badException, "bad_exception", &exceptionClass);
+SOTR_CLASS(badCast, "bad_cast", &exceptionClass);
+SOTR_CLASS(badAlloc, "bad_alloc", &exceptionClass);
+SOTR_CLASS(badFunctionCall, "bad_function_call", &exceptionClass);
+SOTR_CLASS(logicError, "logic_error", &exceptionClass);
+SOTR_CLASS(lengthError, "length_error", &logicError);
+SOTR_CLASS(outOfRange, "out_of_range", &logicError);
+SOTR_CLASS(invalidArgument, "invalid_argument", &logicError);
+SOTR_CLASS(futureError, "future_error", &logicError, StdError);
+SOTR_CLASS(runtimeError, "runtime_error", &exceptionClass);
+SOTR_CLASS(regexError, "regex_error", &runtimeError, StdError);
+SOTR_CLASS(systemErrorBase, "_System_error", &runtimeError, StdError);
+SOTR_CLASS(systemError, "system_error", &systemErrorBase, StdError);
+SOTR_CLASS(iosFailure, "failure@ios_base", &systemError, StdError);
+#undef SOTR_CLASS
+namespace {
 
 void storeOrBad(ExceptionPointers* to, const Record& record) {
     *to = {};
@@ -1112,12 +1148,8 @@ void sotrRaiseException(Context* context) {
     raise(*context, record);
 }
 void sotrThrow(Context* context) {
-    if (context->reg[RDX]) throwCxx(context, at(nullptr, context->reg[RCX]), at(nullptr, context->reg[RDX]));
-    const Exception* current = currentException(); // throw;
-    if (!current) escape("throw; without an exception");
-    Record record = *current->record;
-    record.address = context->rip;
-    raise(*context, record);
+    if (!context->reg[RDX]) throwAgain(context);
+    throwCxx(context, at(nullptr, context->reg[RCX]), at(nullptr, context->reg[RDX]));
 }
 void sotrUnwind(Context* context) { // RtlUnwindEx(frame, target, record, result, context, history)
     Record none{0xC0000027, 0, nullptr, context->rip, 0, {}}; // STATUS_UNWIND
@@ -1125,17 +1157,9 @@ void sotrUnwind(Context* context) { // RtlUnwindEx(frame, target, record, result
     unwind(*context, context->reg[RCX], context->reg[RDX], record ? *record : none, context->reg[R9]);
 }
 void sotrRethrowPointer(Context* context) {
-    const auto* stored = at<const ExceptionPointers>(nullptr, context->reg[RCX])->stored;
-    if (!stored) throwStd(context, badException, "bad exception");
-    Record record = stored->record;
-    record.address = context->rip;
-    if (record.cxx()) { // Each rethrow has its own object, which may outlive the pointer.
-        void* copy = alloca(wholeType(record)->size + 16);
-        copy = at(nullptr, (bits(copy) + 15) & ~15ull);
-        if (!copyWhole(record, copy)) throwStd(context, badException, "bad exception");
-        record.parameter[1] = bits(copy);
-    }
-    raise(*context, record);
+    ExceptionPointers copy;
+    pointerCopy(&copy, at<const ExceptionPointers>(nullptr, context->reg[RCX]));
+    rethrow(context, copy);
 }
 void sotrBadCast(Context* context) {
     throwStd(context, badCast, "Bad dynamic_cast!");
@@ -1166,6 +1190,7 @@ sotr_dynamic_cast:
 
 StdClass::StdClass(const char* name, const StdClass* parent, void* copy, uint32_t size) : parent(parent) {
     auto offset = [](const void* p) { return uint32_t(bits(p) - bits(__ehdr_start)); };
+    static_assert(sizeof(StdError) == 40);
     std::strncpy(type.name, name, sizeof(type.name) - 1);
     catchable = {0, offset(&type), 0, -1, 0, size, offset(copy)};
     for (const StdClass* c = this; c; c = c->parent) {
@@ -1180,8 +1205,8 @@ StdClass::StdClass(const char* name, const StdClass* parent, void* copy, uint32_
     table[2] = reinterpret_cast<void*>(stdWhat);
     thrown = {0, offset(reinterpret_cast<void*>(stdDestroy)), 0, offset(&catchables)};
 }
-void copyText(const StdException* from, StdException* to) {
-    exceptionCopy(reinterpret_cast<const ExceptionText*>(&from->text), reinterpret_cast<ExceptionText*>(&to->text));
+void copyText(const StdException& from, StdException& to) {
+    exceptionCopy(reinterpret_cast<const ExceptionText*>(&from.text), reinterpret_cast<ExceptionText*>(&to.text));
 }
 
 void throwCxx(const Context* caller, void* object, const void* throwInfo) {
@@ -1190,9 +1215,40 @@ void throwCxx(const Context* caller, void* object, const void* throwInfo) {
     raise(*caller, record);
     __builtin_unreachable(); // Not continuable.
 }
-void throwStd(const Context* caller, const StdClass& type, const char* text) {
-    StdException object{type.vtable(), text, false};
+void throwStd(const Context* caller, const StdClass& type, const char* text, int32_t value, const void* category) {
+    text = text ? strdup(text) : nullptr;
+    StdError object{{type.vtable(), text, text != nullptr}, value, category};
     throwCxx(caller, &object, &type.thrown);
+}
+void throwAgain(const Context* caller) {
+    const Exception* current = currentException();
+    if (!current) escape("throw; without an exception");
+    Record record = *current->record;
+    record.flags |= noncontinuable;
+    record.address = caller->rip;
+    raise(*caller, record);
+    __builtin_unreachable();
+}
+void rethrow(const Context* caller, ExceptionPointers& taken) {
+    if (!taken.stored) throwStd(caller, badException, "bad exception");
+    Record record = taken.stored->record;
+    record.flags |= noncontinuable;
+    record.address = caller->rip;
+    bool whole = true;
+    if (record.cxx()) { // Each rethrow has its own object, which may outlive the pointer.
+        void* copy = alloca(wholeType(record)->size + 16);
+        copy = at(nullptr, (bits(copy) + 15) & ~15ull);
+        whole = copyWhole(record, copy);
+        record.parameter[1] = bits(copy);
+    }
+    forget(taken);
+    if (!whole) throwStd(caller, badException, "bad exception");
+    raise(*caller, record);
+    __builtin_unreachable();
+}
+void forget(ExceptionPointers& pointer) {
+    pointerDestroy(&pointer);
+    pointer = {};
 }
 bool uncaughtException() {
     for (const Exception* e = thread.exceptions; e; e = e->previous)
@@ -1200,11 +1256,10 @@ bool uncaughtException() {
     return false;
 }
 
-bool guarded(void (*body)(void*), void* context) {
-    FloatState floats;
-    enterThread();
+static bool runGuarded(void (*body)(void*), void* context, ExceptionPointers* keep) {
     Guard guard;
     guard.previous = thread.guard;
+    guard.keep = keep;
     if (_setjmp(guard.jump)) {
         thread.guard = guard.previous;
         return false;
@@ -1214,9 +1269,19 @@ bool guarded(void (*body)(void*), void* context) {
     thread.guard = guard.previous;
     return true;
 }
+bool guarded(void (*body)(void*), void* context) {
+    FloatState floats;
+    enterThread();
+    return runGuarded(body, context, nullptr);
+}
+bool attempt(void (*body)(void*), void* context, ExceptionPointers& caught) {
+    return runGuarded(body, context, &caught);
+}
 void escape(const char* reason) {
     std::fprintf(stderr, "[SOTR] XeSS: %s\n", reason);
-    leave();
+    Guard* guard = thread.guard;
+    while (guard && guard->keep) guard = guard->previous;
+    leave(guard);
 }
 
 std::span<const Export> exceptionExports() {
