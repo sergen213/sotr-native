@@ -48,20 +48,24 @@ void letSimulationRead() {
     lockEvents(events, -1);
 }
 
-// The game's main loop runs on a thread of its own: input, simulation, a wait for the render thread to finish the
-// frame before, then the draw lists. Each of these methods is called from one place there, once a frame, and this is
-// where the method tables hold them. The pump above does not fit: it runs 100 times a second on another thread,
+// The game's main loop runs on a thread of its own: input, simulation, a wait until the render thread takes the frame
+// before, then the draw lists. Each of these methods is called from one place, once a frame, and this is where the
+// method tables hold them. Two get the game's number of the frame. The pump above does not fit: it runs 100 times a second on another thread,
 // and the main loop does not wait for it.
-using Method = void (*)(void*);
+using Method = void (*)(void*, uint32_t);
 struct Hook {
     std::atomic<Method>& slot;
     Method original, ours;
 };
-void beginFrame(void*);
-void endSimulation(void*);
+void beginFrame(void*, uint32_t);
+void endSimulation(void*, uint32_t);
+void drawFrame(void*, uint32_t);
+void renderFrame(void*, uint32_t);
 const Hook hooks[]{
     {*reinterpret_cast<std::atomic<Method>*>(0x39ed9c0), reinterpret_cast<Method>(0x11970e0), beginFrame}, // Before input.
     {*reinterpret_cast<std::atomic<Method>*>(0x3a77eb0), reinterpret_cast<Method>(0x1807770), endSimulation}, // Before the wait.
+    {*reinterpret_cast<std::atomic<Method>*>(0x3a77ea8), reinterpret_cast<Method>(0x18065d0), drawFrame}, // After it.
+    {*reinterpret_cast<std::atomic<Method>*>(0x3a77eb8), reinterpret_cast<Method>(0x1806660), renderFrame}, // On the render thread.
 };
 
 struct Driver {
@@ -190,18 +194,28 @@ void markSimulationEnd() {
     withXell([](FramePairs&) { return std::exchange(simulating, 0); }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::SimulationEnd); });
 }
 
-void beginFrame(void* self) {
+void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
     withXell([](FramePairs& p) { return simulating = p.simulate(); }, [](Xell& x, uint32_t frame) {
         x.sleep(frame);
         x.mark(frame, Xell::Marker::SimulationStart);
     });
-    hooks[0].original(self);
+    hooks[0].original(self, unused);
 }
 
-void endSimulation(void* self) {
+void endSimulation(void* self, uint32_t unused) {
     markSimulationEnd();
-    hooks[1].original(self);
+    hooks[1].original(self, unused);
+}
+
+void drawFrame(void* self, uint32_t frame) {
+    if (std::lock_guard guard(lock); true) pairs.draw(frame);
+    hooks[2].original(self, frame);
+}
+
+void renderFrame(void* self, uint32_t frame) {
+    if (std::lock_guard guard(lock); true) pairs.render(frame - 1); // The game has counted on since it was drawn.
+    hooks[3].original(self, frame);
 }
 
 bool patchLoop(bool install) {
