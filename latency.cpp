@@ -105,7 +105,7 @@ void pump() {
         else if (site != counts.site) counts.other = site;
     }
     std::unique_lock guard(lock);
-    if (!driver.update || !selected(AntiLag) || pumping || queued == ready.size()) {
+    if (!driver.update || lowLatency() != AntiLag || pumping || queued == ready.size()) {
         if (trace) {
             counts.full += queued == ready.size();
             counts.busy += pumping;
@@ -201,7 +201,7 @@ void markPresentation() {
     }
     std::unique_lock guard(lock);
     if (!driver.update) return;
-    if (!selected(AntiLag)) {
+    if (lowLatency() != AntiLag) {
         if (issuing || markers.on()) stop(guard, false);
         return;
     }

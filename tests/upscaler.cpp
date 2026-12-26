@@ -2,17 +2,23 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
 using namespace sotr;
+constexpr Abilities everything{.fsr = true, .fsr4 = true, .xess = true, .generation = true, .xessGeneration = true, .antiLag = true,
+                               .xell = false, .shadows = true, .light = true, .cortao = true};
+constexpr Abilities plain{.fsr = true, .generation = true, .antiLag = true, .shadows = true, .cortao = true};
+
+std::filesystem::path file() { return std::filesystem::path(std::getenv("XDG_CONFIG_HOME")) / "sotr-native.conf"; }
 
 // Each child reads the same config afresh, like a new game session.
-bool session(const char* name, bool (*check)()) {
+bool session(const char* name, Abilities abilities, bool (*check)()) {
     pid_t pid = fork();
     if (pid == 0) {
-        configureGraphics(true, true, true, true, true, true, true);
+        configureGraphics(abilities);
         _exit(check() ? 0 : 1);
     }
     int status;
@@ -20,60 +26,101 @@ bool session(const char* name, bool (*check)()) {
     std::fprintf(stderr, "Settings regression: %s\n", name);
     return false;
 }
-
-bool legacy(unsigned fsr) {
-    auto path = std::filesystem::path(std::getenv("XDG_CONFIG_HOME")) / "sotr-native.conf";
-    auto* file = std::fopen(path.c_str(), "w");
-    if (!file) return false;
-    int written = std::fprintf(file, "fsr=%u\ngeneration=%u\nshadows=0\n", fsr, fsr);
-    return std::fclose(file) == 0 && written > 0;
+bool write(const char* text) {
+    auto* out = std::fopen(file().c_str(), "w");
+    return out && std::fputs(text, out) >= 0 && std::fclose(out) == 0;
 }
 
 bool regression() {
-    return session("default", [] { return upscaler() == 1 && !selected(Generation); }) &&
-         legacy(0) && session("legacy off", [] {
-             configureGraphics(true, true, true, true, true, false, false);
-             select(Upscaling, 2, savedScale());
+    return session("default", everything, [] { return upscaler() == Fsr3 && !selected(Generation) && !lowLatency(); }) &&
+        // A file of version 0.4.0 keeps every choice and is written back with the new names.
+        write("fsr=2\ngeneration=1\nshadows=1\nquality=346\nrestore=1000\nshadow_quality=3\nanti_lag=1\ncortao=1\n"
+              "adaptive_rays=1\ndiagnostics=0\nglobal_illumination=3\nreflections=1\n") &&
+        session("options of 0.4.0", everything, [] {
+            if (upscaler() != Fsr4Int8 || generator() != FsrGenerator || lowLatency() != AntiLag || shadowQuality() != 3 ||
+                lightQuality() != 3 || !selected(Reflections) || !selected(Cortao) || savedScale().quality != 346) return false;
+            select(Diagnostics, 1, savedScale());
+            return selected(Diagnostics);
+        }) &&
+        session("options of 0.4.0 saved again", everything, [] {
+            char text[512]{};
+            auto* in = std::fopen(file().c_str(), "r");
+            const auto size = in ? std::fread(text, 1, sizeof(text) - 1, in) : 0;
+            if (in) std::fclose(in);
+            const std::string all(text, size);
+            return all.find("upscaler=2\nframe_generation=1\nlow_latency=1\n") != all.npos && all.find("fsr=") == all.npos &&
+                   upscaler() == Fsr4Int8 && generator() == FsrGenerator && lowLatency() == AntiLag && selected(Diagnostics);
+        }) &&
+        write("fsr=0\ngeneration=0\nshadows=0\n") && session("off", plain, [] {
+             select(Upscaling, Fsr4Int8, savedScale());
              return !upscaler() && !selected(Upscaling) && !shadowQuality();
         }) &&
-        legacy(1) && session("legacy on to INT8", [] {
-            if (upscaler() != 1 || !selected(Generation) || shadowQuality()) return false;
-            select(Upscaling, 2, {517, 810});
-            return upscaler() == 2 && selected(Upscaling) && selected(Generation);
+        write("fsr=1\ngeneration=1\nshadows=0\n") && session("FSR 3 to INT8", everything, [] {
+            if (upscaler() != Fsr3 || !selected(Generation) || shadowQuality()) return false;
+            select(Upscaling, Fsr4Int8, {517, 810});
+            return upscaler() == Fsr4Int8 && selected(Generation);
         }) &&
-        session("unsupported device", [] {
-            configureGraphics(true, true, true, true, true, false, false);
-            if (fsr4Supported() || upscaler() != 1 || !selected(Generation) ||
+        session("unsupported device", plain, [] {
+            if (offered(Upscaling, Fsr4Int8) || upscaler() != Fsr3 || !selected(Generation) ||
                 savedScale().quality != 517 || savedScale().restore != 810) return false;
             selectScale({346, 810});
-            select(Generation, 0, savedScale());
+            select(Generation, NoGenerator, savedScale());
             select(SunShadows, 3, savedScale());
-            select(AntiLag, 1, savedScale());
+            select(Latency, AntiLag, savedScale());
             select(Cortao, 1, savedScale());
-            return upscaler() == 1 && !selected(Generation);
+            return upscaler() == Fsr3 && !selected(Generation);
         }) &&
-        session("runtime fallback survives reconfiguration", [] {
-            if (upscaler() != 2 || selected(Generation) || shadowQuality() != 3 || !selected(AntiLag) ||
+        session("runtime fallback survives reconfiguration", everything, [] {
+            if (upscaler() != Fsr4Int8 || selected(Generation) || shadowQuality() != 3 || lowLatency() != AntiLag ||
                 !selected(Cortao) || savedScale().quality != 346 || savedScale().restore != 810) return false;
-            disableFsr4();
-            configureGraphics(true, true, true, true, true, true, false);
-            select(Generation, 1, savedScale());
-            return !fsr4Supported() && upscaler() == 1 && selected(Generation);
+            withdraw(Upscaling, Fsr4Int8);
+            configureGraphics(everything);
+            select(Generation, FsrGenerator, savedScale());
+            return !offered(Upscaling, Fsr4Int8) && !offered(Upscaling, Fsr4Lite) && offered(Upscaling, XessUpscaler) &&
+                   upscaler() == Fsr3 && selected(Generation);
         }) &&
-        session("restored INT8 and FG", [] {
-            if (upscaler() != 2 || !selected(Generation)) return false;
-            select(Upscaling, 3, savedScale());
-            return upscaler() == 3 && selected(Generation);
+        session("restored INT8 and FG", everything, [] {
+            if (upscaler() != Fsr4Int8 || !selected(Generation)) return false;
+            select(Upscaling, Fsr4Lite, savedScale());
+            return upscaler() == Fsr4Lite && selected(Generation);
         }) &&
-        session("unsupported Lite", [] {
-            configureGraphics(true, true, true, true, true, false, false);
-            return upscaler() == 1 && selected(Generation);
+        // XeSS frame generation brings XeLL and gives the player's own choice back afterwards.
+        session("XeSS", everything, [] {
+            if (offered(Latency, XeLL)) return false;
+            select(Upscaling, XessUpscaler, {444, 810});
+            select(Generation, XessGenerator, savedScale());
+            if (upscaler() != XessUpscaler || generator() != XessGenerator || lowLatency() != XeLL) return false;
+            select(Generation, FsrGenerator, savedScale());
+            if (generator() != FsrGenerator || lowLatency() != AntiLag) return false;
+            select(Generation, XessGenerator, savedScale());
+            return lowLatency() == XeLL;
         }) &&
-        session("restored Lite and FG", [] {
-            if (upscaler() != 3 || !selected(Generation) || shadowQuality() != 3) return false;
-            select(Upscaling, 1, savedScale());
-            if (upscaler() != 1 || !selected(Generation)) return false;
-            select(Upscaling, 0, savedScale());
+        session("XeSS without its files", plain, [] {
+            if (upscaler() != Fsr3 || generator() != FsrGenerator || lowLatency() != AntiLag) return false;
+            select(Upscaling, XessUpscaler, savedScale());
+            select(Generation, XessGenerator, savedScale());
+            return upscaler() == Fsr3 && generator() == FsrGenerator;
+        }) &&
+        session("XeSS frame generation fails", everything, [] {
+            if (upscaler() != XessUpscaler || generator() != XessGenerator || savedScale().quality != 444) return false;
+            withdraw(Generation, XessGenerator);
+            return generator() == FsrGenerator && lowLatency() == AntiLag && upscaler() == XessUpscaler;
+        }) &&
+        session("frame generation turns on its own upscaler", everything, [] {
+            select(Upscaling, NoUpscaler, savedScale());
+            if (selected(Generation) || upscaler()) return false;
+            select(Generation, XessGenerator, savedScale());
+            if (upscaler() != XessUpscaler || generator() != XessGenerator) return false;
+            select(Upscaling, NoUpscaler, savedScale());
+            select(Generation, FsrGenerator, savedScale());
+            return upscaler() == Fsr3 && generator() == FsrGenerator;
+        }) &&
+        session("an Intel card", {.fsr = true, .xess = true, .generation = true, .xell = true}, [] {
+            return offered(Latency, XeLL) && !offered(Latency, AntiLag) && lowLatency() == XeLL;
+        }) &&
+        session("light and shadows", everything, [] {
+            if (upscaler() != Fsr3 || !selected(Generation) || shadowQuality() != 3) return false;
+            select(Upscaling, NoUpscaler, savedScale());
             if (upscaler() || selected(Generation)) return false;
             if (selected(AdaptiveRays) || selected(Diagnostics) || lightQuality() || selected(Reflections)) return false;
             select(IndirectLight, 3, savedScale());
@@ -82,18 +129,20 @@ bool regression() {
             if (lightQuality() != 3 || shadowQuality() != 3) return false;
             select(AdaptiveRays, 1, savedScale());
             select(Diagnostics, 1, savedScale());
-            select(Generation, 1, savedScale());
-            return upscaler() == 1 && selected(Generation) && shadowQuality() == 3 && selected(Cortao);
+            select(Generation, FsrGenerator, savedScale());
+            return upscaler() == Fsr3 && selected(Generation) && shadowQuality() == 3 && selected(Cortao);
         }) &&
-        session("unsupported ray tracing", [] {
-            configureGraphics(true, true, false, true, true, true, false);
+        session("unsupported ray tracing", {.fsr = true, .fsr4 = true, .generation = true, .antiLag = true, .cortao = true}, [] {
             return !shadowQuality() && !selected(AdaptiveRays) && !lightQuality() && !selected(Reflections) && selected(Diagnostics);
         }) &&
-        session("restored performance options", [] {
-            if (!selected(AdaptiveRays) || !selected(Diagnostics) || !selected(AntiLag) || upscaler() != 1 ||
-                savedScale().quality != 346 || savedScale().restore != 810 || lightQuality() != 3 || !selected(Reflections)) return false;
+        session("restored performance options", everything, [] {
+            if (!selected(AdaptiveRays) || !selected(Diagnostics) || lowLatency() != AntiLag || upscaler() != Fsr3 ||
+                savedScale().quality != 444 || savedScale().restore != 810 || lightQuality() != 3 || !selected(Reflections)) return false;
             select(IndirectLight, 0, savedScale());
             return !selected(IndirectLight) && selected(Reflections);
+        }) &&
+        write("upscaler=9\nframe_generation=1\nlow_latency=7\n") && session("nonsense", everything, [] {
+            return upscaler() == Fsr3 && !generator() && !lowLatency();
         });
 }
 } // namespace

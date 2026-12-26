@@ -36,9 +36,12 @@ struct TemporalFrame {
     unsigned upscaler; // As upscaler(), never Off.
 };
 struct Output {
-    Image upscaled, generated;
+    Image upscaled;
+    bool generating; // generate() can make an image between this frame and the last one.
 };
 Output temporal(const Device&, VkCommandBuffer, const TemporalFrame&);
+Image generate(VkCommandBuffer); // For the frame upscaled last. No view when there is nothing to show yet.
+void destroyGeneration(); // The GPU no longer uses it. Made again when a frame asks for it.
 void destroyTemporal();
 
 constexpr uint32_t shadowCascades = 4;
@@ -79,10 +82,19 @@ constexpr bool canCopyGeneratedFrame(const VkSwapchainCreateInfoKHR& swap) {
     return (swap.imageFormat == VK_FORMAT_B8G8R8A8_UNORM || swap.imageFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
            (swap.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 }
-bool captureHud(const Device&, VkCommandBuffer, const Image& hud, const Image& lut, const Image& sceneOverlay,
-                VkBuffer finalConstants, VkDeviceSize finalOffset, const Output&, VkFormat swapFormat);
+// What the game puts over the graded scene. Borrowed until the scene's fence.
+struct Interface {
+    Image hud, lut, overlay; // The overlay goes below the grading, if there is one.
+    VkBuffer constants;
+    VkDeviceSize offset;
+};
+// Record frame generation for a frame of gameFrames whose interface the game has just drawn into `composite`.
+void recordGeneration(const Device&, uint32_t family, uint64_t frame, VkCommandBuffer composite, const Interface&,
+                      VkExtent2D size, VkFormat swapFormat);
+enum class Generating { Off, Paused, On };
+// Shows `frame` of gameFrames, or none, with the generated image in front if there is one.
 VkResult present(const Device&, VkQueue, uint32_t family, const VkPresentInfoKHR&, const VkSwapchainCreateInfoKHR&,
-                 const Output&, uint32_t surfaceMinImages, bool fgRequested);
+                 uint64_t frame, uint32_t surfaceMinImages, Generating);
 PFN_vkVoidFunction presentationProc(const char*);
 VkResult finishFrame(VkQueue); // Before endFrame().
 VkResult drainPresentation();

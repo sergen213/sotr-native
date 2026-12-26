@@ -3,6 +3,7 @@
 #include "cortao.hpp"
 #include "disk.hpp"
 #include "engine.hpp"
+#include "frames.hpp"
 #include "light.hpp"
 #include "menu.hpp"
 #include "probe_light.hpp"
@@ -155,11 +156,14 @@ VkSwapchainKHR swapchain;
 bool effectsKept{};
 uint64_t resetAt{};
 uint64_t temporalResetAt{}; // The same for the upscaler alone, after another version or render size.
+uint64_t generationResetAt{}; // The same for frame generation alone, after it was switched off or to another one.
 VkSwapchainCreateInfoKHR surface{};
 uint32_t surfaceMinImages{}, pushLimit{};
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
 std::atomic<bool> rt{}, fg{}, tracedLight{};
 std::atomic<unsigned> fsr{};
+Generating generation{};
+unsigned madeGenerator{}; // What frame generation was made for.
 // The game records into independent command buffers on worker threads. Only
 // identified passes enter the effects lock, never ordinary draws.
 thread_local std::unordered_map<VkCommandBuffer,Command> commands;
@@ -170,24 +174,39 @@ Command& commandFor(VkCommandBuffer cb) {
     return *lastCommand.cmd;
 }
 std::mutex effects;
-std::condition_variable outputConsumed;
+std::condition_variable framePresented;
 std::thread::id presenter;
-uint64_t serial{1}, scaled{}, composed{};
+uint32_t presentFamily{};
+uint64_t serial{}, scaled{}; // Upscaled frames. A gap in serial starts a new history.
 VkExtent2D inputSize{};
 unsigned inputUpscaler{};
-Output output{};
-bool ready{}, displayed{};
+// What the passes of one frame leave for its later passes and its present, by its number in
+// gameFrames. The present comes last and from another thread, often while the next frame is
+// recorded already: with one place for all, that frame lost its upscaler and generated image.
+// UnregisterResourcesVK retires D's views when recording D+3. FSR 4 + FG
+// imports two views per dispatch into seven slots; keep the same three frames.
+struct Recorded {
+    Output output{};
+    bool ready{}, displayed{}; // Upscaled, and copied into the game's picture.
+    uint64_t done{}; // As waitFrame(): the GPU has finished with this slot.
+};
+std::array<Recorded,FrameQueue::size> recorded{};
+uint64_t newest{}; // The frame whose passes are being recorded, zero without the upscaler.
 // The upscaler replaces the game's TAA and its resolve once an earlier frame proved that
 // the upscaled image reaches the screen. replaced holds for one frame, from TAA to TAA.
 std::atomic<bool> proven{}, replaced{};
-// UnregisterResourcesVK retires D's views when recording D+3. FSR 4 + FG
-// imports two views per dispatch into seven slots; keep the same three frames.
-// Advance only after a real SDK dispatch, not on skipped/menu presents.
-std::array<uint64_t,3> retirements{};
-unsigned slot{};
 void updateOptions() {
+    const unsigned wanted=generator();
+    if(wanted!=madeGenerator){
+        if(madeGenerator)generationResetAt=frameValue();
+        madeGenerator=wanted;
+    }
+    // The game may composite front-end UI after the HUD draw we intercept.
+    // Never interpolate a menu, loading screen, or the transition into one.
+    generation=!wanted?Generating::Off:inGameplay() && !resetAt && !generationResetAt?Generating::On:Generating::Paused;
+    fg=generation==Generating::On;
     if(resetAt){
-        rt=fg=tracedLight=false;
+        rt=tracedLight=false;
         fsr=0;
         return;
     }
@@ -196,9 +215,6 @@ void updateOptions() {
     tracedLight=selected(IndirectLight) || selected(Reflections);
     if(tracedLight && gpu.device)prepareLight(gpu);
     fsr=upscaler();
-    // The game may composite front-end UI after the HUD draw we intercept.
-    // Never interpolate a menu, loading screen, or the transition into one.
-    fg=selected(Generation) && inGameplay();
 }
 
 bool same(VkExtent2D a,VkExtent2D b) { return a.width==b.width && a.height==b.height; }
@@ -247,11 +263,11 @@ bool getCamera(const VkDescriptorBufferInfo& info,VkExtent2D size,Camera& camera
 void resetTemporal() {
     drainPresentation();
     vkDeviceWaitIdle(gpu.device);
-    retirements={};
-    slot=0;
+    generationResetAt=0;
+    gameFrames.forget();
     destroyPresentation();
     destroyTemporal();
-    output={}; inputSize={}; ready=displayed=false; proven=false;
+    recorded={}; newest=0; inputSize={}; proven=false;
 }
 void resetEffects() {
     if(!swapchain && !effectsKept) return;
@@ -307,22 +323,20 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
         }
     }
     std::unique_lock guard(effects);
-    // Feral can record the next TAA before its queue worker consumes the
-    // previous scaled frame. Don't drop that TAA and reset the following pair.
-    if(output.upscaled.image && displayed && fg && presenter!=std::thread::id{} &&
-       presenter!=std::this_thread::get_id()){
-        const auto previous=serial;
-        const auto chain=swapchain;
-        // Release effects while waiting. A duplicate pass or a submit that
-        // depends on this recorder must still fall back to the game's own TAA.
-        if(!outputConsumed.wait_for(guard,std::chrono::milliseconds(20),[&]{return serial!=previous;}) ||
-           swapchain!=chain)return false;
+    newest=0;
+    // Feral records ahead of its presents. Without a free slot wait for one, but release effects
+    // meanwhile. If that present depends on this recorder, or the frames never got that far, use the game's own TAA.
+    if(gameFrames.full() && (presenter==std::this_thread::get_id() ||
+       !framePresented.wait_for(guard,std::chrono::milliseconds(100),[]{return !gameFrames.full();}))){
+        for(auto& frame:recorded)frame.done=frameValue();
+        gameFrames.forget();
+        return false;
     }
     const unsigned mode=fsr.load();
     f.outputSize=surface.imageExtent;
-    if(!mode || !swapchain || output.upscaled.image || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return false;
-    if(waitFrame(retirements[slot])!=VK_SUCCESS)return false;
-    if(temporalResetAt)return false;
+    if(!mode || !swapchain || temporalResetAt || f.color.size.width>f.outputSize.width || f.color.size.height>f.outputSize.height)return false;
+    auto& slot=recorded[gameFrames.next()%recorded.size()];
+    if(waitFrame(slot.done)!=VK_SUCCESS)return false;
     f.upscaler=mode;
     // Caster draws for this frame may already be recorded against the live scene.
     if(!same(inputSize,f.color.size) || inputUpscaler!=mode){
@@ -335,12 +349,13 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     }
     inputSize=f.color.size;
     inputUpscaler=mode;
-    f.serial=serial; f.generate=fg;
-    output=temporal(gpu,cb,f);
-    ready=output.upscaled.image!=VK_NULL_HANDLE;
-    displayed=false;
+    f.serial=++serial; f.generate=fg;
+    const auto output=temporal(gpu,cb,f);
+    const bool ready=output.upscaled.image!=VK_NULL_HANDLE;
+    slot={output,ready,false,frameValue()};
+    if(ready)newest=gameFrames.record(cb);
     restore(cb,cmd);
-    if(!scaled || serial%600==0) std::fprintf(stderr,"[SOTR] TAA %lu: %ux%u -> %ux%u jitter %.3f %.3f clip %.3f..%.1f fov %.3f reverse %d; FSR %d FG %d\n",serial,inputSize.width,inputSize.height,f.outputSize.width,f.outputSize.height,f.camera.jitterX,f.camera.jitterY,f.camera.nearPlane,f.camera.farPlane,f.camera.verticalFov,f.camera.reversed,ready,output.generated.image!=VK_NULL_HANDLE);
+    if(!scaled || serial%600==0) std::fprintf(stderr,"[SOTR] TAA %lu: %ux%u -> %ux%u jitter %.3f %.3f clip %.3f..%.1f fov %.3f reverse %d; FSR %d FG %d\n",serial,inputSize.width,inputSize.height,f.outputSize.width,f.outputSize.height,f.camera.jitterX,f.camera.jitterY,f.camera.nearPlane,f.camera.farPlane,f.camera.verticalFov,f.camera.reversed,ready,output.generating);
     return ready;
 }
 bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
@@ -360,7 +375,9 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
         }
     }
     std::lock_guard guard(effects);
-    if(!ready || !target.image || !same(target.size,output.upscaled.size))return false;
+    auto& frame=recorded[newest%recorded.size()];
+    const auto& output=frame.output;
+    if(!newest || !frame.ready || !target.image || !same(target.size,output.upscaled.size))return false;
     // Stand in for the game's own pass: its barriers wait for, and then read
     // from, a compute shader or a render target, never a copy.
     const Use owner=native?colorTarget:computeRead|computeWrite;
@@ -385,7 +402,7 @@ bool onScale(VkCommandBuffer cb,const Command& cmd,bool native=false) {
         imageBarrier(output.upscaled.image,before[1].newLayout,VK_IMAGE_LAYOUT_GENERAL,transferRead,computeRead|computeWrite)};
     barrier(cb,{},after);
     if(profileLevel())profileEffect(cb,"companion: upscaled output copy");
-    ready=false;displayed=true;proven=true;
+    frame.ready=false;frame.displayed=true;proven=true;
     if(++scaled==1 || scaled%600==0)std::fprintf(stderr,"[SOTR] FSR outputs %lu\n",scaled);
     return true;
 }
@@ -866,10 +883,10 @@ void cmdEndRenderPass(VkCommandBuffer cb){
     if(!fg)return;
     if(!cmd.hud.view || !cmd.lut.view || !cmd.constants.buffer)return;
     std::lock_guard guard(effects);
-    if(displayed && output.generated.image && captureHud(gpu,cb,cmd.hud,cmd.lut,cmd.sceneOverlay,
-                                                         cmd.constants.buffer,cmd.constants.offset,output,surface.imageFormat)){
-        if(++composed==1 || composed%600==0)std::fprintf(stderr,"[SOTR] HUD compositions %lu\n",composed);
-    }else output.generated={};
+    const auto& frame=recorded[newest%recorded.size()];
+    if(newest && frame.displayed && frame.output.generating)
+        recordGeneration(gpu,presentFamily,newest,cb,{cmd.hud,cmd.lut,cmd.sceneOverlay,cmd.constants.buffer,cmd.constants.offset},
+                         frame.output.upscaled.size,surface.imageFormat);
     cmd.hud={};
 }
 
@@ -1398,13 +1415,14 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
         // Full INT8 has a nondeterministic border prepass on odd output sizes.
         const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
-        configureGraphics(fsrAvailable,canGenerate,rtAvailable,latency,cortaoAvailable,fsr4Available && evenExtent,lightAvailable);
-        std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",fsr4Supported() ? "available" : "unsupported or disabled");
+        configureGraphics({.fsr=fsrAvailable,.fsr4=fsr4Available && evenExtent,.generation=canGenerate,.antiLag=latency,
+                           .shadows=rtAvailable,.light=lightAvailable,.cortao=cortaoAvailable});
+        std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",offered(Upscaling,Fsr4Int8) ? "available" : "unsupported or disabled");
         std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
                      antiLagAvailable ? "no matching input hook" : "unsupported or disabled");
         updateOptions();
-        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d FSR=%u FG=%d images=%u mode=%u\n",
-                     config.imageExtent.width,config.imageExtent.height,rt.load(),fsr.load(),selected(Generation),config.minImageCount,config.presentMode);
+        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d upscaler=%u FG=%u images=%u mode=%u\n",
+                     config.imageExtent.width,config.imageExtent.height,rt.load(),fsr.load(),generator(),config.minImageCount,config.presentMode);
     }
     return r;
 }
@@ -1431,16 +1449,20 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     if(lightAvailable)advanceWorld();
     updateOptions();
     presenter=std::this_thread::get_id();
-    auto result=present(gpu,q,family,*info,surface,displayed && fg?output:Output{},surfaceMinImages,fg);
-    ++serial; // A skipped TAA pass must invalidate history on the next dispatch.
+    presentFamily=family;
+    const auto shown=gameFrames.present();
+    auto& frame=recorded[shown%recorded.size()];
+    auto result=present(gpu,q,family,*info,surface,shown,surfaceMinImages,generation);
+    if(!shown)++serial; // A skipped TAA pass must invalidate history on the next dispatch.
     if(const auto status=finishFrame(q);status!=VK_SUCCESS){
         if(info->pResults)*info->pResults=status;
         result=status;
     }
-    const auto frame=endFrame();
-    if(output.upscaled.image && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)){
-        retirements[slot]=frame;
-        slot=(slot+1)%retirements.size();
+    const auto number=endFrame();
+    const bool generated=shown && frame.displayed && frame.output.generating;
+    if(shown){
+        frame.done=number;
+        if(newest==shown)newest=0;
     }
     if(resetAt && completed(resetAt)){
         resetEffects();
@@ -1450,10 +1472,13 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     }else if(temporalResetAt && completed(temporalResetAt)){
         resetTemporal();
         temporalResetAt=0;
+    }else if(generationResetAt && completed(generationResetAt)){
+        destroyGeneration();
+        generationResetAt=0;
+        std::fprintf(stderr,"[SOTR] Frame generation: memory released\n");
     }
-    profileFrame(gpu,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,displayed && output.generated.image});
-    output={};ready=displayed=false;
-    outputConsumed.notify_one();
+    profileFrame(gpu,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,generated});
+    framePresented.notify_one();
     return result;
 }
 void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){

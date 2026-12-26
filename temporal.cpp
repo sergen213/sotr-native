@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 namespace sotr {
 namespace {
@@ -71,30 +72,47 @@ struct Temporal {
     FfxResourceInternal flowVector{-1}, sceneChange{-1};
 
     Clock::time_point lastTime{};
-    uint64_t lastSerial{};
-    bool history{}, lastReversed{}, lastGenerated{}, failed{};
+    uint64_t lastSerial{}, generatedSerial{};
+    bool history{}, lastReversed{}, failed{};
+    FfxFsr3UpscalerDispatchDescription toGenerate{}; // What generate() needs of the frame that was upscaled last.
+    bool generating{};
 
     ~Temporal() {
-        if (sharedCreated) {
-            for (auto resource : {flowVector, sceneChange}) {
-                if (resource.internalIndex >= 0)
-                    generation.fpDestroyResource(&generation, resource, sharedContext);
-            }
-            generation.fpDestroyBackendContext(&generation, sharedContext);
-        }
-        if (interpolation) ffxFrameInterpolationContextDestroy(interpolation.get());
-        if (flow) ffxOpticalflowContextDestroy(flow.get());
+        destroyGeneration();
         if (scaler) ffxFsr3UpscalerContextDestroy(scaler.get());
         const VkDevice vk = device.device;
         vkDestroyDescriptorPool(vk, pool, nullptr);
         for (auto pipeline : pipelines) vkDestroyPipeline(vk, pipeline, nullptr);
         vkDestroyPipelineLayout(vk, pipelineLayout, nullptr);
         vkDestroyDescriptorSetLayout(vk, layout, nullptr);
-        for (auto* t : textures) {
-            vkDestroyImageView(vk, t->image.view, nullptr);
-            vkDestroyImage(vk, t->image.image, nullptr);
-            vkFreeMemory(vk, t->memory, nullptr);
+        for (auto* t : textures) destroyTexture(*t);
+    }
+
+    void destroyTexture(Texture& t) {
+        vkDestroyImageView(device.device, t.image.view, nullptr);
+        vkDestroyImage(device.device, t.image.image, nullptr);
+        vkFreeMemory(device.device, t.memory, nullptr);
+        t = {};
+    }
+    // The GPU has finished with it. The upscaler goes on.
+    void destroyGeneration() {
+        if (std::exchange(sharedCreated, false)) {
+            for (auto* resource : {&flowVector, &sceneChange}) {
+                if (resource->internalIndex >= 0) generation.fpDestroyResource(&generation, *resource, sharedContext);
+                resource->internalIndex = -1;
+            }
+            generation.fpDestroyBackendContext(&generation, sharedContext);
         }
+        if (interpolation) ffxFrameInterpolationContextDestroy(interpolation.get());
+        if (flow) ffxOpticalflowContextDestroy(flow.get());
+        interpolation.reset();
+        flow.reset();
+        generationScratch.reset();
+        generating = false;
+        destroyTexture(generated);
+        // Only FSR 3 also upscales with these.
+        if (!scaler)
+            for (auto* t : {&dilatedDepth, &dilatedMotion, &previousDepth}) destroyTexture(*t);
     }
 
     void createTexture(Texture& t, VkExtent2D size, VkFormat format, VkImageUsageFlags transfer, bool view) {
@@ -202,7 +220,7 @@ struct Temporal {
 
     void createUpscaler(VkExtent2D render, VkExtent2D display, unsigned upscaler) {
         mode = upscaler;
-        const bool useFsr4 = mode >= 2;
+        const bool useFsr4 = mode == Fsr4Int8 || mode == Fsr4Lite;
         createPrepareDescriptors();
         createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, 0, true);
         createTexture(depth, render, VK_FORMAT_R32_SFLOAT, 0, true);
@@ -210,7 +228,7 @@ struct Temporal {
         const auto outputFormat = same(render, display) ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
         createTexture(upscaled, display, outputFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, useFsr4);
         if (useFsr4) {
-            check(fsr4.create(device, render, display, mode == 3), "create FSR 4.1.2 upscaler");
+            check(fsr4.create(device, render, display, mode == Fsr4Lite), "create FSR 4.1.2 upscaler");
             return;
         }
         createIntermediates(render);
@@ -389,6 +407,20 @@ struct Temporal {
         check(ffxFrameInterpolationDispatch(interpolation.get(), &fi), "dispatch frame interpolation");
     }
 
+    // Behind the scene, in a command buffer of its own. No image after a restart of the history.
+    Image generateFrame(VkCommandBuffer cmd) {
+        if (!std::exchange(generating, false)) return {};
+        const auto inputs = memoryBarrier(effectWrite, effectUse);
+        barrier(cmd, {&inputs, 1}, {});
+        toGenerate.commandList = ffxGetCommandListVK(cmd);
+        // After a menu both histories need one frame before there is anything between two.
+        const bool reset = toGenerate.reset || generatedSerial + 1 != lastSerial;
+        interpolate(toGenerate, lastSerial, reset);
+        if (profileLevel()) profileEffect(cmd, "companion: frame interpolation");
+        generatedSerial = lastSerial;
+        return reset ? Image{} : generated.image;
+    }
+
     Output dispatch(VkCommandBuffer cmd, const TemporalFrame& frame) {
         const auto render = frame.color.size;
         const auto display = frame.outputSize;
@@ -429,18 +461,15 @@ struct Temporal {
             if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
         }
         if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : "companion: FSR 3");
-        // Re-enabling FG after a menu must seed both histories without presenting that first midpoint.
-        const bool resetGeneration = reset || !lastGenerated;
-        if (frame.generate) interpolate(up, frame.serial, resetGeneration);
-        if (frame.generate && profileLevel()) profileEffect(cmd, "companion: frame interpolation");
+        generating = frame.generate;
+        if (generating) toGenerate = up;
 
-        // onScale and captureHud issue the transfer-read and compute-read barriers at first use.
+        // onScale and generateFrame issue the transfer-read and compute-read barriers at first use.
         history = true;
         lastTime = now;
         lastSerial = frame.serial;
         lastReversed = frame.camera.reversed;
-        lastGenerated = frame.generate;
-        return {upscaled.image, frame.generate && !resetGeneration ? generated.image : Image{}};
+        return {upscaled.image, generating};
     }
 };
 
@@ -475,14 +504,29 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
         return active->dispatch(cmd, frame);
     } catch (const Failure& e) {
         std::fprintf(stderr, "[sotr-native] %s failed (%d); %s\n", e.operation, e.code,
-                     frame.upscaler >= 2 ? "disabling FSR 4 for this session" : "disabling temporal processing until teardown");
+                     frame.upscaler == Fsr3 ? "disabling temporal processing until teardown" : "using FSR 3.1.4 for this session");
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[sotr-native] out of memory initializing FidelityFX\n");
     }
     // A failed SDK dispatch may already be recorded. Keep its resources alive until device idle.
     if (active) active->failed = true;
-    if (frame.upscaler >= 2) disableFsr4();
+    if (frame.upscaler != Fsr3) withdraw(Upscaling, frame.upscaler);
     return {};
+}
+
+Image generate(VkCommandBuffer cmd) {
+    if (!active || active->failed) return {};
+    try {
+        return active->generateFrame(cmd);
+    } catch (const Failure& e) {
+        std::fprintf(stderr, "[sotr-native] %s failed (%d); disabling temporal processing until teardown\n", e.operation, e.code);
+    }
+    active->failed = true;
+    return {};
+}
+
+void destroyGeneration() {
+    if (active) active->destroyGeneration();
 }
 
 void destroyTemporal() {

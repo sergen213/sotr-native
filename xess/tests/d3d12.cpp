@@ -14,7 +14,7 @@ int main(int argc, char** argv) {
     Headless game;
     if (argc < 2 || access(argv[1], R_OK) || !game.create()) return 77;
     std::string why;
-    auto dx = D3d12::create(game.gpu, argv[1], why);
+    auto dx = D3d12::create(game.gpu, argv[1], why, false); // This one clears a render target.
     if (!dx) return std::printf("skipped: %s\n", why.c_str()), 77;
     auto device = dx->device();
 
@@ -32,8 +32,8 @@ int main(int argc, char** argv) {
     constexpr VkExtent2D size{640, 360};
     D3d12::Picture there{}, back{};
     D3d12::Timeline asked{}, answered{};
-    assert(dx->share(there, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, size, false));
-    assert(dx->share(back, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, size, true));
+    assert(dx->share(there, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, size));
+    assert(dx->share(back, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
     assert(dx->share(asked) && dx->share(answered));
 
     const auto cb = game.commands();

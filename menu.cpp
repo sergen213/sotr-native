@@ -1,10 +1,13 @@
 #include "menu.hpp"
 #include "engine.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <link.h>
 #include <mutex>
 #include <new>
@@ -20,7 +23,7 @@ constexpr uintptr_t initSlot = graphicsTable + 0x130, changeSlot = graphicsTable
 constexpr uintptr_t nativeDisplayInit = 0x1226ba0, nativeGraphicsInit = 0x1226db0, nativeChange = 0x11e3600;
 constexpr uintptr_t nativeShow = 0x1241330, nativeDisplayChange = 0x11e7fc0;
 constexpr unsigned idLimit = 0x81; // Fixed-size native option arrays.
-constexpr unsigned qualityRow = 1, modifierId = 0x3b, casId = 0x7e;
+constexpr unsigned modifierId = 0x3b, casId = 0x7e;
 constexpr unsigned presetId = 0x44, shadowQualityId = 0x47, aoId = 0x49;
 // Native Graphics removes HBAO+ (2) at 0x11e2ecd. Index 2 is UI-only here.
 constexpr unsigned btao = 1, cortaoIndex = 2;
@@ -28,6 +31,7 @@ constexpr unsigned btao = 1, cortaoIndex = 2;
 // never overwriting a stock row: Graphics IDs on Display and the reverse.
 constexpr unsigned rowIds[] = {0x44, 0x45, 0x46, 0x47, 0x80, 0x36, 0x37, 0x7d, 0x7e};
 constexpr unsigned rowCount = sizeof(rowIds) / sizeof(*rowIds);
+constexpr unsigned upscalerRow = 0, qualityRow = 1, generationRow = 2, latencyRow = 3;
 constexpr unsigned displayCount = 4, shadowRow = displayCount;
 constexpr unsigned rowIndex(unsigned id) {
     for (unsigned i = 0; i < rowCount; ++i)
@@ -112,13 +116,30 @@ struct ChoiceList {
 };
 static_assert(sizeof(ChoiceList) == 16 && offsetof(ChoiceList, items) == 8);
 using SetChoices = void (*)(void*, const LiteralList*, bool, unsigned);
-constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite"};
-constexpr Literal qualityNames[] = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Custom"};
+// By the numbers in menu.hpp.
+constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite", "XeSS"};
+constexpr Literal generatorNames[] = {"Off", "FSR 3.1.4", "XeSS"};
+constexpr Literal latencyNames[] = {"Off", "AMD Anti-Lag 2", "Intel XeLL"};
 constexpr Literal gradeNames[] = {"Off", "Medium", "High", "Ultra"};
-// ResolutionModifier is an area fraction in thousandths, not a linear percentage.
-constexpr unsigned modifiers[] = {1000, 600, 450, 346, 250};
-constexpr unsigned presetCount = sizeof(modifiers) / sizeof(*modifiers);
-static_assert(sizeof(qualityNames) / sizeof(*qualityNames) == presetCount + 1);
+// ResolutionModifier is an area fraction in thousandths, not a linear percentage. AMD and Intel
+// give the same names to different fractions; zero: that vendor has no such mode.
+constexpr struct Preset { Literal name; unsigned fsr, xess; } presets[] = {
+    {"Native AA", 1000, 1000}, {"Ultra Quality Plus", 0, 592}, {"Ultra Quality", 600, 444}, {"Quality", 450, 346},
+    {"Balanced", 346, 250}, {"Performance", 250, 189}, {"Ultra Performance", 0, 111}};
+
+// What a Display row offers right now. It depends on the device and on the other rows.
+struct Choices {
+    static constexpr unsigned limit = 8;
+    unsigned count = 0;
+    unsigned values[limit] = {};
+    Literal names[limit] = {"", "", "", "", "", "", "", ""};
+    void add(unsigned value, const Literal& name) {
+        values[count] = value;
+        names[count++] = name;
+    }
+    unsigned index(unsigned value) const { return std::find(values, values + count, value) - values; }
+};
+static_assert(sizeof(presets) / sizeof(*presets) < Choices::limit);
 
 struct Option {
     Feature feature;
@@ -132,10 +153,10 @@ struct TabRows {
 struct MenuData {
     Choice toggle[2] = {{textKey("PCGraphicsSettings_Off"), 0}, {textKey("PCGraphicsSettings_On"), 1}};
     Option options[rowCount] = {
-        {Upscaling, "AMD FSR", "Requires TAA. Use FSR Quality below to choose the internal rendering resolution."},
-        {Upscaling, "FSR QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
-        {Generation, "FRAME GENERATION", "Generates an intermediate frame between rendered frames. Requires TAA and AMD FSR. Enabling this also turns on AMD FSR."},
-        {AntiLag, "AMD ANTI-LAG 2", "Reduces input latency by pacing the CPU before the game reads input. Works with Frame Generation."},
+        {Upscaling, "UPSCALER", "Renders fewer pixels and rebuilds the picture at full size. Requires TAA. FSR is made by AMD, XeSS by Intel."},
+        {Upscaling, "UPSCALER QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
+        {Generation, "FRAME GENERATION", "Shows a generated image between two rendered ones. Requires TAA and turns on an upscaler. XeSS also turns on Intel XeLL."},
+        {Latency, "LOW LATENCY", "Your input reaches the screen sooner: each frame starts as late as possible. XeSS Frame Generation needs Intel XeLL and selects it."},
         {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
         {IndirectLight, "RAY-TRACED GLOBAL ILLUMINATION", "Light bounces off nearby surfaces and takes on their color, and corners get darker. Higher quality traces more rays at a cost to frame rate."},
         {Reflections, "RAY-TRACED REFLECTIONS", "Smooth and wet surfaces also reflect what is not on the screen. Lowers the frame rate a little."},
@@ -147,7 +168,9 @@ struct MenuData {
     TabRows display, graphics;
     const Row* aoRow = nullptr;
     RenderScale scale;
-    unsigned custom = 0, upscalerCount = 0;
+    unsigned custom = 0;
+    // What the Display spinners hold. The renderer can withdraw a choice while they are on the screen.
+    struct { unsigned count, values[Choices::limit]; } shown[displayCount] = {};
 };
 // Native cells borrow row and hint pointers, even during shutdown after the layer unloads.
 // One process-lifetime block serves every visit; it contains no pointers into this module.
@@ -180,10 +203,21 @@ const DisplaySettings& displaySettings(void* app) {
     return *field<Get>(table, 0xe8)(app);
 }
 
-unsigned qualityIndex(unsigned modifier) {
-    for (unsigned i = 0; i < presetCount; ++i)
-        if (modifiers[i] == modifier) return i;
-    return presetCount;
+unsigned fraction(const Preset& preset) { return upscaler() == XessUpscaler ? preset.xess : preset.fsr; }
+const char* qualityName(unsigned modifier) {
+    for (const auto& preset : presets)
+        if (fraction(preset) == modifier) return preset.name.text;
+    return "Custom";
+}
+// After a change of the upscaler: the same size of the picture under the other vendor's name.
+unsigned closest(unsigned modifier) {
+    unsigned lowest = 1000;
+    for (const auto& preset : presets) {
+        const unsigned f = fraction(preset);
+        if (f && std::abs(int(f) - int(modifier)) * 50 <= int(modifier)) return f;
+        if (f) lowest = std::min(lowest, f);
+    }
+    return std::max(modifier, lowest);
 }
 
 void applyScale(bool enabled) {
@@ -196,11 +230,11 @@ void applyScale(bool enabled) {
         using Apply = void (*)(void*, const DisplaySettings*);
         field<Apply>(field<void*>(app, 0), 0xf0)(app, &updated);
     }
-    std::fprintf(stderr, "[SOTR] FSR quality: %s modifier=%u\n",
-                 enabled ? qualityNames[qualityIndex(target)].text : "Off", displaySettings(app).modifier);
+    std::fprintf(stderr, "[SOTR] Upscaler quality: %s modifier=%u\n",
+                 enabled ? qualityName(target) : "Off", displaySettings(app).modifier);
 }
 
-// Keep Display's saved and editable copies in step with FSR. Otherwise
+// Keep Display's saved and editable copies in step with the upscaler. Otherwise
 // applying a later display edit can undo the new render scale.
 void syncModifier(void* container) {
     void* cell = findCell(container, modifierId);
@@ -214,34 +248,47 @@ void syncModifier(void* container) {
     setDisabled(cell, selected(Upscaling) || editing->scaleLocked);
 }
 
-bool available(Feature f) {
-    return supported(f) && (f != Generation || supported(Upscaling));
-}
-
 // The two rows with Off, Medium, High and Ultra, and all others with Off and On.
 bool graded(Feature f) { return f == SunShadows || f == IndirectLight; }
 unsigned level(Feature f) { return f == SunShadows ? shadowQuality() : f == IndirectLight ? lightQuality() : selected(f); }
 
+Choices choicesOf(unsigned row) {
+    Choices choices;
+    auto offer = [&](Feature f, const auto& names) {
+        for (unsigned i = 0; i < std::size(names); ++i)
+            if (offered(f, i)) choices.add(i, names[i]);
+    };
+    if (row == upscalerRow) offer(Upscaling, upscalerNames);
+    else if (row == generationRow) offer(Generation, generatorNames);
+    else if (row == latencyRow && generator() == XessGenerator) choices.add(XeLL, latencyNames[XeLL]);
+    else if (row == latencyRow) offer(Latency, latencyNames);
+    else {
+        for (const auto& preset : presets)
+            if (const unsigned f = fraction(preset)) choices.add(f, preset.name);
+        if (menu->custom) choices.add(menu->custom, "Custom");
+    }
+    return choices;
+}
+
 void syncDisplay(void* container) {
     for (unsigned i = 0; i < displayCount; ++i) {
-        const auto f = menu->options[i].feature;
-        if (i == qualityRow) {
-            if (void* cell = findCell(container, rowIds[i]))
-                setDisabled(cell, !selected(Upscaling) || displaySettings(nxApp()).scaleLocked);
-            setValue(container, rowIds[i], qualityIndex(menu->scale.quality));
-        } else if (f == Upscaling) {
-            const unsigned count = fsr4Supported() ? 4u : 2u;
-            if (menu->upscalerCount == count) {
-                setValue(container, rowIds[i], upscaler());
-            } else if (void* cell = findCell(container, rowIds[i])) {
-                // The renderer can withdraw FSR 4 while this panel is hidden.
-                const LiteralList names{count, 0, upscalerNames};
-                field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &names, !supported(f), upscaler());
-                menu->upscalerCount = count;
-            }
+        void* cell = findCell(container, rowIds[i]);
+        if (!cell) continue;
+        const auto choices = choicesOf(i);
+        const unsigned value = i == upscalerRow ? upscaler() : i == generationRow ? generator() : i == latencyRow ? lowLatency() : menu->scale.quality;
+        const unsigned index = std::min(choices.index(value), choices.count - 1);
+        const bool locked = i == qualityRow ? !selected(Upscaling) || displaySettings(nxApp()).scaleLocked
+                                            : choices.count < 2; // Nothing works here, or XeSS needs XeLL.
+        auto& shown = menu->shown[i];
+        if (shown.count == choices.count && std::equal(choices.values, choices.values + choices.count, shown.values)) {
+            setValue(container, rowIds[i], index);
         } else {
-            setValue(container, rowIds[i], selected(f));
+            const LiteralList list{choices.count, 0, choices.names};
+            field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &list, locked, index);
+            shown.count = choices.count;
+            std::copy_n(choices.values, choices.count, shown.values);
         }
+        setDisabled(cell, locked);
     }
 }
 
@@ -285,22 +332,29 @@ void changeDisplay(void* container, unsigned id, unsigned value) {
         void* cell = findCell(container, id);
         if (cell && field<const Row*>(cell, 0x248) == &menu->display.added[i]) {
             const auto f = menu->options[i].feature;
-            const bool wasOn = selected(Upscaling);
+            const auto& shown = menu->shown[i];
+            const unsigned before = upscaler();
+            if (value >= shown.count) return;
+            const unsigned choice = shown.values[value];
             if (i == qualityRow) {
-                if (wasOn && (value < presetCount || (value == presetCount && menu->custom)) &&
-                    !displaySettings(nxApp()).scaleLocked) {
-                    menu->scale.quality = value == presetCount ? menu->custom : modifiers[value];
+                if (before && !displaySettings(nxApp()).scaleLocked) {
+                    menu->scale.quality = choice;
                     applyScale(true);
                     selectScale(menu->scale);
                 }
-            } else if (available(f)) {
-                if (!wasOn && value && (f == Upscaling || f == Generation))
-                    menu->scale.restore = displaySettings(nxApp()).modifier;
-                select(f, value, menu->scale);
-                if (wasOn != selected(Upscaling)) applyScale(!wasOn);
+            } else {
+                if (!before && choice && f != Latency) menu->scale.restore = displaySettings(nxApp()).modifier;
+                select(f, choice, menu->scale);
+                if (const unsigned now = upscaler(); now != before) {
+                    menu->custom = 0;
+                    if (now) menu->scale.quality = closest(menu->scale.quality);
+                    if (now && !std::strcmp(qualityName(menu->scale.quality), "Custom")) menu->custom = menu->scale.quality;
+                    applyScale(now != NoUpscaler);
+                    selectScale(menu->scale);
+                }
             }
-            syncDisplay(container); // FSR and frame generation can change together.
-            if (i == qualityRow || wasOn != selected(Upscaling)) syncModifier(container);
+            syncDisplay(container); // One row can change the others.
+            if (i == qualityRow || before != upscaler()) syncModifier(container);
             return;
         }
     }
@@ -429,11 +483,11 @@ void init(void* container, const Panel* panel) {
     // The game's persisted modifier is authoritative while FSR is on. Keep
     // the last preset separately when off, including legacy non-preset scales.
     if (display) {
-        menu->upscalerCount = 0;
+        for (auto& shown : menu->shown) shown.count = 0;
         menu->scale = savedScale();
         if (selected(Upscaling) || !menu->scale.quality)
             menu->scale.quality = displaySettings(nxApp()).modifier;
-        menu->custom = qualityIndex(menu->scale.quality) == presetCount ? menu->scale.quality : 0;
+        menu->custom = std::strcmp(qualityName(menu->scale.quality), "Custom") ? 0 : menu->scale.quality;
     }
 
     unsigned created = 0;
@@ -446,13 +500,10 @@ void init(void* container, const Panel* panel) {
             using SetText = void (*)(void*, const char*, int, int, int);
             field<SetText>(field<void*>(label, 0), 0x80)(label, option.title, 0, 0, 1);
         }
-        const bool usable = available(option.feature);
-        if (i == qualityRow || graded(option.feature)) {
-            const LiteralList names = i == qualityRow
-                ? LiteralList{presetCount + unsigned(menu->custom != 0), 0, qualityNames}
-                : LiteralList{4, 0, gradeNames};
-            field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &names, !usable,
-                                                           i == qualityRow ? qualityIndex(menu->scale.quality) : level(option.feature));
+        const bool usable = supported(option.feature);
+        if (graded(option.feature)) {
+            const LiteralList names{4, 0, gradeNames};
+            field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &names, !usable, level(option.feature));
         }
         setHint(cell, usable ? option.hint : menu->unavailable);
         setDisabled(cell, !usable);
@@ -462,8 +513,8 @@ void init(void* container, const Panel* panel) {
         syncDisplay(container);
         syncModifier(container);
         const auto& current = displaySettings(nxApp());
-        std::fprintf(stderr, "[SOTR] Display: %u native options added; FSR quality: %s modifier=%u locked=%d\n",
-                     created, qualityNames[qualityIndex(menu->scale.quality)].text, current.modifier, current.scaleLocked);
+        std::fprintf(stderr, "[SOTR] Display: %u native options added; quality: %s modifier=%u locked=%d\n",
+                     created, qualityName(menu->scale.quality), current.modifier, current.scaleLocked);
     } else {
         initAo(container);
         syncGraphics(container);

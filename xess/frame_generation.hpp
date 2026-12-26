@@ -11,21 +11,22 @@ class D3d12;
 
 // Intel XeSS Frame Generation as a plain interpolator: two rendered pictures in, the one between them out.
 // Showing them, and when, stays with the caller. Everything that can block runs on a thread of its own.
+// Intel's DLL supports one at a time.
 //
-// For each rendered frame: acquire() a slot, copy into its pictures and signal its value on inputs(), submit(),
-// then result() and finally release().
+// For each rendered frame: acquire() a slot, fill its pictures, signal its value on inputs(), submit(), result(),
+// and release() once nothing reads `generated` any more. Pictures and values are used in the order of acquire().
 class FrameGeneration {
 public:
     enum class State { Starting, Ready, Failed };
     // The pictures are the game's. All commands have to leave them in, and may expect them in, `layout`.
     struct Slot {
-        Image color;         // Without the HUD, as shown on the display. R8G8B8A8_UNORM, output size.
+        Image color;         // Without the HUD, as shown on the display. R8G8B8A8_UNORM, output size, also a storage image.
         Image depth, motion; // R32_SFLOAT and R16G16_SFLOAT, render size.
-        Image generated;     // R8G8B8A8_UNORM, output size.
-        uint64_t value;      // Signal this on inputs() once the first three are complete.
+        Image generated;     // R8G8B8A8_UNORM, output size. For copies and sampling.
+        uint64_t value;      // Signal this on inputs() once the first three are complete. A dropped frame need not.
     };
     struct Frame {
-        uint32_t number;      // The one that XeLL got. After a gap nothing is generated.
+        uint32_t number;      // The one that XeLL got: one more than the last submit() or skip().
         float view[16], projection[16]; // Row-major, without jitter.
         float jitterX, jitterY;         // In pixels, -0.5 to 0.5.
         float motionScaleX, motionScaleY; // To pixels of the render size, from this frame to the one before.
@@ -34,7 +35,9 @@ public:
     };
     struct Result {
         enum { Pending, None, Ready } state;
-        uint64_t value;     // Ready: `generated` is complete once outputs() reaches this.
+        // Ready: `generated` is complete once outputs() reaches this. The signal and all it depends on are submitted,
+        // so the game's queue may wait for it.
+        uint64_t value;
         const char* reason; // None: why.
     };
 
@@ -54,7 +57,10 @@ public:
     // None of these block, any thread.
     Slot* acquire(); // Null: all in use.
     void submit(Slot*, const Frame&); // After the queue submission that signals `value`.
-    void release(Slot*); // The GPU no longer reads `generated`. Also gives back a slot that was never submitted.
+    void skip(uint32_t number); // For a frame without a slot, as XeLL needs every number. Costs the next one its result.
+    // The GPU no longer reads `generated`. Also gives back a slot that was never submitted, whether its value was
+    // signalled or not. Its pictures may then still be written: let the next commands wait for those writes.
+    void release(Slot*);
     // Waits up to this long for more than Pending.
     Result result(Slot*, uint64_t nanoseconds = 0);
 
