@@ -309,6 +309,9 @@ void markers() {
         least = std::min(least, pace(1));
     }
     check(least < 3, "the first frame after a pause does not wait for an old deadline");
+    const unsigned chosen = choice.exchange(sotr::NoLatency); // XeLL is still there while frame generation changes.
+    check(pace(50) < 3, "off never holds");
+    choice = chosen;
     sotr::holdFrames({});
     check(pace(50) < 3, "and only while it has one");
 

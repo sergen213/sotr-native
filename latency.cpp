@@ -193,7 +193,7 @@ void markSimulationEnd() {
 
 void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
-    if (std::unique_lock guard(lock); xell || (driver.update && lowLatency() == AntiLag)) guard.unlock(), hold.wait();
+    if (lowLatency() != NoLatency) hold.wait();
     withXell([](FramePairs& p) { return simulating = p.simulate(); }, [](Xell& x, uint32_t frame) {
         x.sleep(frame);
         x.mark(frame, Xell::Marker::SimulationStart);
