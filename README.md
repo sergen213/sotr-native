@@ -1,8 +1,8 @@
 # sotr-native
 
-An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4 and FSR 4.1.2 upscaling (INT8 and Lite), frame generation, AMD Anti-Lag 2, ray-traced shadows and CORTAO to the game’s own menus.
+An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4 and FSR 4.1.2 upscaling (INT8 and Lite), frame generation, AMD Anti-Lag 2, ray-traced shadows, global illumination and reflections, and CORTAO to the game’s own menus.
 
-You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version.
+You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version, which has no ray-traced global illumination or reflections.
 
 ## New in 0.3.0
 
@@ -137,13 +137,15 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | **Display → Frame Generation** | Enabling it turns on FSR. Turning off FSR turns off frame generation. Menus and loading screens don’t use generated frames. |
 | **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
+| **Graphics → Ray-Traced Global Illumination** | Off by default. Light bounces off sunlit ground, walls and lamps and takes on their color, and corners and covered places get darker. **High** looks further than **Medium**, and **Ultra** traces twice as many rays. [What it costs](docs/performance.md#global-illumination-and-reflections). |
+| **Graphics → Ray-Traced Reflections** | Off by default. Wet, polished and metal surfaces also reflect what is outside the picture. Water keeps the game’s own reflections. Works with or without global illumination. |
 | **Graphics → Adaptive Ray Tracing** | Off by default. Traces extra shadow rays only where light and shadow meet, uses fewer lamp rays where contacts are short and skips smoothing over several frames. Faster in places with several lamps; shadow edges can differ very slightly. |
 | **Graphics → Ambient Occlusion** | Choose **CORTAO** for screen-space contact shading or **BTAO** for the original effect. Neither requires hardware ray tracing. |
 | **Graphics → Performance Diagnostics** | Off by default. Writes the time of every frame and GPU pass to `~/.local/state/sotr-native` while you play, about 60 MB per hour. [How to read it](docs/performance.md#how-to-measure-it-yourself). |
 
 FSR 3.1.4 remains the default. Both FSR 4.1.2 choices need Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
 
-On supported hardware, ray-traced shadows start at **High**. Frame generation, Anti-Lag, CORTAO and the two new options start off. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
+On supported hardware, ray-traced shadows start at **High**. Everything else in the Graphics menu that the companion adds starts off, and so do frame generation and Anti-Lag. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
 
 ## Disable or troubleshoot
 

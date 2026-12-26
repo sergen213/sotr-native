@@ -2,6 +2,13 @@
 
 Older versions are described in the [GitHub releases](https://github.com/sergen213/sotr-native/releases).
 
+## Unreleased
+
+### Added
+
+- **Graphics → Ray-Traced Global Illumination** (Off, Medium, High, Ultra): light bounces off sunlit ground, walls and lamps and takes on their color, and covered places get darker. Off by default.
+- **Graphics → Ray-Traced Reflections**: wet, polished and metal surfaces also reflect what is outside the picture. Off by default.
+
 ## 0.3.0 (2026-12-23)
 
 ### Faster

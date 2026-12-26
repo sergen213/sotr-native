@@ -41,6 +41,19 @@ Real rendered FPS, generated frames not counted. "Before" is version 0.2.2, "now
 
 The raw numbers are in [performance.json](performance.json).
 
+## Global illumination and reflections
+
+Both are off by default and then cost nothing: four runs with and without this code differ by less than the runs themselves. This is what they add to a frame, on and off alternating in one session, FSR 4.1.2 INT8 Quality, Ray-Traced Shadows on Ultra, RADV Mesa 26.3.3:
+
+| Global Illumination | Reflections | Cozumel | Jungle | Overlook | Village | Market |
+|---|---|---|---|---|---|---|
+| Medium | On | 2.3 ms | 2.9 ms | 1.4 ms | 2.3 ms | 2.3 ms |
+| High | Off | 1.7 ms | 2.5 ms | 1.2 ms | 2.3 ms | 2.2 ms |
+| High | On | 2.4 ms | 3.1 ms | 1.4 ms | 2.6 ms | 2.4 ms |
+| Ultra | On | 3.1 ms | 4.7 ms | 1.6 ms | 3.0 ms | 3.2 ms |
+
+A game that ran at 100 FPS runs at 80 with High and reflections if they add 2.4 ms. About half of the time goes into rays, most of all between leaves. The rest is the same at every level: smoothing 0.8 ms, placing up to 8,000 objects in the level 0.3 ms.
+
 ## Changes, one by one
 
 Each number is the GPU time of a whole frame with the change on, compared with the same session with it off, unless noted. Ultra means Ray-Traced Shadows on Ultra at 4K output, FSR 4 INT8 Quality.
@@ -93,6 +106,14 @@ Everything here was tried on the same scenes. "At most" means a measured upper l
 | Shadow history that follows moving objects | Shimmer on them 1.275 to 1.272: nothing gained |
 | More rays for moving or newly visible surfaces | +0.01 ms, 0.7% less error |
 | Fewer rays for surfaces that stand still | -0.025 ms, 6% more error |
+
+**Global illumination and reflections**
+
+| Idea | Result |
+|---|---|
+| Look for characters along each ray in the picture, because they are not in the traced level | +0.3 to 1.1 ms. They cover so little of the sky that one hardly sees it, and the game's ambient occlusion already darkens the ground below them |
+| Rays in groups of 32 | 9% faster in the jungle, nothing elsewhere |
+| Trace reflections on water | Its shader already searches the picture and then uses a cube map. Rays would only add places that were never on the screen, and nothing knows their color |
 
 **The game's own renderer**
 

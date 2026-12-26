@@ -49,6 +49,17 @@ Everything runs on one graphics queue: one submission of about 82 command buffer
 - Two more local light masks exist besides `spot`: fe4f892440def9da (same bindings, softer edge) and 158009e00db42f4f (normals at binding 4, later bindings shifted by one).
 - Every colour target of both geometry passes is compressed (DCC) and every depth target has HTILE. No layout transition in the frame decompresses them on RDNA 3. Storage usage does not disable DCC there, except on R32 formats.
 
+## Traced light
+
+With global illumination or reflections on, the companion runs a changed copy of `viewPass` instead of the original (`probe_light.cpp`). Everything the original reads is still bound, so the new passes in front of it use the game's depth, normals, materials, light probes and exposure directly.
+
+1. **The level** (`world.cpp`). Geometry pass 1 draws everything the camera sees. Each rigid mesh gets one ray tracing structure, built once from the game's own vertex and index buffers. The GPU reads where its instances stand from the game's constants. Things that leave the picture stay in a table until they are far away, or the picture shows that they are gone.
+2. **Rays** (`light_trace.comp`, `light_mirror.comp`). One ray per pixel at half size. Where it ends, it takes the light from the last picture, or from a table of small cubes that remembers what was seen before. If neither knows the place, most of the probe light stays.
+3. **Smoothing** (`light_history.comp`, `light_blur.comp`, `light_resolve.comp`). Average over up to 40 frames, blur along the surface, then bring it to full size.
+4. **Light** (the changed `viewPass`). The probe light is multiplied by the share that is not blocked, and the bounced light is added. A gain keeps the average of the picture where the game's artists put it, so a level gets more contrast and color, but not darker.
+
+Characters are not in the traced level. They receive the light, but only the game's ambient occlusion darkens the ground below them. Water has its own shaders and keeps its reflections.
+
 ## What the companion leaves out
 
 - **Second cascade in the sun filter.** The game filters the next cascade for nearly every pixel, then mixes it in with a weight that is zero on 87-99 % of the screen. `sun_mask.cpp` adds a test for that weight. The result is bit-identical.
