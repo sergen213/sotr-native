@@ -51,7 +51,7 @@ uint8_t rigidMeshSet(std::span<const uint32_t> code) {
 
 namespace {
 constexpr uint32_t slotBits = 14, maxMeshes = 1u << slotBits, slotMask = maxMeshes - 1;
-constexpr uint32_t noteParts = 4, maxBuilds = 128, trianglesPerFrame = 160'000, groupIndices = 4096;
+constexpr uint32_t noteParts = 8, maxBuilds = 128, trianglesPerFrame = 160'000, groupIndices = 4096;
 constexpr VkDeviceSize scratchBytes = 48ull << 20;
 constexpr size_t spareSlots = 1024;
 struct Note {
@@ -128,6 +128,7 @@ std::atomic<bool> opened{};
 std::atomic<uint32_t> epoch{1};
 std::atomic<uint64_t> version{1}; // Changes whenever a key can mean another mesh.
 std::atomic<uint32_t> noted[noteParts]{};
+std::atomic<uint64_t> noteUse[noteParts]{}; // The frame after which the GPU no longer reads a part.
 std::atomic<uint32_t> lastUse[maxMeshes]{};
 
 constexpr VkDeviceSize alignUp(VkDeviceSize n, VkDeviceSize alignment) { return (n + alignment - 1) / alignment * alignment; }
@@ -330,6 +331,7 @@ bool openWorld(const Device& d) {
     }
     std::memset(level.notes.map, 0, level.notes.size);
     std::memset(level.counters.map, 0, level.counters.size);
+    for (auto& use : noteUse) use = 0;
     level.room.emplace(level.sceneBytes, budget);
     level.meshes.resize(maxMeshes);
     level.spare.reserve(maxMeshes);
@@ -380,7 +382,9 @@ void forgetMeshes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes) {
 }
 void advanceWorld() {
     if (!opened.load(std::memory_order_acquire)) return;
-    noted[(epoch + 1) % noteParts].store(0, std::memory_order_relaxed);
+    // A GPU that is far behind can still read this part. Then the next frame notes nothing.
+    const auto next = (epoch + 1) % noteParts;
+    noted[next].store(completed(noteUse[next].load(std::memory_order_relaxed)) ? 0 : maxNotes, std::memory_order_relaxed);
     epoch.fetch_add(1, std::memory_order_release);
 }
 
@@ -495,6 +499,7 @@ bool beginWorld(const Device& d, VkCommandBuffer cb, WorldFrame& out) {
     std::memcpy(counted, level.counters.map, sizeof(counted));
     for (const auto n : counted) live = std::max(live, n);
     out.epoch = now;
+    noteUse[part].store(frameValue() + 1, std::memory_order_relaxed);
     out.built = std::min(maxInstances, (live + live / 4 + 512 + 255) & ~255u);
     level.half ^= 1;
     vkCmdFillBuffer(cb, level.tables.buffer, keysAt(level.half), keyBytes, 0);
