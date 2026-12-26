@@ -1,0 +1,52 @@
+vkd3d-proton (LGPL-2.1, https://github.com/HansKristian-Work/vkd3d-proton), commit f5210c14b390d2d8000f5d234a3e4d97b3e6d415.
+1. COM methods use Microsoft's calling convention in the native Linux build too, so that a Windows DLL can call them.
+2. The host may supply vkGetInstanceProcAddr, to stay below its own Vulkan layer and any overlay.
+
+diff --git a/include/vkd3d_windows.h b/include/vkd3d_windows.h
+index 09070685..55f10627 100644
+--- a/include/vkd3d_windows.h
++++ b/include/vkd3d_windows.h
+@@ -175,7 +175,12 @@ typedef struct SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
+ # define CONTAINING_RECORD(address, type, field) \
+         ((type *)((char *)(address) - offsetof(type, field)))
+ 
+-# define __stdcall
++# ifdef __x86_64__
++/* Windows DLLs hosted in this process call these methods directly. */
++#  define __stdcall __attribute__((ms_abi))
++# else
++#  define __stdcall
++# endif
+ # define WINAPI __stdcall
+ # define STDMETHODCALLTYPE __stdcall
+ 
+diff --git a/libs/d3d12core/main.c b/libs/d3d12core/main.c
+index fa299e33..7f3f708a 100644
+--- a/libs/d3d12core/main.c
++++ b/libs/d3d12core/main.c
+@@ -316,6 +316,16 @@ static void passthrough_unix_environment(const char *env_name)
+ }
+ #endif
+ 
++#ifndef _WIN32
++/* Lets the host pick the Vulkan entry point, for instance the driver's own below every layer.
++ * Has to come before the first device. */
++DLLEXPORT void vkd3d_proton_set_vulkan(PFN_vkGetInstanceProcAddr get_instance_proc_addr);
++DLLEXPORT void vkd3d_proton_set_vulkan(PFN_vkGetInstanceProcAddr get_instance_proc_addr)
++{
++    vulkan_vkGetInstanceProcAddr = get_instance_proc_addr;
++}
++#endif
++
+ static void load_modules_once(void)
+ {
+ #ifdef _WIN32
+@@ -329,7 +339,7 @@ static void load_modules_once(void)
+                 (void *)GetProcAddress(wineopenxr_module, "__wineopenxr_GetVulkanInstanceExtensions");
+     }
+ #endif
+-    if (!vulkan_module)
++    if (!vulkan_module && !vulkan_vkGetInstanceProcAddr)
+     {
+ #ifdef _WIN32
+         /* If possible, load winevulkan directly in order to bypass
