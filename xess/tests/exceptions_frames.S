@@ -215,9 +215,6 @@ destroyThird:
     .seh_endproc
 
     .section .rdata, "dr"
-    .globl "??_7type_info@@6B@" // Named by every type descriptor, used by none of the tests.
-"??_7type_info@@6B@":
-    .quad 0
 .Lthird:
     .long 73
 .Linfo: // Flags of the optimizer, an unwind map, a try map, only C++ exceptions.
