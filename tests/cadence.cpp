@@ -36,6 +36,20 @@ bool splits() {
         std::fputs("Delayed the pair without need\n", stderr);
         return false;
     }
+    // One image of XeSS. A light scene is complete before any flip, for XeSS has to wait for that.
+    if (split.complete(8, 20000, 150, 9000, 1000, 1) != SceneSplit::Cuts{8, 8}) {
+        std::fputs("Left a light scene behind the flips\n", stderr);
+        return false;
+    }
+    // Where the GPU is the limit, neither may idle: not the GPU until the game's next scene, nor the flips for XeSS.
+    for (uint64_t pause : {0, 1500, 4000}) {
+        const auto c = split.complete(8, 0, 150, 2500, pause, 1);
+        const auto left = whole - 150 - sum(light, 0, c.real), first = sum(light, 0, c.generated), between = sum(light, c.generated, c.real);
+        if (std::max({between, std::max(left + 150, pause) + first, left ? left + 150 + 2500 : 0}) > (whole + pause) * 57 / 100) {
+            std::fprintf(stderr, "Idle beside XeSS with a pause of %llu: %u and %u\n", static_cast<unsigned long long>(pause), c.generated, c.real);
+            return false;
+        }
+    }
     // More geometry buffers than ever measured: the upscaler stays in the last but two.
     const auto more = split.early(12, 0, 150, 1);
     if (more.real != 11 && more.real != 10) {

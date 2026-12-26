@@ -486,7 +486,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
         std::printf("%s: %.2f ms between flips, off by %.2f ms%s; %.1f pieces per scene\n", scenario.c_str(), even, after, calm ? "" : ", not judged on this busy computer",
                     double(std::ranges::count_if(events, [](auto& e) { return !e.pieces.empty(); })) / double(run.frames));
         CHECK(!calm || after < even / 4);
-        CHECK(cut);
+        CHECK(cut || (run.xess && run.images == 1)); // Which sends a light scene like this one at once.
     }
 
     releaseSwapchainCopies();
