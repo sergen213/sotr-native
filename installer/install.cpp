@@ -63,6 +63,7 @@ QString install(const QString& root, const QString& payload, const QString& appI
                     {"LICENSE.txt", xess, 0644, payload + "/xess/LICENSE.txt"},
                     {"third-party-programs.txt", xess, 0644, payload + "/xess/third-party-programs.txt"},
                     {"libvkd3d-proton-d3d12core.so", xess, 0755, payload + "/xess/libvkd3d-proton-d3d12core.so"},
+                    {"vkd3d-proton.txt", xess, 0644, payload + "/xess/vkd3d-proton.txt"},
                     {imageName, bin, 0755, appImage}};
     for (auto& file : files) {
         const QFileInfo input(file.source);

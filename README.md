@@ -41,7 +41,7 @@ Use the **native Linux** version from Steam, not Proton. On Steam Deck, switch t
 
 On a Wayland desktop the launcher selects native Wayland using the system SDL2 library. You don’t need a different launch option. X11 sessions keep the original video driver.
 
-The installer leaves `sotr-native.so`, the `sotr-native/` launcher folder, and a reusable `SOTR-Native-Installer-x86_64.AppImage` **inside the game’s `bin/` folder**, about 250 MB together. `sotr-native/xess/` holds Intel’s unmodified XeSS DLLs with their license, and [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) as a Linux library. It doesn’t edit Steam settings, game binaries or saves. After reinstalling your OS, reconnect the game library in Steam, open the saved AppImage and copy the launch option again. Your personal graphics preferences live outside the game and may need to be reset.
+The installer leaves `sotr-native.so`, the `sotr-native/` launcher folder, and a reusable `SOTR-Native-Installer-x86_64.AppImage` **inside the game’s `bin/` folder**, about 250 MB together. `sotr-native/xess/` holds Intel’s unmodified XeSS DLLs with their license, and [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) as a Linux library, with its licenses and where to get its source in `vkd3d-proton.txt`. It doesn’t edit Steam settings, game binaries or saves. After reinstalling your OS, reconnect the game library in Steam, open the saved AppImage and copy the launch option again. Your personal graphics preferences live outside the game and may need to be reset.
 
 ### Automatic updates
 

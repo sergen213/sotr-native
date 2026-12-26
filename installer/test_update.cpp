@@ -73,7 +73,8 @@ int main(int argc, char** argv) {
     for (const auto name : {"/ShadowOfTheTombRaider.sh", "/bin/ShadowOfTheTombRaider", "/bin/signalwrapper"})
         CHECK(QFile::copy("/bin/true", root + name));
     const QStringList files = {"sotr-native.so", "run", "sotr.json", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll",
-                               "xess/LICENSE.txt", "xess/third-party-programs.txt", "xess/libvkd3d-proton-d3d12core.so"};
+                               "xess/LICENSE.txt", "xess/third-party-programs.txt", "xess/libvkd3d-proton-d3d12core.so",
+                               "xess/vkd3d-proton.txt"};
     // Larger than the image: a disk can hold the update and still be too small to install it.
     const auto imageSize = QFileInfo(app.applicationFilePath()).size();
     QByteArray sums;

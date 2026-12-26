@@ -61,7 +61,7 @@ int main() {
     const QString payload = temp.filePath("payload");
     const QString image = temp.filePath("Downloaded Installer.AppImage");
     const QStringList intel = {"libxess.dll", "libxess_fg.dll", "libxell.dll", "LICENSE.txt", "third-party-programs.txt",
-                               "libvkd3d-proton-d3d12core.so"};
+                               "libvkd3d-proton-d3d12core.so", "vkd3d-proton.txt"};
     // As sha256sum does it in package.sh.
     const auto install = [&] {
         QByteArray sums;
