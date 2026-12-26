@@ -1,5 +1,5 @@
 # Exceptions and the C++ library of the hosted DLLs.
-target_sources(sotr_xess PRIVATE ${CMAKE_CURRENT_LIST_DIR}/exceptions.cpp)
+target_sources(sotr_xess PRIVATE ${CMAKE_CURRENT_LIST_DIR}/exceptions.cpp ${CMAKE_CURRENT_LIST_DIR}/streams.cpp ${CMAKE_CURRENT_LIST_DIR}/threads.cpp)
 
 if(BUILD_TESTING)
     set(here ${CMAKE_CURRENT_LIST_DIR}/tests)
@@ -32,4 +32,8 @@ if(BUILD_TESTING)
     add_test(NAME xess_exceptions COMMAND test_xess_exceptions ${dlls})
     # Exceptions live on the real stack, which AddressSanitizer would otherwise replace by one on the heap.
     set_tests_properties(xess_exceptions PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
+
+    add_executable(test_xess_streams ${here}/streams.cpp)
+    target_link_libraries(test_xess_streams PRIVATE sotr_xess)
+    add_test(NAME xess_streams COMMAND test_xess_streams)
 endif()
