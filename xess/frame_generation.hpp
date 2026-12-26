@@ -2,6 +2,7 @@
 #include "../render.hpp"
 
 #include <memory>
+#include <span>
 #include <string>
 
 struct _xell_context_handle_t;
@@ -30,7 +31,6 @@ public:
         float view[16], projection[16]; // Row-major, without jitter.
         float jitterX, jitterY;         // In pixels, -0.5 to 0.5.
         float motionScaleX, motionScaleY; // To pixels of the render size, from this frame to the one before.
-        float milliseconds; // Since the frame before.
         bool cut;           // The frame before shows something else.
     };
     struct Result {
@@ -44,6 +44,7 @@ public:
     // Returns at once; state() tells how it went. Without D3D12, a DLL or support by the GPU that is Failed with a
     // reason(), and everything below stays harmless: acquire() gives nothing. `latency` belongs to a Xell on the same D3d12, which has to be
     // switched on before the first submit() and to outlive this. `folder` holds libxess_fg.dll.
+    // The size, render size and depth direction are fixed: for others make a new one, which takes some 30 ms.
     FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
     // The game's GPU work on the slots has to be done, and no other call may still run. When the thread hangs in the
     // DLL or the driver, everything it uses stays allocated for good: call finish() first and then keep the D3d12
@@ -55,6 +56,10 @@ public:
 
     State state() const;
     const char* reason() const; // After Failed.
+    static std::span<const char* const> deviceExtensions(); // For the game's device, besides timeline semaphores.
+    // After Ready: how many pictures this GPU can generate for each rendered one. One, unless it is Intel's.
+    // shortcut: this class always asks for one, more needs several `generated` per slot and Intel's hardware to test.
+    uint32_t supported() const;
     // Timeline semaphores of the game's device.
     VkSemaphore inputs() const;
     VkSemaphore outputs() const;
@@ -67,6 +72,9 @@ public:
     // signalled or not. Its pictures may then still be written: let the next commands wait for those writes. One that
     // is still Pending comes back into use when the thread is through with it.
     void release(Slot*);
+    // On from the start. Off, for menus and loading screens: frames only keep XeLL's count, and nothing is generated.
+    // Holds from the next submit() or skip() on that the thread gets to.
+    void enable(bool);
     // Waits up to this long for more than Pending.
     Result result(Slot*, uint64_t nanoseconds = 0);
 

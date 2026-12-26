@@ -64,6 +64,29 @@ uint16_t half(float f) { // Enough for motion: no NaN, tiny values become zero.
     const int exponent = int(bits >> 23 & 255) - 112;
     return uint16_t(bits >> 16 & 0x8000 | (exponent <= 0 ? 0 : uint32_t(exponent) << 10 | (bits >> 13 & 1023)));
 }
+// How far disc and wall have moved from the frame before (0) to this one (1): where the picture fits the scene best.
+struct Way {
+    double disc, wall;
+};
+Way moved(const Scene& scene, const uint32_t* picture, float t) {
+    double errors[2][3]{};
+    for (uint32_t y = 0; y < scene.height; y += 3)
+        for (uint32_t x = 0; x < scene.width; x += 3) {
+            const float pixel = 1.f / float(scene.height), u = (float(x) + 0.5f) * pixel, v = (float(y) + 0.5f) * pixel;
+            const float before = scene.cover(u, v, t - 1, 4 * pixel), after = scene.cover(u, v, t, 4 * pixel);
+            const int wall = before + after == 0;
+            if (!wall && before + after != 2) continue; // The edge between them.
+            for (int k = 0; k < 3; k++) {
+                const uint32_t real = scene.color(x, y, t - 0.75f + 0.25f * float(k)), got = picture[size_t(y) * scene.width + x];
+                for (int c = 0; c < 24; c += 8) {
+                    const double d = double(real >> c & 255) - double(got >> c & 255);
+                    errors[wall][k] += d * d;
+                }
+            }
+        }
+    const auto lowest = [](const double (&e)[3]) { return 0.5 + 0.125 * (e[0] - e[2]) / (e[0] - 2 * e[1] + e[2]); }; // Of the parabola through them.
+    return {lowest(errors[0]), lowest(errors[1])};
+}
 double psnr(const uint8_t* a, const uint8_t* b, size_t bytes) {
     double sum = 0;
     for (size_t i = 0; i < bytes; i++)
@@ -109,12 +132,11 @@ double median(std::vector<double> v, double at = 0.5) {
     return v[size_t(double(v.size() - 1) * at)];
 }
 
-FrameGeneration::Frame describe(uint32_t number, bool cut, float milliseconds) {
+FrameGeneration::Frame describe(uint32_t number, bool cut) {
     FrameGeneration::Frame frame{};
     frame.number = number;
     for (int k = 0; k < 4; k++) frame.view[k * 5] = frame.projection[k * 5] = 1;
     frame.motionScaleX = frame.motionScaleY = 1;
-    frame.milliseconds = milliseconds;
     frame.cut = cut;
     return frame;
 }// `from` holds colour, depth and motion one after the other.
@@ -156,7 +178,9 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
     if (fg->state() == FrameGeneration::State::Failed) return std::printf("cycle %d: %s\n", number, fg->reason()), false;
     xell.setMode(true, 0);
     int generated = 0;
-    for (uint32_t i = 1; i <= 10; i++) {
+    for (uint32_t i = 1; i <= 15; i++) {
+        if (i == 11) fg->enable(false); // A menu, for two frames.
+        if (i == 13) fg->enable(true);
         if (i == 5) { // A frame that the layer drops, and one whose slot it gives back unused.
             fg->release(fg->acquire());
             fg->skip(i);
@@ -165,7 +189,7 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
         const auto slot = fg->acquire();
         if (!slot) return std::printf("cycle %d: no free slot\n", number), false;
         game.submit(cb, [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *slot); }, fg->inputs(), slot->value);
-        fg->submit(slot, describe(i, false, 8));
+        fg->submit(slot, describe(i, false));
         const auto result = fg->result(slot, 1'000'000'000);
         if (result.state == FrameGeneration::Result::Pending || !game.wait(fg->inputs(), slot->value)) return std::printf("cycle %d: frame %u hangs\n", number, i), false;
         if (result.state == FrameGeneration::Result::Ready) {
@@ -182,10 +206,10 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
     xell.destroy();
     dx.reset();
     const double gone = now();
-    std::printf("cycle %d, render size %ux%u: D3D12 %.1f ms, XeLL %.1f ms, constructor to Ready %.1f ms; %d of 10 generated; destructor %.1f ms, XeLL and D3D12 %.1f ms; video memory %.0f MB, before %.0f, after %.0f\n",
+    std::printf("cycle %d, render size %ux%u: D3D12 %.1f ms, XeLL %.1f ms, constructor to Ready %.1f ms; %d of 15 generated; destructor %.1f ms, XeLL and D3D12 %.1f ms; video memory %.0f MB, before %.0f, after %.0f\n",
                 number, render.width, render.height, device - start, latency - device, ready - latency, generated, stopped - stop, gone - stopped, used - before, before, videoMemory());
     game.destroy(blank);
-    return generated == 7; // Not the first, not the fifth, not the one after it.
+    return generated == 9; // Not the first, the fifth and the one after it, the two in the menu and the one after them.
 }
 } // namespace
 
@@ -245,6 +269,7 @@ int main(int argc, char** argv) {
 
     std::vector<double> answered, finished, quality;
     uint32_t none = 0;
+    double off = 0; // From half the way.
     double begin = now(), cpu = cpuTime();
     for (uint32_t i = 0; i < frames; i++) {
         const double frameStart = now();
@@ -256,7 +281,7 @@ int main(int argc, char** argv) {
             fill(game, cb, from.buffer, *slot);
         }, fg->inputs(), slot->value);
         if (!game.wait(fg->inputs(), slot->value)) return std::printf("the game's own work hangs\n"), 1; // So that only the generation is timed.
-        const auto frame = describe(i + 1, phase == 0, float(pace));
+        const auto frame = describe(i + 1, phase == 0);
         const double sent = now();
         fg->submit(slot, frame);
         const auto result = fg->result(slot, 5'000'000'000);
@@ -280,8 +305,10 @@ int main(int argc, char** argv) {
                 for (size_t k = 0; k < colorBytes; k++) reinterpret_cast<uint8_t*>(blend.data())[k] = uint8_t((last[k] + from.data[k] + 1) / 2);
                 const auto real = reinterpret_cast<uint8_t*>(truth.data());
                 quality.push_back(psnr(read.data, real, colorBytes));
-                if (i < loop) std::printf("frame %u: generated %.1f dB, blend %.1f dB, repeated %.1f dB\n", i, quality.back(),
-                                          psnr(reinterpret_cast<uint8_t*>(blend.data()), real, colorBytes), psnr(last, real, colorBytes));
+                const auto way = moved(scene, reinterpret_cast<uint32_t*>(read.data), float(phase));
+                off = std::max({off, std::abs(way.disc - 0.5), std::abs(way.wall - 0.5)});
+                if (i < loop) std::printf("frame %u: generated %.1f dB, blend %.1f dB, repeated %.1f dB; disc at %.3f and wall at %.3f of the way\n", i, quality.back(),
+                                          psnr(reinterpret_cast<uint8_t*>(blend.data()), real, colorBytes), psnr(last, real, colorBytes), way.disc, way.wall);
                 if (option(argc, argv, "save", 0) && i == loop - 1) save("generated.ppm", read.data, output.width, output.height), save("truth.ppm", real, output.width, output.height);
             }
         } else {
@@ -303,5 +330,5 @@ int main(int argc, char** argv) {
     game.destroy(read);
     dx.reset();
     game.destroy();
-    return quality.empty() || median(quality) < 25;
+    return quality.empty() || median(quality) < 25 || off > 0.05;
 }
