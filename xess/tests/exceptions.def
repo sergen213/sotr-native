@@ -26,6 +26,9 @@ EXPORTS
     ?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z
     memcpy
     memset
+    fclose
+    fread
+    fwrite
     testNote
     testLive
     testUncaught
