@@ -2,7 +2,19 @@
 
 ## Results
 
-Real rendered FPS, generated frames not counted. "Before" is version 0.2.2, "now" is 0.3.0. Radeon RX 7900 XTX, Ryzen 9 9950X3D, RADV Mesa 26.3.2, 3840x2160 output, FSR 4.1.2 INT8 Quality (2575x1448 inside), CORTAO, Anti-Lag 2, same saves and routes.
+**Version 0.4.0.** Real rendered FPS, Ray-Traced Shadows on Ultra, same hardware and settings as below, but Linux 7.4 and Mesa 26.3.3. The first two columns are the mean of 2 runs each, in turns; the last one is a single run.
+
+| Benchmark scene | 0.3.0 | 0.4.0 | 0.4.0 with Global Illumination and Reflections on High |
+|---|---|---|---|
+| Cozumel | 81.4 | 81.7 | 66.5 |
+| Jungle | 106.6 | **118.5** | 81.9 |
+| Overlook | 165.7 | 165.2 | 130.4 |
+| Village | 103.3 | 103.4 | 80.5 |
+| Market | 86.7 | 85.7 | 68.4 |
+
+0.3.0 itself was 9 to 12% faster in the tables below, which come from Linux 7.3 and Mesa 26.3.2. On the newer system, some runs are 9% faster than others for the first 100 seconds, even with the same files, so one pair of runs proves nothing.
+
+**Version 0.3.0.** Real rendered FPS, generated frames not counted. "Before" is version 0.2.2, "now" is 0.3.0. Radeon RX 7900 XTX, Ryzen 9 9950X3D, RADV Mesa 26.3.2, 3840x2160 output, FSR 4.1.2 INT8 Quality (2575x1448 inside), CORTAO, Anti-Lag 2, same saves and routes.
 
 **Ray-Traced Shadows on Ultra** (benchmark: mean of 3 runs each, village: 2 runs each)
 
@@ -63,7 +75,7 @@ Each number is the GPU time of a whole frame with the change on, compared with t
 | **Leave out shadow casters nothing can see** (`culling.cpp`, `caster_cull.comp`) | Every frame, acceleration structures were built for 2 to 2.5 million triangles around the camera, also behind it and under the ground | The depth buffer marks where visible surfaces lie as seen from the sun and from each lamp. Triangles that cannot shadow any of them are dropped before the build | standing village -3.4 ms, moving camera -3.4 ms, market -3.2 ms, walking -2.8 ms, benchmark village -1.3 ms, night market -1.1 ms, jungle and overlook 0 | 0 of 3,499 compared benchmark frames differ. About once per run the reserved space is too small, and the game's own shadow map fills in for one frame |
 | **Ray lists** (`shadow_extra.comp`, `shadow_gather.comp`, `local_disk.comp`, `local_gather.comp`) | Only some pixels of a group need extra rays, and one slow ray held up its whole group | Extra, overlap and lamp rays are collected first and then traced side by side. Tiles where most pixels want rays skip the list, which matters at a full 4K render size | jungle -1.6 ms, night market -1.3 ms, standing village -0.9 ms | Bit-identical masks |
 | **Adaptive ray tracing** (menu, off by default) | Extra rays also went to pixels whose neighbours already agreed | Extra rays only where light and shadow meet; fewer lamp rays where contacts are short; no shadow history | jungle another -0.7 ms, market -0.3 ms, village -0.1 ms | Error against 128 rays per pixel rises by up to 2.5% for the sun; a lamp in the jungle changes by about 1 in 255 |
-| **Lamps skip characters and plants** (`moving_mask.comp`, 0.4.0) | Where the sun is not traced in the same step, lamp rays only have the camera's depth. It knows just the front of things, so hair and noses drew wrong shadows on faces, and plants took many rays | Whatever moves on its own keeps the game's own lamp shadows. One bit per pixel tells it apart | jungle -1.3 ms, 105 to 119 FPS; Cozumel, overlook, village and market the same within 1% | No more hard shadows of hair and nose on faces; plants look the same |
+| **Lamps skip characters and plants** (`moving_mask.comp`, 0.4.0) | Where the sun is not traced in the same step, lamp rays only have the camera's depth. It knows just the front of things, so hair and noses drew wrong shadows on faces, and plants took many rays | Whatever moves on its own keeps the game's own lamp shadows. One bit per pixel tells it apart | jungle -1.0 ms, 107 to 118 FPS; the other benchmark scenes the same within about 1% | No more hard shadows of hair and nose on faces; plants look the same |
 | **512 draws per command buffer** (`engine.cpp`) | The game cut each frame into about 80 command buffers, and the GPU restarted for each one | Feral's own hidden setting is raised from 128 to 512 | -0.33 ms Ultra, -0.30 ms in the stock renderer; when the CPU is the limit 168 to 176 FPS | Same draws |
 | **No TAA under FSR** (`layer.cpp`) | The game's anti-aliasing ran although FSR replaces it | Skipped once an upscaled frame has reached the screen, runs again when FSR has no result | -0.16 ms | Nothing reads its result |
 | **Shorter sun filter** (`sun_mask.cpp`) | The game filtered a second shadow cascade and then mixed it in with weight zero on 87 to 99% of the screen | The weight is tested first | -0.10 ms | Bit-identical in 689 compared frames |

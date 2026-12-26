@@ -4,21 +4,22 @@ An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam releas
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version, which has no ray-traced global illumination or reflections.
 
-## New in 0.3.0
+## New in 0.4.0
 
-- **Much faster ray-traced shadows.** The companion now leaves out every object that can’t cast a shadow on something you see.
-- **Better shadows.** They are closer to a high-quality reference, flicker less and trail less behind leaves and moving characters.
-- **Two new options** in the Graphics menu: **Adaptive Ray Tracing** and **Performance Diagnostics**.
-- **Less video memory:** about 1.4 GB less on a 24 GB card.
-- **Important fixes.** In 0.2.2, minimizing the game, leaving fullscreen or resizing the window could crash it or hang the graphics card, and FSR 4.1.2 could show a black picture. Please update.
+- **Ray-traced global illumination.** Light bounces off sunlit ground, walls and lamps and takes on their color, and covered places get darker. You see it most in dark rooms lit by fire and in narrow sunny streets.
+- **Ray-traced reflections.** Wet, polished and metal surfaces also reflect what is outside the picture.
+- **Clean faces.** Ray-traced shadows no longer draw hard, jagged shadows of hair and nose on faces near lamps.
+- **Faster in the jungle:** 11% more FPS with ray-traced shadows on Ultra.
 
-| Real FPS at 4K, FSR 4.1.2 INT8 Quality, Ultra ray-traced shadows | 0.2.2 | 0.3.0 |
-| --- | --- | --- |
-| Walking from a cave into a village | 72 | **107** |
-| Benchmark: market | 63 | **95** |
-| Benchmark: Cozumel at night | 71 | **89** |
-| Benchmark: jungle | 94 | **118** |
-| Benchmark: overlook | 167 | **181** |
+Global illumination and reflections are off by default. Turn them on in the game’s **Graphics** menu.
+
+| Real FPS at 4K, FSR 4.1.2 INT8 Quality, Ultra ray-traced shadows | 0.3.0 | 0.4.0 | 0.4.0 with both new options, High |
+| --- | --- | --- | --- |
+| Benchmark: Cozumel at night | 81 | 82 | 66 |
+| Benchmark: jungle | 107 | **118** | 82 |
+| Benchmark: overlook | 166 | 165 | 130 |
+| Benchmark: village | 103 | 103 | 80 |
+| Benchmark: market | 87 | 86 | 68 |
 
 Measured on a Radeon RX 7900 XTX with RADV. Generated frames are not counted, and results on other GPUs will differ. [All results and what changed](docs/performance.md) · [Changelog](CHANGELOG.md)
 

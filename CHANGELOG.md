@@ -11,7 +11,11 @@ Older versions are described in the [GitHub releases](https://github.com/sergen2
 
 ### Fixed
 
-- Ray-traced shadows drew hard, jagged shadows of hair, nose and ears on faces in close-ups lit by lamps. Characters now keep the game's own soft shadows there, and such scenes run faster.
+- Ray-traced shadows drew hard, jagged shadows of hair, nose and ears on faces in close-ups lit by lamps. Characters now keep the game's own soft shadows there.
+
+### Faster
+
+- Lamps no longer trace rays for characters and plants where only the camera's depth is known. The jungle runs about 11% faster on Ultra and looks the same.
 
 ## 0.3.0 (2026-12-23)
 
