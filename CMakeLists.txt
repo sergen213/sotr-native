@@ -28,35 +28,79 @@ file(READ ${CORTAO}/LICENSE notice)
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cortao_table.h CONTENT
     "[[gnu::used]] constexpr char cortaoLicense[] = R\"MIT(${notice})MIT\";\nconstexpr unsigned char occluders[] = {${table}};\n")
 
+set(embed "${YAMI}/tools/embed_fsr_shaders.py")
+if(NOT EXISTS "${embed}")
+    message(FATAL_ERROR "Missing ${embed}. Use a complete ETI Yami checkout.")
+endif()
+set(gpu "${FFX}/include/FidelityFX/gpu")
+file(GLOB_RECURSE gpu_headers CONFIGURE_DEPENDS "${gpu}/*.h")
+set(spirv_dir "${CMAKE_CURRENT_BINARY_DIR}/ffx")
+
+# AMD's frame interpolation knows only the middle between two frames. Teach it other times in a private copy, never in
+# the supplied SDK.
+set(fsr3 "${CMAKE_CURRENT_BINARY_DIR}/fsr3")
+set(adapt "${CMAKE_CURRENT_SOURCE_DIR}/fsr3.patch")
+set(interpolation include/FidelityFX/host/ffx_frameinterpolation.h src/backends/vk/ffx_vk.cpp
+    src/components/frameinterpolation/ffx_frameinterpolation.cpp src/components/frameinterpolation/ffx_frameinterpolation_private.h)
+file(GLOB headers RELATIVE "${FFX}" CONFIGURE_DEPENDS "${gpu}/frameinterpolation/*.h")
+list(APPEND interpolation ${headers})
+set(copies)
+foreach(file IN LISTS interpolation)
+    list(APPEND copies COMMAND ${CMAKE_COMMAND} -E copy "${FFX}/${file}" "${file}")
+    get_filename_component(folder "${fsr3}/${file}" DIRECTORY)
+    file(MAKE_DIRECTORY "${folder}")
+endforeach()
+set(originals ${interpolation})
+list(TRANSFORM originals PREPEND "${FFX}/")
+list(TRANSFORM interpolation PREPEND "${fsr3}/")
+add_custom_command(OUTPUT ${interpolation} ${copies}
+    COMMAND "${PATCH}" --batch --fuzz=0 -p1 -i "${adapt}"
+    WORKING_DIRECTORY "${fsr3}" DEPENDS ${originals} "${adapt}" VERBATIM)
+
+function(ffx_shaders effect suffix)
+    file(GLOB passes CONFIGURE_DEPENDS "${FFX}/src/backends/vk/shaders/${effect}/ffx_${effect}_*.glsl")
+    foreach(source IN LISTS passes)
+        get_filename_component(stem "${source}" NAME_WE)
+        set(output "${spirv_dir}/${stem}${suffix}.spv")
+        add_custom_command(OUTPUT "${output}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${spirv_dir}"
+            COMMAND "${GLSLANG}" -V --target-env vulkan1.2 -S comp -Os
+                -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0 ${ARGN}
+                "-I${fsr3}/include/FidelityFX/gpu" "-I${gpu}" "-I${gpu}/${effect}" -o "${output}" "${source}"
+            DEPENDS "${source}" ${gpu_headers} ${interpolation} VERBATIM)
+        list(APPEND spirv_files "${output}")
+    endforeach()
+    set(spirv_files ${spirv_files} PARENT_SCOPE)
+endfunction()
+# Embeds spirv_files. `which` picks the effects with a Python expression, for the tool insists on all their shaders.
+function(ffx_embed output which)
+    add_custom_command(OUTPUT "${output}"
+        COMMAND "${Python3_EXECUTABLE}" -B -c "import sys; sys.path.insert(0, sys.argv.pop(1)); import embed_fsr_shaders as e; e.EFFECTS = [x for x in e.EFFECTS if x[0] ${which} 'FFX_EFFECT_FRAMEINTERPOLATION']; e.main()"
+            "${YAMI}/tools" --output "${output}" ${spirv_files}
+        DEPENDS "${embed}" ${spirv_files} VERBATIM)
+endfunction()
+
+ffx_shaders(frameinterpolation ""
+    -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0
+    -DFFX_FRAMEINTERPOLATION_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
+    -DFFX_FRAMEINTERPOLATION_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1
+    -DFFX_FRAMEINTERPOLATION_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
+    -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2
+    -DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1
+    -DFFX_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS=0
+    -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=0)
+set(interpolation_blobs "${spirv_dir}/interpolation_blobs.cpp")
+ffx_embed("${interpolation_blobs}" "==")
+# temporal.cpp takes these instead of those in BLOBS.
+set_source_files_properties("${interpolation_blobs}" PROPERTIES
+    COMPILE_DEFINITIONS "ffxGetPermutationBlobByIndex=interpolationBlob;ffxIsWave64=interpolationWave64")
+
 if(BLOBS)
     if(NOT EXISTS "${BLOBS}")
         message(FATAL_ERROR "No shader source at ${BLOBS}. Set -DBLOBS=/path/to/ffx_shader_blobs.cpp or use -UBLOBS to generate it.")
     endif()
 else()
-    set(embed "${YAMI}/tools/embed_fsr_shaders.py")
-    if(NOT EXISTS "${embed}")
-        message(FATAL_ERROR "Missing ${embed}. Use a complete ETI Yami checkout or set -DBLOBS=/path/to/ffx_shader_blobs.cpp.")
-    endif()
-    set(gpu "${FFX}/include/FidelityFX/gpu")
-    file(GLOB_RECURSE gpu_headers CONFIGURE_DEPENDS "${gpu}/*.h")
-    set(spirv_dir "${CMAKE_CURRENT_BINARY_DIR}/ffx")
     set(spirv_files)
-    function(ffx_shaders effect suffix)
-        file(GLOB passes CONFIGURE_DEPENDS "${FFX}/src/backends/vk/shaders/${effect}/ffx_${effect}_*.glsl")
-        foreach(source IN LISTS passes)
-            get_filename_component(stem "${source}" NAME_WE)
-            set(output "${spirv_dir}/${stem}${suffix}.spv")
-            add_custom_command(OUTPUT "${output}"
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${spirv_dir}"
-                COMMAND "${GLSLANG}" -V --target-env vulkan1.2 -S comp -Os
-                    -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0 ${ARGN}
-                    "-I${gpu}" "-I${gpu}/${effect}" -o "${output}" "${source}"
-                DEPENDS "${source}" ${gpu_headers} VERBATIM)
-            list(APPEND spirv_files "${output}")
-        endforeach()
-        set(spirv_files ${spirv_files} PARENT_SCOPE)
-    endfunction()
-
     # Match ETI Yami's capability clamp and the permutation names checked by embed_fsr_shaders.py.
     foreach(sharpen 0 1)
         foreach(hdr 0 1)
@@ -74,33 +118,20 @@ else()
                 -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=0)
         endforeach()
     endforeach()
-    ffx_shaders(frameinterpolation ""
-        -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0
-        -DFFX_FRAMEINTERPOLATION_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
-        -DFFX_FRAMEINTERPOLATION_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1
-        -DFFX_FRAMEINTERPOLATION_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
-        -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2
-        -DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1
-        -DFFX_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS=0
-        -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=0)
     ffx_shaders(opticalflow "" -DFFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
     set(BLOBS "${spirv_dir}/ffx_shader_blobs.cpp")
-    add_custom_command(OUTPUT "${BLOBS}"
-        COMMAND "${Python3_EXECUTABLE}" "${embed}" --output "${BLOBS}" ${spirv_files}
-        DEPENDS "${embed}" ${spirv_files} VERBATIM)
+    ffx_embed("${BLOBS}" "!=")
 endif()
 add_library(ffx STATIC
     ${FFX}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
-    ${FFX}/src/components/frameinterpolation/ffx_frameinterpolation.cpp
     ${FFX}/src/components/opticalflow/ffx_opticalflow.cpp
-    ${FFX}/src/backends/vk/ffx_vk.cpp
     ${FFX}/src/shared/ffx_assert.cpp ${FFX}/src/shared/ffx_message.cpp
     ${FFX}/src/shared/ffx_breadcrumbs_list.cpp ${FFX}/src/shared/ffx_object_management.cpp
-    ${FFX}/yami/yami_ffx_vulkan.cpp ${BLOBS})
-target_include_directories(ffx SYSTEM PUBLIC ${FFX}/yami ${FFX}/include)
-target_include_directories(ffx PRIVATE ${FFX}/src/shared ${FFX}/src/backends/shared ${FFX}/src/components)
+    ${FFX}/yami/yami_ffx_vulkan.cpp ${interpolation} ${interpolation_blobs} ${BLOBS})
+target_include_directories(ffx SYSTEM PUBLIC ${fsr3}/include ${FFX}/yami ${FFX}/include)
+target_include_directories(ffx PRIVATE ${fsr3}/src/components ${FFX}/src/shared ${FFX}/src/backends/shared ${FFX}/src/components)
 target_compile_options(ffx PRIVATE -include${FFX}/yami/ffx_compat.h -w)
-set_source_files_properties("${FFX}/src/backends/vk/ffx_vk.cpp" PROPERTIES
+set_source_files_properties("${fsr3}/src/backends/vk/ffx_vk.cpp" PROPERTIES
     COMPILE_OPTIONS "-include${CMAKE_CURRENT_SOURCE_DIR}/ffx_backend.hpp")
 target_compile_definitions(ffx PUBLIC VK_NO_PROTOTYPES)
 add_library(sotr MODULE layer.cpp intel.cpp menu.cpp settings.cpp memory.cpp temporal.cpp present.cpp completion.cpp shadows.cpp scene.cpp casters.cpp culling.cpp latency.cpp cortao.cpp disk.cpp engine.cpp profile.cpp sun_mask.cpp residency.cpp world.cpp light.cpp probe_light.cpp ${VOLK_DIR}/volk.c)

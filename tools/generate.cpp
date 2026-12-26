@@ -352,6 +352,7 @@ int main(int argc, char** argv) {
     bool good = test.judge(3, &middle, 0, middle, keep);
     const auto thirds = images == 3 ? test.run({1 / 3.f, 2 / 3.f}) : Test::Images{};
     for (uint32_t k = 0; good && k < 2; ++k) good = test.judge(2 + 2 * k, images == 3 ? &thirds : nullptr, k, middle, keep);
+    for (uint32_t s : {1, 5}) if (keep) save("truth-" + std::to_string(s) + "of6", test.truth[judgedFrames - 1][s].data(), output);
     if (keep) save("before", test.truth[judgedFrames - 1][0].data(), output), save("after", test.truth[judgedFrames - 1][steps].data(), output);
     game.destroy(test.shown);
     game.destroy();

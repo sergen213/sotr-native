@@ -101,7 +101,7 @@ FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) nativ
 
 XeSS runs from the DLLs in [Intel’s XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2). The companion loads them itself, without Wine or Proton. They are not in this repository and stay as Intel made them. XeSS Frame Generation also needs D3D12, which `xess/build-vkd3d.sh` builds from vkd3d-proton as a Linux library.
 
-For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk`, `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll`, `-DVKD3D_PROTON=/path/to/vkd3d-proton` and `-DXESS_SDK=/path/to/XeSS_SDK_3.0.2` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
+For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk`, `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll`, `-DVKD3D_PROTON=/path/to/vkd3d-proton` and `-DXESS_SDK=/path/to/XeSS_SDK_3.0.2` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. The frame interpolation shaders are changed by `fsr3.patch` and always compiled. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
 ### Build the installer instead
 
