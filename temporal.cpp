@@ -3,6 +3,7 @@
 #include "menu.hpp"
 #include "profile.hpp"
 #include "sync.hpp"
+#include "xess/super_resolution.hpp"
 #include "prepare.comp.h"
 #include "prepare_direct.comp.h"
 #include <bit>
@@ -26,7 +27,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 // The upscalers and frame generation also clear and copy.
-constexpr Use effectWrite = computeWrite | transferWrite, effectUse = effectWrite | computeRead | transferRead;
 
 struct Failure {
     const char* operation;
@@ -35,6 +35,10 @@ struct Failure {
 
 void check(int result, const char* operation) {
     if (result != 0) throw Failure{operation, result};
+}
+// Intel's codes above zero are warnings.
+void checkXess(int result, const char* operation) {
+    if (result < 0) throw Failure{operation, result};
 }
 
 bool same(VkExtent2D a, VkExtent2D b) {
@@ -63,6 +67,7 @@ struct Temporal {
     std::unique_ptr<std::byte[]> upscaleScratch, generationScratch;
     std::unique_ptr<FfxFsr3UpscalerContext> scaler;
     Fsr4 fsr4;
+    std::unique_ptr<Xess> xess;
     unsigned mode{};
     std::unique_ptr<FfxOpticalflowContext> flow;
     std::unique_ptr<FfxFrameInterpolationContext> interpolation;
@@ -222,13 +227,21 @@ struct Temporal {
         mode = upscaler;
         const bool useFsr4 = mode == Fsr4Int8 || mode == Fsr4Lite;
         createPrepareDescriptors();
-        createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, 0, true);
-        createTexture(depth, render, VK_FORMAT_R32_SFLOAT, 0, true);
+        createTexture(motion, render, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, true);
+        createTexture(depth, render, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, true);
         // Match the native float resolve or the scaled RGBA8 target, never clamp before reconstruction.
         const auto outputFormat = same(render, display) ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
-        createTexture(upscaled, display, outputFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, useFsr4);
+        createTexture(upscaled, display, outputFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, true);
         if (useFsr4) {
             check(fsr4.create(device, render, display, mode == Fsr4Lite), "create FSR 4.1.2 upscaler");
+            return;
+        }
+        if (mode == XessUpscaler) {
+            Device shared = device;
+            shared.deviceProc = sharedDeviceProc;
+            xess = std::make_unique<Xess>();
+            const QuietQueue quiet(device.device);
+            checkXess(xess->create(shared, render, display), "create XeSS upscaler");
             return;
         }
         createIntermediates(render);
@@ -245,7 +258,7 @@ struct Temporal {
 
     void createGeneration(VkExtent2D render, VkExtent2D display) {
         // Only FSR 3 needs these for upscaling itself. Allocate before prepareInputs transitions new images.
-        if (fsr4) createIntermediates(render);
+        if (!scaler) createIntermediates(render);
         const auto outputFormat = upscaled.image.format;
         // FI stores the inpainting weight in alpha; the native packed RGB history has no alpha.
         const auto generatedFormat = outputFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32
@@ -291,8 +304,8 @@ struct Temporal {
         }
         // The game already made the TAA inputs visible to compute. Only our history and the
         // previous frame's compute/transfer consumers need to finish before we reuse the images.
-        // FSR 4 alone uses nothing but compute, and naming copies would make the GPU wait for its pixel work too.
-        const bool computeOnly = fsr4 && !interpolation;
+        // FSR 4 and XeSS alone use nothing but compute, and naming copies would make the GPU wait for its pixel work too.
+        const bool computeOnly = !scaler && !interpolation;
         const auto reuse = computeOnly ? memoryBarrier(computeWrite, computeRead | computeWrite) : memoryBarrier(effectWrite, effectUse);
         barrier(cmd, {&reuse, 1}, {initial, count});
 
@@ -341,8 +354,8 @@ struct Temporal {
     }
 
     void interpolate(const FfxFsr3UpscalerDispatchDescription& up, uint64_t serial, bool reset) {
-        // FSR 4 does not export the dilated inputs and reconstructed depth that FSR 3 writes.
-        if (fsr4) {
+        // Only FSR 3 exports the dilated inputs and reconstructed depth.
+        if (!scaler) {
             FfxFrameInterpolationPrepareDescription prep{};
             prep.commandList = up.commandList;
             prep.renderSize = up.renderSize;
@@ -424,7 +437,7 @@ struct Temporal {
     Output dispatch(VkCommandBuffer cmd, const TemporalFrame& frame) {
         const auto render = frame.color.size;
         const auto display = frame.outputSize;
-        if (frame.generate && !interpolation) createGeneration(render, display);
+        if (frame.generator == FsrGenerator && !interpolation) createGeneration(render, display);
         FfxFsr3UpscalerDispatchDescription up{};
         up.commandList = ffxGetCommandListVK(cmd);
         const auto& preparedColor = prepareInputs(cmd, frame);
@@ -454,14 +467,17 @@ struct Temporal {
         if (fsr4) {
             check(fsr4.dispatch(cmd, frame, preparedColor, depth.image, motion.image, upscaled.image, up.frameTimeDelta, reset),
                   "dispatch FSR 4.1.2 upscaler");
+        } else if (xess) {
+            checkXess(xess->dispatch(cmd, frame, preparedColor, depth.image, motion.image, upscaled.image, reset), "dispatch XeSS upscaler");
+            if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: XeSS %s\n", Xess::version());
         } else {
             up.color = fsr3Color(preparedColor);
             up.color.description.usage = FFX_RESOURCE_USAGE_READ_ONLY;
             check(ffxFsr3UpscalerContextDispatch(scaler.get(), &up), "dispatch FSR 3.1 upscaler");
             if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
         }
-        if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : "companion: FSR 3");
-        generating = frame.generate;
+        if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : xess ? "companion: XeSS" : "companion: FSR 3");
+        generating = frame.generator == FsrGenerator;
         if (generating) toGenerate = up;
 
         // onScale and generateFrame issue the transfer-read and compute-read barriers at first use.
@@ -469,7 +485,7 @@ struct Temporal {
         lastTime = now;
         lastSerial = frame.serial;
         lastReversed = frame.camera.reversed;
-        return {upscaled.image, generating};
+        return {upscaled.image, depth.image, motion.image, reset, frame.generator};
     }
 };
 

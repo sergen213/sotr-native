@@ -37,5 +37,6 @@ if(BUILD_TESTING)
     add_test(NAME xess_test_scene COMMAND xess_upscale --check)
     # The same with Intel's DLL. Skipped without it.
     add_test(NAME xess_super_resolution COMMAND xess_upscale --check --upscaler xess)
-    set_tests_properties(xess_test_scene xess_super_resolution PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME xess_lives COMMAND xess_upscale --lives)
+    set_tests_properties(xess_test_scene xess_super_resolution xess_lives PROPERTIES SKIP_RETURN_CODE 77)
 endif()

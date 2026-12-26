@@ -1,0 +1,86 @@
+libvkd3d-proton-d3d12core.so is vkd3d-proton, built as a Linux library for XeSS Frame Generation.
+
+vkd3d-proton is free software under the GNU Lesser General Public License, version 2.1 or later. The license and the
+authors are below. There is no warranty.
+
+Source: https://github.com/HansKristian-Work/vkd3d-proton, commit @commit@,
+with the submodules of that commit.
+
+SOTR Native changed it in December 2026. The changes (d3d12.patch) and the script that builds the library
+(build-vkd3d.sh) lie in usr/share/doc/vkd3d-proton of the installer, which --appimage-extract unpacks, and in the folder
+xess of https://github.com/sergen213/sotr-native. You may change the library, build it with that script and put your own
+in place of this one.
+
+The library contains parts with other licenses:
+
+- dxil-spirv, with parts of RenderDoc (bc-decoder) and glslang. License: subprojects/dxil-spirv/LICENSE.MIT below.
+- dxbc-spirv. License: subprojects/dxil-spirv/subprojects/dxbc-spirv/LICENSE below.
+- The parts below, under the MIT License. Its text is khronos/Vulkan-Headers/LICENSES/MIT.txt below, with these notices:
+    Vulkan-Headers: Copyright 2014-2026 The Khronos Group Inc.
+    SPIRV-Headers: Copyright 2014-2024 The Khronos Group Inc.
+    libs/vkd3d-shader/checksum.c: Copyright (c) 2022 Hans-Kristian Arntzen for Valve Corporation,
+        from RenderDoc: Copyright (c) 2019-2022 Baldur Karlsson, Copyright (c) 2014 Crytek
+    libs/vkd3d/shaders/cs_gdeflate.comp: Copyright (c) 2023-2025 The Khronos Group Inc.,
+        Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    include/private/nvShaderExtnEnums.h: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    subprojects/dxil-spirv/opcodes/dxil/dxil_ags.hpp, from AGS_SDK:
+        Copyright (c) 2023 Advanced Micro Devices, Inc. All rights reserved.
+- subprojects/dxil-spirv/third_party/glslang-spirv, whose files carry this older notice of glslang:
+
+Copyright (C) 2014 LunarG, Inc.
+Copyright (C) 2014-2015 LunarG, Inc.
+Copyright (C) 2015-2016 Google, Inc.
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+   Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+   Redistributions in binary form must reproduce the above
+   copyright notice, this list of conditions and the following
+   disclaimer in the documentation and/or other materials provided
+   with the distribution.
+
+   Neither the name of 3Dlabs Inc. Ltd. nor the names of its
+   contributors may be used to endorse or promote products derived
+   from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+- libs/vkd3d-shader/3rdparty/md5:
+
+This is an OpenSSL-compatible implementation of the RSA Data Security, Inc.
+MD5 Message-Digest Algorithm (RFC 1321).
+
+Homepage:
+http://openwall.info/wiki/people/solar/software/public-domain-source-code/md5
+
+Author:
+Alexander Peslyak, better known as Solar Designer <solar at openwall.com>
+
+This software was written by Alexander Peslyak in 2001.  No copyright is
+claimed, and the software is hereby placed in the public domain.
+In case this attempt to disclaim copyright and place the software in the
+public domain is deemed null and void, then the software is
+Copyright (c) 2001 Alexander Peslyak and it is hereby released to the
+general public under the following terms:
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted.
+
+There's ABSOLUTELY NO WARRANTY, express or implied.

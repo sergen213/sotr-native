@@ -95,15 +95,19 @@ VkResult submitPoint(VkQueue queue, const VkSubmitInfo* submit, VkFence fence) {
         if (result == VK_SUCCESS) uncovered.store(false, std::memory_order_relaxed);
         return result;
     }
-    if (!timeline || submit->pNext || submit->signalSemaphoreCount >= maxSignals) return submitPlain(queue, 1, submit, fence);
+    const auto* others = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit->pNext);
+    const bool known = !others || (others->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO && !others->pNext);
+    if (!timeline || !known || submit->signalSemaphoreCount >= maxSignals) return submitPlain(queue, 1, submit, fence);
     std::array<VkSemaphore, maxSignals> signals;
     std::array<uint64_t, maxSignals> values{}; // Ignored for the binary semaphores.
     const auto count = submit->signalSemaphoreCount;
     std::copy_n(submit->pSignalSemaphores, count, signals.begin());
     signals[count] = timeline;
     values[count] = last.load(std::memory_order_relaxed) + 1;
-    const VkTimelineSemaphoreSubmitInfo numbers{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr,
-                                                count + 1, values.data()};
+    if (others) std::copy_n(others->pSignalSemaphoreValues, others->signalSemaphoreValueCount, values.begin());
+    const VkTimelineSemaphoreSubmitInfo numbers{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                                others ? others->waitSemaphoreValueCount : 0,
+                                                others ? others->pWaitSemaphoreValues : nullptr, count + 1, values.data()};
     auto info = *submit;
     info.pNext = &numbers;
     info.signalSemaphoreCount = count + 1;

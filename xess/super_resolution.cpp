@@ -6,6 +6,8 @@
 
 #include <xess/xess_vk.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -19,8 +21,8 @@ template <class R, class... A> struct Entry<R(A...)> {
 };
 #define FUNCTIONS(X) \
     X(xessGetVersion) X(xessVKGetRequiredInstanceExtensions) X(xessVKGetRequiredDeviceExtensions) X(xessVKGetRequiredDeviceFeatures) \
-    X(xessVKCreateContext) X(xessDestroyContext) X(xessSetLoggingCallback) X(xessGetOptimalInputResolution) X(xessVKBuildPipelines) \
-    X(xessGetPipelineBuildStatus) X(xessVKInit) X(xessSetVelocityScale) X(xessVKExecute)
+    X(xessVKCreateContext) X(xessDestroyContext) X(xessSetLoggingCallback) X(xessGetOptimalInputResolution) \
+    X(xessVKInit) X(xessSetVelocityScale) X(xessVKExecute)
 struct {
 #define X(name) Entry<decltype(::name)> name;
     FUNCTIONS(X)
@@ -110,18 +112,10 @@ int Xess::sizes(VkExtent2D output, Quality quality, Sizes& sizes) const {
 }
 
 int Xess::create(const Device& device, VkExtent2D from, VkExtent2D to) {
+    if (render.width) return XESS_RESULT_ERROR_WRONG_CALL_ORDER;
     int result = open(device);
     if (result < 0) return result;
     render = from, output = to;
-    result = dll.xessVKBuildPipelines(context, VK_NULL_HANDLE, false, flags);
-    state = result < 0 ? Failed : Building;
-    return result;
-}
-
-int Xess::ready() {
-    if (state != Building) return state == Ready ? 1 : XESS_RESULT_ERROR_UNINITIALIZED;
-    int result = dll.xessGetPipelineBuildStatus(context);
-    if (result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS) return 0;
     xess_vk_init_params_t init{};
     init.outputResolution = {output.width, output.height};
     init.initFlags = flags;
@@ -132,15 +126,16 @@ int Xess::ready() {
             render.width <= range.largest.width && render.height <= range.largest.height)
             init.qualitySetting = xess_quality_settings_t(setting);
     }
-    if (result >= 0) result = init.qualitySetting ? dll.xessVKInit(context, &init) : XESS_RESULT_ERROR_INVALID_ARGUMENT;
+    if (!init.qualitySetting) return XESS_RESULT_ERROR_INVALID_ARGUMENT;
+    result = dll.xessVKInit(context, &init);
     if (result >= 0) result = dll.xessSetVelocityScale(context, float(render.width), float(render.height));
-    state = result < 0 ? Failed : Ready;
-    return result < 0 ? result : 1;
+    ready = result >= 0;
+    return result;
 }
 
 int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image& color, const Image& depth, const Image& motion,
                    const Image& target, bool reset) {
-    if (state != Ready) return XESS_RESULT_ERROR_UNINITIALIZED;
+    if (!ready) return XESS_RESULT_ERROR_UNINITIALIZED;
     // The DLL looks at the handles only.
     const auto fits = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
     if (!fits(color.size, render) || !fits(depth.size, render) || !fits(motion.size, render) || !fits(target.size, output))
@@ -164,8 +159,9 @@ int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image&
     run.depthTexture = view(depth);
     run.velocityTexture = view(motion);
     run.outputTexture = view(target);
-    run.jitterOffsetX = frame.camera.jitterX;
-    run.jitterOffsetY = frame.camera.jitterY;
+    // The DLL refuses more than half a pixel.
+    run.jitterOffsetX = std::clamp(frame.camera.jitterX, -0.5f, 0.5f);
+    run.jitterOffsetY = std::clamp(frame.camera.jitterY, -0.5f, 0.5f);
     run.exposureScale = exposure;
     run.resetHistory = reset;
     run.inputWidth = color.size.width;

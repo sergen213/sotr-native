@@ -112,8 +112,8 @@ double cpuTime() { // Of all threads, in ms.
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
     return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
 }
-double videoMemory() { // Of this process, in MB, as the kernel counts it.
-    double kilobytes = 0;
+double kernelCount(const std::string& what) { // Of this process, over all its Vulkan devices.
+    double sum = 0;
     std::vector<std::string> seen;
     for (auto& entry : std::filesystem::directory_iterator("/proc/self/fdinfo")) {
         std::ifstream file(entry.path());
@@ -121,14 +121,16 @@ double videoMemory() { // Of this process, in MB, as the kernel counts it.
         double here = 0;
         while (std::getline(file, line)) {
             if (line.starts_with("drm-client-id:")) client = line;
-            if (line.starts_with("drm-memory-vram:")) here = std::strtod(line.c_str() + 16, nullptr);
+            if (line.starts_with(what)) here = std::strtod(line.c_str() + what.size(), nullptr);
         }
         if (client.empty() || std::find(seen.begin(), seen.end(), client) != seen.end()) continue;
         seen.push_back(client);
-        kilobytes += here;
+        sum += here;
     }
-    return kilobytes / 1024;
+    return sum;
 }
+double videoMemory() { return kernelCount("drm-memory-vram:") / 1024; } // MB
+double gpuTime(const char* engine) { return kernelCount(std::string("drm-engine-") + engine + ":") / 1e6; } // ms
 double median(std::vector<double> v, double at = 0.5) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
@@ -203,6 +205,23 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
         fg->release(slot);
         usleep(2000); // So that D3D12 has let go of the slot, too.
     }
+    // The game's signal comes late, and then not at all for longer than anybody wants to wait.
+    const auto late = fg->acquire();
+    fg->submit(late, describe(16, false));
+    const bool waited = fg->result(late, 50'000'000).state == FrameGeneration::Result::Pending;
+    game.submit(cb, [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *late); }, fg->inputs(), late->value);
+    const auto after = fg->result(late, 1'000'000'000);
+    if (!waited || after.state != FrameGeneration::Result::Ready || !game.wait(fg->outputs(), after.value)) return std::printf("cycle %d: a late input breaks it\n", number), false;
+    VK_TRY(vkQueueWaitIdle(game.queue));
+    fg->release(late);
+    const auto missing = fg->acquire();
+    fg->submit(missing, describe(17, false));
+    fg->result(missing, 50'000'000);
+    fg->release(missing);
+    if (fg->finish(200'000'000)) return std::printf("cycle %d: nothing waits for the input\n", number), false;
+    game.submit(cb, [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *missing); }, fg->inputs(), missing->value);
+    VK_TRY(vkQueueWaitIdle(game.queue));
+
     const double used = videoMemory(), stop = now();
     fg.reset();
     const double stopped = now();
@@ -216,15 +235,14 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
 }
 
 // Slots change hands as in the layer: this thread records, a second one submits, a third waits for the pictures and
-// gives the slots back, some of them while they are still pending. A frame without a slot is skipped.
+// gives the slots back, some of them while they are still pending. A frame without a slot is skipped. Every 100 frames
+// it is switched off or on, and every 1000 the window gets another size, with frames still on their way.
 bool passAround(const Headless& game, const char* folder, const char* library, VkExtent2D size, uint32_t frames, uint32_t pace) {
     std::string why;
     auto dx = D3d12::create(game.gpu, library, why);
     Xell xell;
     if (!dx || !Xell::load(folder) || xell.create(dx->device())) return std::printf("no D3D12 or XeLL: %s\n", why.c_str()), false;
-    auto fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, size, size, true, 120);
-    while (fg->state() == FrameGeneration::State::Starting) usleep(100);
-    xell.setMode(true, 0);
+    std::unique_ptr<FrameGeneration> fg;
     auto blank = game.buffer(VkDeviceSize(size.width) * size.height * 12);
     struct Item {
         FrameGeneration::Slot* slot;
@@ -246,62 +264,82 @@ bool passAround(const Headless& game, const char* folder, const char* library, V
             items.pop_front();
             return item;
         }
-    } recorded, submitted;
-    uint32_t generated = 0, abandoned = 0, skipped = 0, none = 0;
-    bool finished = true;
-    std::thread presenter([&] {
-        for (Item item; (item = recorded.take()).number;) {
-            if (item.slot) fg->submit(item.slot, describe(item.number, false)), submitted.put(item);
-            else fg->skip(item.number), skipped++;
-        }
-        submitted.put({});
-    });
-    std::thread worker([&] {
-        for (Item item; (item = submitted.take()).number;) {
-            const auto result = fg->result(item.slot, item.number % 7 ? 5'000'000'000 : 0);
-            if (result.state == FrameGeneration::Result::Ready) finished &= game.wait(fg->outputs(), result.value), generated++;
-            else (result.state == FrameGeneration::Result::Pending ? abandoned : none)++;
-            fg->release(item.slot);
-        }
-    });
+    };
+    uint32_t generated = 0, abandoned = 0, skipped = 0, off = 0, none = 0;
+    bool finished = true, working = true;
+    double memory[2]{};
     VkCommandBuffer cbs[2]{game.commands(), game.commands()};
     VkFenceCreateInfo signalled{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
     VkFence done[2];
     for (auto& fence : done) VK_TRY(vkCreateFence(game.gpu.device, &signalled, nullptr, &fence));
-    for (uint32_t i = 1; i <= frames; i++) {
-        const auto fence = done[i % 2];
-        VK_TRY(vkWaitForFences(game.gpu.device, 1, &fence, VK_TRUE, UINT64_MAX));
-        const auto slot = fg->acquire();
-        if (slot) {
-            VK_TRY(vkResetFences(game.gpu.device, 1, &fence));
-            game.submit(cbs[i % 2], [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *slot); }, fg->inputs(), slot->value, {}, 0, fence);
+    for (uint32_t first = 1; first <= frames && working; first += 1000) {
+        const uint32_t part = first / 1000 % 3 + 2;
+        const VkExtent2D output{size.width * part / 4 & ~1u, size.height * part / 4 & ~1u}, render{output.width * 2 / 3, output.height * 2 / 3};
+        fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120);
+        while (fg->state() == FrameGeneration::State::Starting) usleep(100);
+        xell.setMode(true, 0);
+        Line recorded, submitted;
+        std::thread presenter([&] {
+            for (Item item; (item = recorded.take()).number;) {
+                fg->enable(item.number / 100 % 2 == 0);
+                if (item.slot) fg->submit(item.slot, describe(item.number, false)), submitted.put(item);
+                else fg->skip(item.number), skipped++;
+            }
+            submitted.put({});
+        });
+        std::thread worker([&] {
+            for (Item item; (item = submitted.take()).number;) {
+                const auto result = fg->result(item.slot, item.number % 7 ? 5'000'000'000 : 0);
+                if (result.state == FrameGeneration::Result::Ready) finished &= game.wait(fg->outputs(), result.value), generated++;
+                else (result.state == FrameGeneration::Result::Pending ? abandoned : item.number / 100 % 2 ? off : none)++;
+                fg->release(item.slot);
+            }
+        });
+        for (uint32_t i = first; i <= std::min(frames, first + 999); i++) {
+            const auto fence = done[i % 2];
+            VK_TRY(vkWaitForFences(game.gpu.device, 1, &fence, VK_TRUE, UINT64_MAX));
+            const auto slot = fg->acquire();
+            if (slot) {
+                VK_TRY(vkResetFences(game.gpu.device, 1, &fence));
+                game.submit(cbs[i % 2], [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *slot); }, fg->inputs(), slot->value, {}, 0, fence);
+            }
+            recorded.put({slot, i});
+            usleep(i % 50 < 10 ? 0 : pace * 1000); // Now and then faster than the pictures come.
         }
-        recorded.put({slot, i});
-        usleep(i % 50 < 10 ? 0 : pace * 1000); // Now and then faster than the pictures come.
+        recorded.put({});
+        presenter.join(), worker.join();
+        for (uint32_t k = 0; k < 2; k++) // Two more that nobody waits for: the generator goes while they are in it.
+            if (const auto slot = fg->acquire()) {
+                VK_TRY(vkWaitForFences(game.gpu.device, 1, &done[k], VK_TRUE, UINT64_MAX));
+                VK_TRY(vkResetFences(game.gpu.device, 1, &done[k]));
+                game.submit(cbs[k], [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *slot); }, fg->inputs(), slot->value, {}, 0, done[k]);
+                fg->submit(slot, describe(first + 1000 + k, false));
+            }
+        VK_TRY(vkWaitForFences(game.gpu.device, 2, done, VK_TRUE, UINT64_MAX));
+        working = fg->state() == FrameGeneration::State::Ready;
+        if (!working) std::printf("failed after %u frames: %s\n", first, fg->reason());
+        working &= fg->finish();
+        fg.reset();
+        memory[first > 1] = videoMemory();
     }
-    recorded.put({});
-    presenter.join(), worker.join();
-    VK_TRY(vkQueueWaitIdle(game.queue));
-    const bool working = fg->state() == FrameGeneration::State::Ready;
-    std::printf("%u frames through three threads: %u generated, %u given back early, %u without a slot, %u not generated%s\n", frames, generated, abandoned, skipped, none,
-                working ? "" : fg->reason());
-    fg.reset();
+    std::printf("%u frames through three threads: %u generated, %u given back early, %u without a slot, %u while switched off, %u not generated; video memory without a generator %.0f MB, at the end %.0f\n",
+                frames, generated, abandoned, skipped, off, none, memory[0], memory[1]);
     xell.destroy();
     for (auto fence : done) vkDestroyFence(game.gpu.device, fence, nullptr);
     game.destroy(blank);
-    return working && finished && generated > frames / 4 && generated + abandoned + skipped + none == frames;
+    return working && finished && generated > frames / 5 && generated + abandoned + skipped + off + none == frames;
 }
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) return std::printf("usage: %s <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [width= height= scale=%% frames= pace=ms save=1, or cycles=, or threads=frames]\n", argv[0]), 1;
+    if (argc < 3) return std::printf("usage: %s <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [width= height= scale=%% or inwidth= inheight= frames= pace=ms save=1, or cycles=, or threads=frames]\n", argv[0]), 1;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::string folder = argv[1];
     Headless game;
     if (access((folder + "/libxess_fg.dll").c_str(), R_OK) || access(argv[2], R_OK) || !game.create()) return std::printf("skipped: no DLLs or no GPU\n"), 77;
     const VkExtent2D output{uint32_t(option(argc, argv, "width", 1280)), uint32_t(option(argc, argv, "height", 720))};
     const uint32_t scale = uint32_t(option(argc, argv, "scale", 67)), frames = uint32_t(option(argc, argv, "frames", 24)), pace = uint32_t(option(argc, argv, "pace", 0));
-    const VkExtent2D render{output.width * scale / 100, output.height * scale / 100};
+    const VkExtent2D render{uint32_t(option(argc, argv, "inwidth", int(output.width * scale / 100))), uint32_t(option(argc, argv, "inheight", int(output.height * scale / 100)))};
 
     std::string why;
     if (const int cycles = option(argc, argv, "cycles", 0)) {
@@ -355,7 +393,7 @@ int main(int argc, char** argv) {
     std::vector<double> answered, finished, quality;
     uint32_t none = 0;
     double off = 0; // From half the way.
-    double begin = now(), cpu = cpuTime();
+    double begin = now(), cpu = cpuTime(), compute = 0, graphics = 0;
     for (uint32_t i = 0; i < frames; i++) {
         const double frameStart = now();
         FrameGeneration::Slot* slot;
@@ -394,7 +432,10 @@ int main(int argc, char** argv) {
                 off = std::max({off, std::abs(way.disc - 0.5), std::abs(way.wall - 0.5)});
                 if (i < loop) std::printf("frame %u: generated %.1f dB, blend %.1f dB, repeated %.1f dB; disc at %.3f and wall at %.3f of the way\n", i, quality.back(),
                                           psnr(reinterpret_cast<uint8_t*>(blend.data()), real, colorBytes), psnr(last, real, colorBytes), way.disc, way.wall);
-                if (option(argc, argv, "save", 0) && i == loop - 1) save("generated.ppm", read.data, output.width, output.height), save("truth.ppm", real, output.width, output.height);
+                if (option(argc, argv, "save", 0) && i == loop - 1) {
+                    save("before.ppm", last, output.width, output.height), save("after.ppm", from.data, output.width, output.height);
+                    save("generated.ppm", read.data, output.width, output.height), save("truth.ppm", real, output.width, output.height);
+                }
             }
         } else {
             none++;
@@ -402,12 +443,16 @@ int main(int argc, char** argv) {
             if (fg->state() == FrameGeneration::State::Failed) return 1;
         }
         fg->release(slot);
-        if (i == loop) cpu = cpuTime(); // Without the comparisons above.
+        if (i == loop) cpu = cpuTime(), compute = gpuTime("compute"), graphics = gpuTime("gfx"); // Without the comparisons above.
         if (const double left = double(pace) - (now() - frameStart); left > 0) usleep(useconds_t(left * 1000));
     }
     std::printf("%ux%u from %ux%u, %u frames in %.0f ms: %zu generated, %u not. Median quality %.1f dB, worst %.1f dB\n", output.width, output.height, render.width, render.height,
                 frames, now() - begin, answered.size(), none, median(quality), quality.empty() ? 0 : *std::min_element(quality.begin(), quality.end()));
-    if (pace && frames > loop + 1) std::printf("%.2f ms of processor time per frame, all threads\n", (cpuTime() - cpu) / (frames - loop - 1));
+    if (pace && frames > loop + 1) {
+        const double count = frames - loop - 1;
+        std::printf("per frame: %.2f ms of processor time over all threads, %.2f ms on the GPU's compute queues, %.2f ms on its graphics queue; video memory %.0f MB\n",
+                    (cpuTime() - cpu) / count, (gpuTime("compute") - compute) / count, (gpuTime("gfx") - graphics) / count, videoMemory());
+    }
     std::printf("from submit() to the answer %.2f ms (95%% %.2f), to the finished picture %.2f ms (95%% %.2f)\n", median(answered), median(answered, 0.95), median(finished), median(finished, 0.95));
     fg.reset();
     xell.destroy();

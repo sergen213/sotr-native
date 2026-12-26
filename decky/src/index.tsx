@@ -44,7 +44,7 @@ async function changeOptions(previous?: Ready): Promise<Ready> {
     const changed = "Launch Options changed in Steam. Check them before trying again.";
     if (options !== previous.options) throw new Error(changed);
     if (!previous.enabled) {
-      const error = await bounded(install(), 70000, "Installer didn’t respond. Launch Options were not changed.");
+      const error = await bounded(install(), 190000, "Installer didn’t respond. Launch Options were not changed.");
       if (error !== "") throw new Error(error || "Installation failed.");
       if (await readOptions() !== options) throw new Error(changed);
     }

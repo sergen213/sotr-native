@@ -23,13 +23,13 @@ public:
     };
 
     // The scene arrived before the generated flip. Equal halves without an idle GPU, then the
-    // earliest pair. `shortest` is the least time per image, `rest` the work between two scenes.
-    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t now) {
+    // earliest pair. `shortest` is the least time per image, `rest` the work between two scenes,
+    // `beside` how long the generated image takes elsewhere: without a scene to work on, the queue idles.
+    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t now) {
         const auto &sum = sums(count, now);
-        const auto total = sum.back() + rest;
         const auto half = [&](Cuts c) {
             const auto between = sum[c.real] - sum[c.generated];
-            return std::max(between, total - between);
+            return std::max(between, sum.back() + rest + std::max(beside, sum[c.generated]) - sum[c.generated] - between);
         };
         Cuts best{0, count / 2};
         for (unsigned a = 0; a <= count; ++a)

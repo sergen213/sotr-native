@@ -100,7 +100,9 @@ struct FrameGeneration::Impl final : Screen {
     std::thread thread;
 
     Impl(D3d12* d3d, _xell_context_handle_t* xell, const char* from, VkExtent2D out, VkExtent2D in, bool reversed, uint32_t rate)
-        : dx(d3d), latency(xell), folder(from), output(out), render(in), reversedDepth(reversed), hertz(rate), thread([this] { run(); }) {}
+        : dx(d3d), latency(xell), folder(from), output(out), render(in), reversedDepth(reversed), hertz(rate), 
+          // A lambda of this class would show in the names that the layer exports.
+          thread(+[](void* self) { static_cast<Impl*>(self)->run(); }, static_cast<void*>(this)) {}
     ~Impl() {
         thread.join();
         if (!dx) return;
