@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/prctl.h>
 #include <thread>
 
 // xell_d3d12.h wants Windows' d3d12.h for this one function.
@@ -89,6 +90,7 @@ const char* Xell::reason(int result) {
 
 int Xell::create(ID3D12Device* device) {
     if (handle) return XELL_RESULT_SUCCESS;
+    if (!*dll.version) return XELL_RESULT_ERROR_UNINITIALIZED; // load() did not succeed.
     const int result = call(dll.xellD3D12CreateContext, device, &handle);
     if (result < 0 || !handle) {
         handle = nullptr;
@@ -124,7 +126,10 @@ int Xell::mode(bool& lowLatency, uint32_t& minimumIntervalUs) const {
 int Xell::sleep(uint32_t frame) {
     if (!handle) return XELL_RESULT_ERROR_INVALID_CONTEXT;
     asked = 1;
+    const int slack = prctl(PR_GET_TIMERSLACK);
+    prctl(PR_SET_TIMERSLACK, 1); // XeLL adds a late end to every frame: with Linux' usual 50 us, 60 fps become 59.6.
     const int result = call(dll.xellSleep, handle, frame);
+    prctl(PR_SET_TIMERSLACK, slack);
     asked = 0;
     return result;
 }
