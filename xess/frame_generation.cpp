@@ -49,7 +49,7 @@ MSABI void logMessage(const char* message, xefg_swapchain_logging_level_t, void*
 struct FrameGeneration::Impl final : Screen {
     static constexpr uint32_t slotCount = 4;
     struct Entry : Slot {
-        enum { Free, Filling, Queued, Done } use = Free;
+        enum { Free, Filling, Queued, Abandoned, Done } use = Free; // Abandoned: queued, but nobody wants the result.
         D3d12::Picture colorPicture, depthPicture, motionPicture, generatedPicture;
         Com<ID3D12CommandAllocator> allocator;
         uint64_t busyUntil = 0; // On `fence`: D3D12 is done with all of it.
@@ -70,7 +70,7 @@ struct FrameGeneration::Impl final : Screen {
         uint32_t number;
     };
     std::deque<Job> queued;
-    bool stopping = false;
+    bool stopping = false, ended = false;
     std::atomic<State> state = State::Starting;
     std::string why;
     Entry entries[slotCount];
@@ -100,11 +100,6 @@ struct FrameGeneration::Impl final : Screen {
     Impl(D3d12* d3d, _xell_context_handle_t* xell, const char* from, VkExtent2D out, VkExtent2D in, bool reversed, uint32_t rate)
         : dx(d3d), latency(xell), folder(from), output(out), render(in), reversedDepth(reversed), hertz(rate), thread([this] { run(); }) {}
     ~Impl() {
-        {
-            std::lock_guard hold(lock);
-            stopping = true;
-        }
-        changed.notify_all();
         thread.join();
         if (!dx) return;
         for (auto& e : entries)
@@ -131,7 +126,7 @@ struct FrameGeneration::Impl final : Screen {
     }
     bool failed(std::string reason) {
         std::lock_guard hold(lock);
-        why = std::move(reason);
+        if (why.empty()) why = std::move(reason); // The first one counts, and callers may hold on to it.
         return false;
     }
     bool failed(const char* what, xefg_swapchain_result_t result) { return failed(std::string(what) + ": " + describe(result)); }
@@ -288,16 +283,29 @@ struct FrameGeneration::Impl final : Screen {
             }
             if (!job.entry) continue;
             if (!working) job.entry->result = {Result::None, 0, why.c_str()};
-            job.entry->use = Entry::Done;
+            job.entry->use = job.entry->use == Entry::Abandoned ? Entry::Free : Entry::Done;
             changed.notify_all();
         }
         stop();
+        {
+            std::lock_guard hold(lock);
+            ended = true;
+        }
+        changed.notify_all();
     }
 };
 
 FrameGeneration::FrameGeneration(D3d12* dx, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz)
     : impl(std::make_unique<Impl>(dx, latency, folder, output, render, reversedDepth, hertz)) {}
-FrameGeneration::~FrameGeneration() = default;
+FrameGeneration::~FrameGeneration() {
+    if (!finish()) static_cast<void>(impl.release()); // The thread may still come back to it.
+}
+bool FrameGeneration::finish(uint64_t nanoseconds) {
+    std::unique_lock hold(impl->lock);
+    impl->stopping = true;
+    impl->changed.notify_all();
+    return impl->changed.wait_for(hold, std::chrono::nanoseconds(nanoseconds), [&] { return impl->ended; });
+}
 FrameGeneration::State FrameGeneration::state() const { return impl->state; }
 const char* FrameGeneration::reason() const {
     std::lock_guard hold(impl->lock);
@@ -343,6 +351,7 @@ FrameGeneration::Result FrameGeneration::result(Slot* slot, uint64_t nanoseconds
 }
 void FrameGeneration::release(Slot* slot) {
     std::lock_guard hold(impl->lock);
-    static_cast<Impl::Entry*>(slot)->use = Impl::Entry::Free;
+    auto& use = static_cast<Impl::Entry*>(slot)->use;
+    use = use == Impl::Entry::Queued ? Impl::Entry::Abandoned : Impl::Entry::Free;
 }
 } // namespace sotr

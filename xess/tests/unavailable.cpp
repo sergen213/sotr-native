@@ -39,6 +39,7 @@ void failed(const char* what, const char* folder) {
     for (int i = 0; i < 5000 && fg.state() == FrameGeneration::State::Starting; i++) usleep(1000);
     assert(fg.state() == FrameGeneration::State::Failed && *fg.reason() && !fg.acquire());
     std::printf("%s: %s\n", what, fg.reason());
+    assert(fg.finish());
 }
 } // namespace
 
