@@ -26,16 +26,15 @@ public:
     };
 
     // The scene arrived before the first flip. Equal parts without an idle GPU, then the
-    // earliest flips. `shortest` is the least time per image, `rest` the work between two scenes,
-    // `beside` how long the generated images take elsewhere: without a scene to work on, the queue idles.
-    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t now, unsigned images = 1) {
+    // earliest flips. `shortest` is the least time per image, `rest` the work between two scenes.
+    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t now, unsigned images = 1) {
         const auto &sum = sums(count, now);
         struct Choice {
             Cuts cuts;
             uint64_t longest; // Time between two flips.
         };
         const auto choice = [&](unsigned a, unsigned b) {
-            Choice c{{a, b}, sum.back() + rest + std::max(beside, sum[a]) - sum[b]};
+            Choice c{{a, b}, sum.back() + rest + sum[a] - sum[b]};
             auto last = sum[a];
             for (unsigned i = 1; i <= images; ++i) {
                 if (i < images) { // The cut next to an equal share.
@@ -63,7 +62,8 @@ public:
         return best.cuts;
     }
 
-    // `sent` flips are out: as much as fits before the next one, and before each one that follows `step` later.
+    // `sent` flips are out: as much as fits before the next one, and before each one that follows `step` later. Also for
+    // a generator that works beside the queue: it starts on a scene when that is complete, so none of it waits longer.
     Cuts late(unsigned count, uint64_t remaining, uint64_t now, uint64_t step = 0, unsigned images = 1, unsigned sent = 1) {
         if (!newest) return {};
         const auto &sum = sums(count, now);
@@ -73,6 +73,14 @@ public:
             cuts.flip(i, images) = b;
         }
         return cuts;
+    }
+
+    // The longest single buffer.
+    uint64_t longest(unsigned count, uint64_t now) {
+        const auto &sum = sums(count, now);
+        uint64_t result = 0;
+        for (unsigned i = 0; i < count; ++i) result = std::max(result, sum[i + 1] - sum[i]);
+        return result;
     }
 
     // Whether scenes with this many buffers were measured lately.

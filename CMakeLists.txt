@@ -252,7 +252,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_present PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
     set_target_properties(test_present PROPERTIES ENABLE_EXPORTS ON) # present.cpp looks SDL up by name.
     add_test(NAME presentation COMMAND test_present)
-    set_tests_properties(presentation PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(presentation PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON) # It measures time.
     add_executable(test_culling tests/culling.cpp culling.cpp memory.cpp completion.cpp ${VOLK_DIR}/volk.c ${CMAKE_CURRENT_BINARY_DIR}/caster_cull.comp.h)
     target_include_directories(test_culling PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
     target_compile_definitions(test_culling PRIVATE VK_NO_PROTOTYPES)

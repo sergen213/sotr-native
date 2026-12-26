@@ -22,28 +22,22 @@ bool splits() {
     // Cutting by number put nearly all work on one side and halved the frame rate.
     const uint64_t light[]{600, 700, 900, 800, 1000, 5500, 200, 3000};
     SceneSplit split;
-    auto cuts = split.early(8, 0, 150, 0, 0);
+    auto cuts = split.early(8, 0, 150, 0);
     split.measure(8, play(light, cuts), cuts, 0);
-    cuts = split.early(8, 0, 150, 0, 1);
+    cuts = split.early(8, 0, 150, 1);
     const auto between = sum(light, cuts.generated, cuts.real), whole = sum(light, 0, 8) + 150;
     if (std::max(between, whole - between) > whole * 53 / 100) {
         std::fprintf(stderr, "Uneven halves: %llu of %llu\n", static_cast<unsigned long long>(between), static_cast<unsigned long long>(whole));
         return false;
     }
     // With room below the display's limit nothing may delay the pair.
-    cuts = split.early(8, 9000, 150, 0, 1);
+    cuts = split.early(8, 9000, 150, 1);
     if (cuts.generated || std::max(sum(light, 0, cuts.real), whole - sum(light, 0, cuts.real)) > 9000) {
         std::fputs("Delayed the pair without need\n", stderr);
         return false;
     }
-    // XeSS works on the image beside the queue. Without enough scene in front of the flip the queue would idle.
-    cuts = split.early(8, 0, 150, 2500, 1);
-    if (sum(light, 0, cuts.generated) + whole * 4 / 100 < 2500) {
-        std::fputs("Left the queue idle while XeSS works\n", stderr);
-        return false;
-    }
     // More geometry buffers than ever measured: the upscaler stays in the last but two.
-    const auto more = split.early(12, 0, 150, 0, 1);
+    const auto more = split.early(12, 0, 150, 1);
     if (more.real != 11 && more.real != 10) {
         std::fprintf(stderr, "Lost the end of the scene: %u of 12\n", more.real);
         return false;
@@ -80,20 +74,21 @@ bool pieces() {
     costs[30] = 2600; // Ray tracing cannot be cut.
     costs[38] = 1500;
     const auto whole = sum(costs, 0, 40) + 150;
-    const auto longest = [&](SceneSplit::Cuts c, uint64_t beside) {
-        uint64_t result = whole + std::max(beside, sum(costs, 0, c.generated)) - sum(costs, 0, c.real);
+    const auto longest = [&](SceneSplit::Cuts c) {
+        uint64_t result = whole + sum(costs, 0, c.generated) - sum(costs, 0, c.real);
         for (unsigned i = 1; i <= 3; ++i) result = std::max(result, sum(costs, c.flip(i - 1, 3), c.flip(i, 3)));
         return result;
     };
     SceneSplit split;
-    auto cuts = split.early(40, 0, 150, 0, 0, 3);
+    auto cuts = split.early(40, 0, 150, 0, 3);
     if (!(cuts.generated <= cuts.between[0] && cuts.between[0] <= cuts.between[1] && cuts.between[1] <= cuts.real)) return fail("flips out of order");
     split.measure(40, play(costs, cuts), cuts, 0);
-    cuts = split.early(40, 0, 150, 0, 1, 3);
-    if (longest(cuts, 0) > whole * 30 / 100) return fail("a flip waits behind a long piece");
-    if (split.early(40, whole, 150, 0, 1, 3).generated) return fail("delayed without need");
-    // The images come from elsewhere, 4 of 13 ms after the scene.
-    if (const auto c = split.early(40, 0, 150, 4000, 1, 3); longest(c, 4000) > whole * 36 / 100) return fail("the queue idles");
+    cuts = split.early(40, 0, 150, 1, 3);
+    if (longest(cuts) > whole * 30 / 100) return fail("a flip waits behind a long piece");
+    if (split.early(40, whole, 150, 1, 3).generated) return fail("delayed without need");
+    // XeSS starts when the scene is complete, so it goes in front of the first flips that have room for it.
+    if (split.longest(40, 1) != 2600) return fail("lost the longest piece");
+    if (const auto c = split.late(40, 4000, 1, 4000, 3, 0); c != SceneSplit::Cuts{20, 40, {30, 40}}) return fail("the scene stays behind for XeSS");
     // Two flips are out. The next one is 700 away, and the last one 1000 behind it.
     if (split.late(40, 700, 1, 1000, 3, 2) != SceneSplit::Cuts{0, 8, {0, 3}}) return fail("a late scene missed the remaining time");
     if (split.late(40, 700, 1, 1000, 3, 3) != SceneSplit::Cuts{0, 3}) return fail("a scene behind the last generated flip");
@@ -105,7 +100,7 @@ bool pieces() {
     }
     // The most buffers there can be, on every frame of the game's thread.
     const auto start = std::chrono::steady_clock::now();
-    split.early(SceneSplit::limit, 0, 150, 0, 1, 3);
+    split.early(SceneSplit::limit, 0, 150, 1, 3);
     if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(5)) return fail("the cuts take too long");
     return true;
 }
