@@ -148,7 +148,7 @@ bool cycle(const Headless& game, const char* folder, const char* library, VkExte
     if (!dx) return std::printf("cycle %d: %s\n", number, why.c_str()), false;
     const double device = now();
     Xell xell;
-    if (xell.create(dx->device())) return std::printf("cycle %d: no XeLL\n", number), false;
+    if (!Xell::load(folder) || xell.create(dx->device())) return std::printf("cycle %d: no XeLL\n", number), false;
     const double latency = now();
     auto fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120);
     while (fg->state() == FrameGeneration::State::Starting) usleep(100);
@@ -200,7 +200,6 @@ int main(int argc, char** argv) {
     const VkExtent2D render{output.width * scale / 100, output.height * scale / 100};
 
     std::string why;
-    if (!Xell::load(folder.c_str())) return 1;
     if (const int cycles = option(argc, argv, "cycles", 0)) {
         for (int i = 0; i < cycles; i++)
             if (!cycle(game, folder.c_str(), argv[2], output, i)) return 1;
@@ -210,6 +209,7 @@ int main(int argc, char** argv) {
     auto dx = D3d12::create(game.gpu, argv[2], why);
     if (!dx) return std::printf("skipped: %s\n", why.c_str()), 77;
     Xell xell;
+    if (!Xell::load(folder.c_str())) return 1; // It imports from the DXGI that comes with D3D12.
     if (int r = xell.create(dx->device())) return std::printf("XeLL: %s\n", Xell::reason(r)), 1;
 
     double start = now();
