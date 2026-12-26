@@ -103,6 +103,17 @@ void notify(Module& module, uint32_t reason) {
     if (module.entry && module.threadCalls) module.entry(module.image.base, reason, nullptr);
 }
 
+// A thread begins (2) or ends (3). Windows never runs two of these at once, nor while a DLL starts.
+void tellModules(std::span<Module* const> present, uint32_t reason) {
+    if (present.empty()) return;
+    std::lock_guard lock(loading);
+    for (auto module : present)
+        if (module->state == Module::ready) {
+            auto run = [&] { notify(*module, reason); };
+            guarded([](void* p) { (*static_cast<decltype(run)*>(p))(); }, &run);
+        }
+}
+
 void* threadData(const Module& module) {
     if (!module.tlsSize) return nullptr;
     auto data = static_cast<uint8_t*>(std::aligned_alloc(64, (module.tlsSize + 63) & ~size_t(63)));
@@ -116,9 +127,7 @@ struct ThreadEnd {
     ~ThreadEnd() {
         // Windows does not detach the thread that ends the process either.
         if (!armed || getpid() == gettid()) return;
-        for (auto module : modules())
-            if (module->state == Module::ready)
-                guarded([](void* m) { notify(*static_cast<Module*>(m), 3); }, module);
+        tellModules(modules(), 3);
         {
             std::lock_guard lock(registry);
             std::erase(threads, self);
@@ -187,12 +196,18 @@ void bind(const Module& module, const Headers& headers) {
         auto from = at<uint64_t>(module, names);
         auto to = at<void*>(module, addresses);
         for (; *from; ++from, ++to) {
-            auto ordinal = *from >> 63;
-            auto name = ordinal ? "(an ordinal)" : at<char>(module, *from + 2);
-            if (auto found = ordinal ? nullptr : standIn(name)) *to = found;
+            const char *library = at<char>(module, dll), *name = at<char>(module, *from + 2);
+            void* found;
+            if (*from >> 63) { // By number, which we call "some.dll#7".
+                auto& numbered = *new std::string(library); // Lives as long as the trap that names it.
+                numbered += "#" + std::to_string(*from & 0xffff);
+                name = numbered.c_str() + std::strlen(library);
+                found = standIn(numbered.c_str());
+            } else found = standIn(name);
+            if (found) *to = found;
             else if (trap) {
-                *to = traps.add(at<char>(module, dll), name);
-                trace("%s wants %s!%s", module.name.c_str(), at<char>(module, dll), name);
+                *to = traps.add(library, name);
+                trace("%s wants %s!%s", module.name.c_str(), library, name);
             }
         }
     };
@@ -417,8 +432,7 @@ void enterThread() {
     syscall(SYS_arch_prctl, ARCH_SET_GS, thread);
     self = thread;
     threadEnd.armed = true;
-    for (auto module : present)
-        if (module->state == Module::ready) guarded([](void* m) { notify(*static_cast<Module*>(m), 2); }, module);
+    tellModules(present, 2);
 }
 
 uint32_t& lastError() {
@@ -428,6 +442,7 @@ uint32_t& lastError() {
 
 // Weak like the tables above: exceptions.cpp also cleans up after the exceptions it ends.
 [[gnu::weak]] bool guarded(void (*body)(void*), void* context) {
+    FloatState floats;
     enterThread();
     struct Scope : Guard {
         ~Scope() { innermost = outer; }

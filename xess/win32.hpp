@@ -76,6 +76,15 @@ inline std::string narrow(const char16_t* s) { return s ? narrow(std::u16string_
 std::string windowsPath(std::string_view linuxPath);
 std::string linuxPath(std::string_view windowsPath);
 
+// Puts the thread's floating point control back, also when a DLL's call ends in the middle.
+struct FloatState {
+    uint32_t vector;
+    uint16_t x87;
+    FloatState() { asm("stmxcsr %0; fnstcw %1" : "=m"(vector), "=m"(x87)); }
+    ~FloatState() { asm("ldmxcsr %0; fldcw %1; cld" : : "m"(vector), "m"(x87)); }
+    FloatState(const FloatState&) = delete;
+};
+
 // What a handle stands for. Its number is that of a Linux file descriptor, never 0, and CloseHandle closes it.
 struct Handle {
     enum Kind { event, thread, file } kind;

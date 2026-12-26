@@ -16,19 +16,16 @@ if(BUILD_TESTING)
     add_executable(test_xess_windows ${here}/windows.cpp)
     target_link_libraries(test_xess_windows PRIVATE sotr_xess)
     add_test(NAME xess_windows COMMAND test_xess_windows)
-    # Loads a small DLL of our own. Skipped without a compiler for one.
-    find_program(CLANG_FOR_DLL clang)
-    find_program(LINKER_FOR_DLL lld-link)
-    find_program(DLLTOOL_FOR_DLL NAMES llvm-dlltool)
-    if(CLANG_FOR_DLL AND LINKER_FOR_DLL AND DLLTOOL_FOR_DLL)
+    # Loads a small DLL of our own. Skipped without mingw-w64 to make it.
+    find_program(MINGW_CC x86_64-w64-mingw32-gcc)
+    find_program(MINGW_DLLTOOL x86_64-w64-mingw32-dlltool)
+    if(MINGW_CC AND MINGW_DLLTOOL)
         set(dll ${CMAKE_CURRENT_BINARY_DIR}/xess_test.dll)
-        foreach(part now later)
-            add_custom_command(OUTPUT ${part}.lib COMMAND ${DLLTOOL_FOR_DLL} -m i386:x86-64 -d ${here}/${part}.def -l ${part}.lib DEPENDS ${here}/${part}.def)
-        endforeach()
         add_custom_command(OUTPUT ${dll}
-            COMMAND ${CLANG_FOR_DLL} --target=x86_64-pc-windows-msvc -O1 -ffreestanding -funwind-tables -fms-extensions -w -c ${here}/dll.c -o xess_test.obj
-            COMMAND ${LINKER_FOR_DLL} /nologo /dll /nodefaultlib /entry:DllMain /include:_tls_used /delayload:later.dll /out:${dll} xess_test.obj now.lib later.lib
-            DEPENDS ${here}/dll.c now.lib later.lib VERBATIM)
+            COMMAND ${MINGW_DLLTOOL} -d ${here}/now.def -l now.lib
+            COMMAND ${MINGW_DLLTOOL} -d ${here}/later.def -y later.lib
+            COMMAND ${MINGW_CC} -O1 -ffreestanding -nostdlib -shared -Wl,-e,DllMain -Wl,--dynamicbase ${here}/dll.c now.lib later.lib -lgcc -o ${dll}
+            DEPENDS ${here}/dll.c ${here}/now.def ${here}/later.def VERBATIM)
         add_custom_target(xess_test_dll ALL DEPENDS ${dll})
         add_dependencies(test_xess_host xess_test_dll)
     endif()
