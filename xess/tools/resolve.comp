@@ -62,9 +62,10 @@ void main() {
     }
     vec3 now = sum / weights, spread = sqrt(max(square - mean * mean, 0.0));
     vec2 past = uv + motion;
-    vec4 history = sharp(historyIn, past);
     bool lost = mode == 1u || any(lessThan(past, vec2(0))) || any(greaterThan(past, vec2(1)));
-    float known = lost ? 0.0 : history.a;
+    // In the first frame the history holds anything, also NaN, which no weight of zero removes.
+    vec4 history = lost ? vec4(now, 0.0) : sharp(historyIn, past);
+    float known = history.a;
     if (mode == 0u) { // The past may show something else: keep what the neighbours allow, and believe it less.
         vec3 allowed = clamp(history.rgb, mean - spread, mean + spread);
         known = min(known, 12.0) * exp(-20.0 * distance(allowed, history.rgb));
