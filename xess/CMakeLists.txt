@@ -12,6 +12,6 @@ endif()
 set(XESS_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../../XeSS_SDK_3.0.2" CACHE PATH "Intel XeSS SDK 3.0.2, unpacked")
 
 # One file per part, so that each part can change on its own.
-foreach(part host streams super_resolution frame_generation)
+foreach(part host streams super_resolution frame_generation latency)
     include(${part}.cmake OPTIONAL)
 endforeach()

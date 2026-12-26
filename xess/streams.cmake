@@ -39,6 +39,11 @@ if(BUILD_TESTING)
         # Exceptions live on the real stack, which AddressSanitizer would otherwise replace by one on the heap.
         set_tests_properties(xess_${name} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
     endfunction()
+    # Needs Intel's DLLs, but no graphics card. Skipped without them.
+    add_executable(test_xess_calls ${here}/calls.cpp)
+    target_link_libraries(test_xess_calls PRIVATE sotr_xess)
+    add_test(NAME xess_calls COMMAND test_xess_calls ${XESS_SDK}/bin)
+    set_tests_properties(xess_calls PROPERTIES SKIP_RETURN_CODE 77)
     test_with_dlls(exceptions "exceptions_frames.obj;exceptions.lib")
     test_with_dlls(streams "streams.lib;exceptions.lib" ${here}/streams.def)
 endif()

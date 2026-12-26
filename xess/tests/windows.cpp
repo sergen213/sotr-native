@@ -95,6 +95,18 @@ void numbers() {
     CHECK(*windows<const char** MSABI()>("localeconv")()[0] == '.');
 }
 
+// The DLLs mix the counters of kernel32 and the C++ library.
+void clocks() {
+    int64_t frequency, before, after;
+    windows<int MSABI(int64_t*)>("QueryPerformanceFrequency")(&frequency);
+    auto counter = windows<int MSABI(int64_t*)>("QueryPerformanceCounter");
+    CHECK(frequency == 10'000'000 && windows<int64_t MSABI()>("_Query_perf_frequency")() == frequency);
+    counter(&before);
+    const auto between = windows<int64_t MSABI()>("_Query_perf_counter")();
+    counter(&after);
+    CHECK(before <= between && between <= after && after - before < frequency);
+}
+
 void events() {
     auto automatic = createEvent(nullptr, 0, 1, nullptr), manual = createEvent(nullptr, 1, 0, nullptr);
     CHECK(wait(automatic, 0) == 0 && wait(automatic, 1) == 258 && wait(manual, 0) == 258);
@@ -326,6 +338,7 @@ void absent() {
 } // namespace
 
 int main() {
+    clocks();
     text();
     printing();
     numbers();

@@ -1066,7 +1066,9 @@ enum : uint32_t { notVisible = 1, ambiguous = 2 };
 // Null when the object has no such base class, or more than one. `object` is where its virtual table pointer is.
 MSABI void* castObject(void* object, int32_t tableOffset, const char* sourceType, const char* targetType) {
     if (!object) return nullptr;
-    const auto& locator = *read<const Locator* const*>(object)[-1];
+    const Locator* const described = read<const Locator* const*>(object)[-1];
+    if (!described) return nullptr; // An object of the stand-ins.
+    const Locator& locator = *described;
     const uint8_t* base = at<const uint8_t>(&locator, -uint64_t(locator.self));
     uint8_t* whole = static_cast<uint8_t*>(object) - locator.offset;
     if (locator.constructor) whole -= read<int32_t>(object, -int64_t(locator.constructor));
