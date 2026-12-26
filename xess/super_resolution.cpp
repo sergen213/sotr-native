@@ -1,5 +1,6 @@
 #include "super_resolution.hpp"
 #include "host.hpp"
+#include "root_signature.hpp"
 #include "vulkan_abi.hpp"
 #include "../sync.hpp"
 
@@ -45,6 +46,7 @@ constexpr float exposure = 1;
 bool Xess::load(const char* folder) {
     static const bool loaded = [&] {
         host::provide(vulkanExports());
+        host::provide(rootSignatureExports());
         auto* module = host::load((std::string(folder) + "/libxess.dll").c_str());
         if (!module) return false;
         bool complete = true;
@@ -118,23 +120,19 @@ int Xess::create(const Device& device, VkExtent2D from, VkExtent2D to) {
 
 int Xess::ready() {
     if (state != Building) return state == Ready ? 1 : XESS_RESULT_ERROR_UNINITIALIZED;
-    const int result = dll.xessGetPipelineBuildStatus(context);
-    return result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS ? 0 : result < 0 ? result : initialize();
-}
-
-int Xess::initialize() {
+    int result = dll.xessGetPipelineBuildStatus(context);
+    if (result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS) return 0;
     xess_vk_init_params_t init{};
     init.outputResolution = {output.width, output.height};
     init.initFlags = flags;
     // The strictest setting whose range has our size. The game rounds 1.7 down where Intel rounds up.
-    int result = XESS_RESULT_ERROR_INVALID_ARGUMENT;
     for (int setting = XESS_QUALITY_SETTING_AA; setting >= XESS_QUALITY_SETTING_ULTRA_PERFORMANCE && !init.qualitySetting; --setting) {
         Sizes range;
         if (sizes(output, Quality(setting), range) >= 0 && render.width >= range.smallest.width && render.height >= range.smallest.height &&
             render.width <= range.largest.width && render.height <= range.largest.height)
             init.qualitySetting = xess_quality_settings_t(setting);
     }
-    if (init.qualitySetting) result = dll.xessVKInit(context, &init);
+    if (result >= 0) result = init.qualitySetting ? dll.xessVKInit(context, &init) : XESS_RESULT_ERROR_INVALID_ARGUMENT;
     if (result >= 0) result = dll.xessSetVelocityScale(context, float(render.width), float(render.height));
     state = result < 0 ? Failed : Ready;
     return result < 0 ? result : 1;
@@ -142,8 +140,6 @@ int Xess::initialize() {
 
 int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image& color, const Image& depth, const Image& motion,
                    const Image& target, bool reset) {
-    if (state == Building)
-        if (const int result = initialize(); result < 0) return result;
     if (state != Ready) return XESS_RESULT_ERROR_UNINITIALIZED;
 
     constexpr auto readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

@@ -388,9 +388,9 @@ Score run(Gpu& gpu, const Options& options) {
         int result = scaler.create(gpu.layer, render, output);
         phase = "ready()";
         const auto created = passed();
-        while (result >= 0 && !(result = scaler.ready())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        while (result >= 0 && !(result = scaler.ready()) && passed() < 10000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         std::printf("XeSS %ux%u -> %ux%u: %d, created in %.1f ms, ready after %.1f ms\n", render.width, render.height, output.width, output.height, result, created, passed());
-        if (result < 0) return {};
+        if (result <= 0) return {};
     }
     double milliseconds = 0;
     int timed = 0;
