@@ -41,6 +41,7 @@ struct Output {
 };
 Output temporal(const Device&, VkCommandBuffer, const TemporalFrame&);
 Image generate(VkCommandBuffer); // For the frame upscaled last. No view when there is nothing to show yet.
+void destroyGeneration(); // The GPU no longer uses it. Made again when a frame asks for it.
 void destroyTemporal();
 
 constexpr uint32_t shadowCascades = 4;

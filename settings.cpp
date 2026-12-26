@@ -4,19 +4,32 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <unistd.h>
 
 namespace sotr {
 namespace {
-// Pack the upscaler and the levels of shadows and light into two bits each.
-constexpr unsigned bit(Feature f) { return 1u << (unsigned(f) + (f > Upscaling) + (f > SunShadows) + (f > IndirectLight)); }
-constexpr unsigned fsrMask = 3u * bit(Upscaling), shadowMask = 3u * bit(SunShadows), lightMask = 3u * bit(IndirectLight);
-constexpr unsigned fsr4Bit = 2u * bit(Upscaling);
-static_assert((fsrMask & bit(Generation)) == 0 && (shadowMask & bit(AntiLag)) == 0 && (lightMask & bit(Reflections)) == 0);
-constexpr unsigned shadowLevel(unsigned flags) { return (flags & shadowMask) / bit(SunShadows); }
-constexpr unsigned lightLevel(unsigned flags) { return (flags & lightMask) / bit(IndirectLight); }
-std::atomic<unsigned> available{};
-std::atomic<bool> fsr4Failed{};
+// All choices share one word, so that the renderer never sees half of a change.
+constexpr unsigned widths[]{3, 2, 2, 2, 1, 1, 1, 2, 1};
+constexpr unsigned highest[]{XessUpscaler, XessGenerator, 3, XeLL, 1, 1, 1, 3, 1};
+static_assert(std::size(widths) == FeatureCount && std::size(highest) == FeatureCount);
+constexpr unsigned shift(Feature f) {
+    unsigned bits = 0;
+    for (unsigned i = 0; i < f; ++i) bits += widths[i];
+    return bits;
+}
+constexpr unsigned get(unsigned flags, Feature f) { return flags >> shift(f) & ((1u << widths[f]) - 1); }
+constexpr unsigned with(unsigned flags, Feature f, unsigned choice) {
+    return (flags & ~(((1u << widths[f]) - 1) << shift(f))) | choice << shift(f);
+}
+static_assert(get(with(~0u, Generation, XessGenerator), Generation) == XessGenerator && get(with(0, Upscaling, 7), Generation) == 0);
+
+std::atomic<Abilities> able{};
+// Choices that failed in this session. Only the rows up to Latency have some that can.
+std::atomic<unsigned> withdrawn{};
+constexpr unsigned bit(Feature f, unsigned choice) { return 1u << (f * 8 + choice); }
+static_assert(Latency * 8 + XeLL < 32);
+
 std::filesystem::path settingsFile() {
     if (auto* root = std::getenv("XDG_CONFIG_HOME"); root && *root == '/')
         return std::filesystem::path(root) / "sotr-native.conf";
@@ -33,14 +46,17 @@ bool optIn(const char* name) {
     return value && value[0] == '1' && value[1] == '\0';
 }
 Settings readSettings() {
-    // Pacing the extra present can reduce even the total frame rate.
-    unsigned fsr = 1, generation = optIn("SOTR_FG"), shadows = 1, level = 0, antiLag = optIn("SOTR_ANTILAG");
+    // Every generated image costs GPU time, which can lower even the total frame rate.
+    unsigned upscaler = Fsr3, generation = optIn("SOTR_FG"), shadows = 1, level = 0, latency = optIn("SOTR_ANTILAG");
     unsigned cortao = 0, adaptive = 0, diagnostics = 0, light = 0, reflections = 0;
     RenderScale scale{0, 0};
     const struct { const char* key; unsigned& value; } fields[] = {
-        {"fsr", fsr}, {"generation", generation}, {"shadows", shadows}, {"quality", scale.quality}, {"restore", scale.restore},
-        {"shadow_quality", level}, {"anti_lag", antiLag}, {"cortao", cortao}, {"adaptive_rays", adaptive}, {"diagnostics", diagnostics},
-        {"global_illumination", light}, {"reflections", reflections}};
+        {"upscaler", upscaler}, {"frame_generation", generation}, {"low_latency", latency},
+        {"shadows", shadows}, {"quality", scale.quality}, {"restore", scale.restore}, {"shadow_quality", level},
+        {"cortao", cortao}, {"adaptive_rays", adaptive}, {"diagnostics", diagnostics},
+        {"global_illumination", light}, {"reflections", reflections},
+        // Up to 0.4.0, with the same numbers. Saving replaces them.
+        {"fsr", upscaler}, {"generation", generation}, {"anti_lag", latency}};
     auto file = settingsFile();
     if (auto* in = std::fopen(file.c_str(), "r")) {
         char key[32];
@@ -50,18 +66,29 @@ Settings readSettings() {
                 if (!std::strcmp(field.key, key)) field.value = value;
         std::fclose(in);
     }
-    if (fsr > 3 || generation > unsigned(fsr != 0) || shadows > 1) {
-        fsr = shadows = 1;
+    if (upscaler > highest[Upscaling] || generation > (upscaler ? highest[Generation] : 0u) || shadows > 1) {
+        upscaler = Fsr3;
+        shadows = 1;
         generation = optIn("SOTR_FG");
         cortao = adaptive = diagnostics = level = light = reflections = 0;
         scale = {0, 0};
     }
-    if (scale.quality < 200 || scale.quality > 1000 || scale.restore < 200 || scale.restore > 1000) scale = {};
+    // XeSS goes down to a ninth of the pixels.
+    if (scale.quality < 100 || scale.quality > 1000 || scale.restore < 100 || scale.restore > 1000) scale = {};
     if (level < 1 || level > 3) level = 2;
     if (light > 3) light = 0;
-    return {fsr * bit(Upscaling) | generation * bit(Generation) | (shadows ? level : 0u) * bit(SunShadows) |
-            (antiLag == 1) * bit(AntiLag) | (cortao == 1) * bit(Cortao) | (adaptive == 1) * bit(AdaptiveRays) |
-            (diagnostics == 1) * bit(Diagnostics) | light * bit(IndirectLight) | (reflections == 1) * bit(Reflections), scale};
+    if (latency > highest[Latency]) latency = NoLatency;
+    unsigned flags = 0;
+    flags = with(flags, Upscaling, upscaler);
+    flags = with(flags, Generation, generation);
+    flags = with(flags, SunShadows, shadows ? level : 0);
+    flags = with(flags, Latency, latency);
+    flags = with(flags, Cortao, cortao == 1);
+    flags = with(flags, AdaptiveRays, adaptive == 1);
+    flags = with(flags, Diagnostics, diagnostics == 1);
+    flags = with(flags, IndirectLight, light);
+    flags = with(flags, Reflections, reflections == 1);
+    return {flags, scale};
 }
 Settings& requested() {
     static Settings settings = readSettings();
@@ -76,57 +103,69 @@ bool save(unsigned flags, RenderScale scale) {
     auto temporary = path.string() + ".XXXXXX";
     int fd = mkstemp(temporary.data());
     if (fd < 0) return false;
-    const unsigned level = shadowLevel(flags);
-    bool written = dprintf(fd, "fsr=%u\ngeneration=%u\nshadows=%u\nquality=%u\nrestore=%u\nshadow_quality=%u\nanti_lag=%u\ncortao=%u\n"
-                             "adaptive_rays=%u\ndiagnostics=%u\nglobal_illumination=%u\nreflections=%u\n",
-                            flags & fsrMask, unsigned(bool(flags & bit(Generation))),
-                           unsigned(level != 0), scale.quality, scale.restore, level, unsigned(bool(flags & bit(AntiLag))),
-                           unsigned(bool(flags & bit(Cortao))), unsigned(bool(flags & bit(AdaptiveRays))),
-                           unsigned(bool(flags & bit(Diagnostics))), lightLevel(flags), unsigned(bool(flags & bit(Reflections)))) > 0;
+    const unsigned level = get(flags, SunShadows);
+    bool written = dprintf(fd, "upscaler=%u\nframe_generation=%u\nlow_latency=%u\nshadows=%u\nquality=%u\nrestore=%u\nshadow_quality=%u\n"
+                               "cortao=%u\nadaptive_rays=%u\ndiagnostics=%u\nglobal_illumination=%u\nreflections=%u\n",
+                           get(flags, Upscaling), get(flags, Generation), get(flags, Latency), unsigned(level != 0), scale.quality,
+                           scale.restore, level, get(flags, Cortao), get(flags, AdaptiveRays), get(flags, Diagnostics),
+                           get(flags, IndirectLight), get(flags, Reflections)) > 0;
     if (close(fd) == 0 && written && rename(temporary.c_str(), path.c_str()) == 0) return true;
     unlink(temporary.c_str());
     return false;
 }
-void update(unsigned value, RenderScale scale) {
+unsigned firstOffered(Feature f) {
+    for (unsigned choice = 1; choice <= highest[f]; ++choice)
+        if (offered(f, choice)) return choice;
+    return 0;
+}
+unsigned effective(Feature f) {
+    const auto wanted = get(requested().flags.load(), f);
+    return offered(f, wanted) ? wanted : firstOffered(f);
+}
+void update(unsigned flags, RenderScale scale) {
     Settings& settings = requested();
-    if (settings.flags.exchange(value) == value && settings.scale.quality == scale.quality &&
+    if (settings.flags.exchange(flags) == flags && settings.scale.quality == scale.quality &&
         settings.scale.restore == scale.restore) return;
     settings.scale = scale;
-    if (!save(value, scale)) std::perror("[SOTR] Saving graphics options");
-    std::fprintf(stderr, "[SOTR] Graphics: FSR=%u FG=%d RT=%u Anti-Lag=%d CORTAO=%d Adaptive=%d Diagnostics=%d GI=%u Reflections=%d\n",
-                  upscaler(), selected(Generation), shadowQuality(), selected(AntiLag), selected(Cortao),
-                  selected(AdaptiveRays), selected(Diagnostics), lightQuality(), selected(Reflections));
+    if (!save(flags, scale)) std::perror("[SOTR] Saving graphics options");
+    constexpr const char *upscalers[]{"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite", "XeSS"},
+                         *generators[]{"Off", "FSR", "XeSS"}, *latencies[]{"Off", "Anti-Lag 2", "XeLL"};
+    std::fprintf(stderr, "[SOTR] Graphics: Upscaler=%s FG=%s Latency=%s RT=%u CORTAO=%d Adaptive=%d Diagnostics=%d GI=%u Reflections=%d\n",
+                 upscalers[upscaler()], generators[generator()], latencies[lowLatency()], shadowQuality(), selected(Cortao),
+                 selected(AdaptiveRays), selected(Diagnostics), lightQuality(), selected(Reflections));
 }
-}
+} // namespace
 
-void configureGraphics(bool fsr, bool generation, bool shadows, bool antiLag, bool cortao, bool fsr4, bool light) {
-    available = fsr * bit(Upscaling) | (fsr && fsr4) * fsr4Bit | (fsr && generation) * bit(Generation) |
-                shadows * (bit(SunShadows) | bit(AdaptiveRays)) | antiLag * bit(AntiLag) | cortao * bit(Cortao) | bit(Diagnostics) |
-                light * (bit(IndirectLight) | bit(Reflections));
+void configureGraphics(Abilities abilities) { able = abilities; }
+bool offered(Feature f, unsigned choice) {
+    if (!choice) return true;
+    if (choice > highest[f] || (f <= Latency && (withdrawn.load() & bit(f, choice)))) return false;
+    const auto a = able.load();
+    switch (f) {
+    case Upscaling: return choice == Fsr3 ? a.fsr : choice == XessUpscaler ? a.xess : a.fsr4;
+    // Both need the inputs that the layer prepares for an upscaler.
+    case Generation: return (a.fsr || a.xess) && (choice == FsrGenerator ? a.generation : a.xessGeneration);
+    case Latency: return choice == AntiLag ? a.antiLag : a.xell;
+    case SunShadows: case AdaptiveRays: return a.shadows;
+    case IndirectLight: case Reflections: return a.light;
+    case Cortao: return a.cortao;
+    default: return true;
+    }
 }
-bool fsr4Supported() {
-    return (available.load() & fsr4Bit) && !fsr4Failed.load();
+bool supported(Feature f) { return firstOffered(f) != 0; }
+void withdraw(Feature f, unsigned choice) {
+    // Both networks of FSR 4 come from the same place.
+    const bool network = f == Upscaling && (choice == Fsr4Int8 || choice == Fsr4Lite);
+    withdrawn |= network ? bit(f, Fsr4Int8) | bit(f, Fsr4Lite) : bit(f, choice);
 }
-void disableFsr4() { fsr4Failed = true; }
-unsigned upscaler() {
-    if (!supported(Upscaling)) return 0;
-    unsigned mode = requested().flags.load() & fsrMask;
-    return mode >= 2 && !fsr4Supported() ? 1 : mode;
-}
-bool supported(Feature f) {
-    return (available.load() & bit(f)) != 0;
-}
-unsigned shadowQuality() {
-    return supported(SunShadows) ? shadowLevel(requested().flags.load()) : 0u;
-}
-unsigned lightQuality() {
-    return supported(IndirectLight) ? lightLevel(requested().flags.load()) : 0u;
-}
+unsigned upscaler() { return effective(Upscaling); }
+unsigned generator() { return upscaler() ? effective(Generation) : 0u; }
+// XeSS frame generation refuses to run without XeLL, and XeLL allows no other pacing next to it.
+unsigned lowLatency() { return generator() == XessGenerator ? XeLL : effective(Latency); }
+unsigned shadowQuality() { return effective(SunShadows); }
+unsigned lightQuality() { return effective(IndirectLight); }
 bool selected(Feature f) {
-    if (f == Upscaling) return upscaler() != 0;
-    if (f == SunShadows) return shadowQuality() != 0;
-    if (f == IndirectLight) return lightQuality() != 0;
-    return supported(f) && (requested().flags.load() & bit(f));
+    return (f == Upscaling ? upscaler() : f == Generation ? generator() : f == Latency ? lowLatency() : effective(f)) != 0;
 }
 RenderScale savedScale() { return requested().scale; }
 void selectScale(RenderScale scale) {
@@ -135,22 +174,11 @@ void selectScale(RenderScale scale) {
 }
 void select(Feature f, unsigned choice, RenderScale scale) {
     // Native AO and preset changes must also clear a preference saved on another device.
-    if (!supported(f) && !(f == Cortao && choice == 0)) return;
-    unsigned mask = bit(f), limit = 1;
-    if (f == Upscaling) {
-        mask = fsrMask;
-        limit = fsr4Supported() ? 3 : 1;
-    } else if (f == SunShadows) {
-        mask = shadowMask;
-        limit = 3;
-    } else if (f == IndirectLight) {
-        mask = lightMask;
-        limit = 3;
-    }
-    if (choice > limit) return;
-    unsigned value = (requested().flags.load() & ~mask) | (choice * bit(f));
-    if (f == Generation && choice && !(value & fsrMask)) value |= bit(Upscaling);
-    if (f == Upscaling && !choice) value &= ~bit(Generation);
-    update(value, scale);
+    if (!(supported(f) || (f == Cortao && !choice)) || !offered(f, choice)) return;
+    auto flags = with(requested().flags.load(), f, choice);
+    if (f == Generation && choice && !get(flags, Upscaling))
+        flags = with(flags, Upscaling, choice == XessGenerator && offered(Upscaling, XessUpscaler) ? unsigned(XessUpscaler) : firstOffered(Upscaling));
+    if (f == Upscaling && !choice) flags = with(flags, Generation, NoGenerator);
+    update(flags, scale);
 }
 } // namespace sotr

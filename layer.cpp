@@ -156,12 +156,14 @@ VkSwapchainKHR swapchain;
 bool effectsKept{};
 uint64_t resetAt{};
 uint64_t temporalResetAt{}; // The same for the upscaler alone, after another version or render size.
+uint64_t generationResetAt{}; // The same for frame generation alone, after it was switched off or to another one.
 VkSwapchainCreateInfoKHR surface{};
 uint32_t surfaceMinImages{}, pushLimit{};
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
 std::atomic<bool> rt{}, fg{}, tracedLight{};
 std::atomic<unsigned> fsr{};
 Generating generation{};
+unsigned madeGenerator{}; // What frame generation was made for.
 // The game records into independent command buffers on worker threads. Only
 // identified passes enter the effects lock, never ordinary draws.
 thread_local std::unordered_map<VkCommandBuffer,Command> commands;
@@ -194,9 +196,14 @@ uint64_t newest{}; // The frame whose passes are being recorded, zero without th
 // the upscaled image reaches the screen. replaced holds for one frame, from TAA to TAA.
 std::atomic<bool> proven{}, replaced{};
 void updateOptions() {
+    const unsigned wanted=generator();
+    if(wanted!=madeGenerator){
+        if(madeGenerator)generationResetAt=frameValue();
+        madeGenerator=wanted;
+    }
     // The game may composite front-end UI after the HUD draw we intercept.
     // Never interpolate a menu, loading screen, or the transition into one.
-    generation=!selected(Generation)?Generating::Off:inGameplay() && !resetAt?Generating::On:Generating::Paused;
+    generation=!wanted?Generating::Off:inGameplay() && !resetAt && !generationResetAt?Generating::On:Generating::Paused;
     fg=generation==Generating::On;
     if(resetAt){
         rt=tracedLight=false;
@@ -256,6 +263,7 @@ bool getCamera(const VkDescriptorBufferInfo& info,VkExtent2D size,Camera& camera
 void resetTemporal() {
     drainPresentation();
     vkDeviceWaitIdle(gpu.device);
+    generationResetAt=0;
     gameFrames.forget();
     destroyPresentation();
     destroyTemporal();
@@ -1407,13 +1415,14 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         const bool latency=hooked && (antiLagAvailable || canGenerate) && installInputHook(gpu,antiLagAvailable);
         // Full INT8 has a nondeterministic border prepass on odd output sizes.
         const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
-        configureGraphics(fsrAvailable,canGenerate,rtAvailable,latency,cortaoAvailable,fsr4Available && evenExtent,lightAvailable);
-        std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",fsr4Supported() ? "available" : "unsupported or disabled");
+        configureGraphics({.fsr=fsrAvailable,.fsr4=fsr4Available && evenExtent,.generation=canGenerate,.antiLag=latency,
+                           .shadows=rtAvailable,.light=lightAvailable,.cortao=cortaoAvailable});
+        std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",offered(Upscaling,Fsr4Int8) ? "available" : "unsupported or disabled");
         std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
                      antiLagAvailable ? "no matching input hook" : "unsupported or disabled");
         updateOptions();
-        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d FSR=%u FG=%d images=%u mode=%u\n",
-                     config.imageExtent.width,config.imageExtent.height,rt.load(),fsr.load(),selected(Generation),config.minImageCount,config.presentMode);
+        std::fprintf(stderr,"[SOTR] %ux%u swapchain: RT=%d upscaler=%u FG=%u images=%u mode=%u\n",
+                     config.imageExtent.width,config.imageExtent.height,rt.load(),fsr.load(),generator(),config.minImageCount,config.presentMode);
     }
     return r;
 }
@@ -1463,6 +1472,10 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     }else if(temporalResetAt && completed(temporalResetAt)){
         resetTemporal();
         temporalResetAt=0;
+    }else if(generationResetAt && completed(generationResetAt)){
+        destroyGeneration();
+        generationResetAt=0;
+        std::fprintf(stderr,"[SOTR] Frame generation: memory released\n");
     }
     profileFrame(gpu,{inputSize.width?inputSize:surface.imageExtent,surface.imageExtent,generated});
     framePresented.notify_one();

@@ -235,8 +235,8 @@ void writeSegment(Clock::time_point now, const ProfileFrame& info) {
     std::fprintf(f, "\"variant\":%u,\"t0\":%.3f,\"t1\":%.3f,\"frames\":%zu,\"render\":[%u,%u],\"output\":[%u,%u],",
                  out.variant, seconds(out.segment), seconds(now), frames, info.render.width, info.render.height,
                  info.output.width, info.output.height);
-    std::fprintf(f, "\"settings\":{\"fsr\":%u,\"generation\":%d,\"shadow_quality\":%u,\"adaptive_rays\":%d,\"cortao\":%d,\"anti_lag\":%d,\"quality\":%u},",
-                 upscaler(), selected(Generation), shadowQuality(), selected(AdaptiveRays), selected(Cortao), selected(AntiLag), scale.quality);
+    std::fprintf(f, "\"settings\":{\"upscaler\":%u,\"frame_generation\":%u,\"shadow_quality\":%u,\"adaptive_rays\":%d,\"cortao\":%d,\"low_latency\":%u,\"quality\":%u},",
+                 upscaler(), generator(), shadowQuality(), selected(AdaptiveRays), selected(Cortao), lowLatency(), scale.quality);
     std::fprintf(f, "\"fps\":{\"rendered\":%.2f,\"generated\":%.2f},", 1000 * frames / total, 1000 * generated / total);
     std::fprintf(f, "\"frame_ms\":{\"mean\":%.3f,\"median\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.3f,\"low1_fps\":%.2f,\"low01_fps\":%.2f},",
                  total / frames, percentile(cpu, .5), percentile(cpu, .95), percentile(cpu, .99), cpu.back(), low(cpu, .01), low(cpu, .001));
