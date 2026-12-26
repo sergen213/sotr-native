@@ -2,6 +2,7 @@
 #include "internal.hpp"
 
 #include <atomic>
+#include <forward_list>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,6 +24,7 @@ struct Module {
     const DllMain* tlsCallbacks = nullptr; // Ends with null.
     std::span<const uint8_t> tlsTemplate;
     size_t tlsSize = 0; // The template and its zeros. 0 without thread data.
+    std::forward_list<std::string> numbered; // Names of imports by number, for the traps.
     std::atomic<State> state = starting;
     std::atomic<bool> threadCalls = true; // Cleared by DisableThreadLibraryCalls.
 };
@@ -75,6 +77,15 @@ inline std::string narrow(const char16_t* s) { return s ? narrow(std::u16string_
 // Linux's root is drive Z:, as people know it from Wine. Other drives do not exist.
 std::string windowsPath(std::string_view linuxPath);
 std::string linuxPath(std::string_view windowsPath);
+
+// Puts the thread's floating point control back, also when a DLL's call ends in the middle.
+struct FloatState {
+    uint32_t vector;
+    uint16_t x87;
+    FloatState() { asm("stmxcsr %0; fnstcw %1" : "=m"(vector), "=m"(x87)); }
+    ~FloatState() { asm("ldmxcsr %0; fldcw %1; cld" : : "m"(vector), "m"(x87)); }
+    FloatState(const FloatState&) = delete;
+};
 
 // What a handle stands for. Its number is that of a Linux file descriptor, never 0, and CloseHandle closes it.
 struct Handle {
