@@ -1,0 +1,5 @@
+LIBRARY now.dll
+EXPORTS
+provided
+absent
+GetCurrentThreadId
