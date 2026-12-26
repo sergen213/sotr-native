@@ -244,9 +244,10 @@ struct FrameGeneration::Impl final : Screen {
         constants.motionVectorScaleX = frame.motionScaleX;
         constants.motionVectorScaleY = frame.motionScaleY;
         constants.resetHistory = frame.cut || frame.number != lastPictures + 1;
-        // The DLL holds back its present of the rendered picture for up to half of this, and our next Present waits for
-        // that one. Showing pictures in time is not its job here, so it gets a time too short to matter.
-        constants.frameRenderTime = 0.1f;
+        // The DLL holds back its present of the rendered picture for up to half of the frame time it is told, and our
+        // next Present waits for that one: 20 ms with frames of 100 and 20 ms in turn. Showing pictures in time is not
+        // its job here, so it gets 1 ms. Far less, or zero, and it goes by its own measurements again.
+        constants.frameRenderTime = 1;
         if (!tag(frame.number, XEFG_SWAPCHAIN_RES_DEPTH, e.depthPicture) || !tag(frame.number, XEFG_SWAPCHAIN_RES_MOTION_VECTOR, e.motionPicture) ||
             !FG_TRY(xefgSwapChainTagFrameConstants, context, frame.number, &constants)) return false;
         lastPictures = frame.number;
