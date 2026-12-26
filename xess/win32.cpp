@@ -221,7 +221,9 @@ MSABI void* GetCurrentProcess() { return reinterpret_cast<void*>(intptr_t(-1)); 
 MSABI uint32_t GetCurrentProcessId() { return getpid(); }
 MSABI uint32_t GetCurrentThreadId() { return gettid(); }
 MSABI int32_t TerminateProcess(void*, uint32_t code) {
-    escape(("a DLL wanted to end the process with code " + std::to_string(code)).c_str()); // It ends its own call instead.
+    char reason[80];
+    std::snprintf(reason, sizeof reason, "a DLL wanted to end the process with code %u", code);
+    escape(reason); // It ends its own call instead.
 }
 MSABI int32_t IsDebuggerPresent() { return 0; }
 MSABI void* SetUnhandledExceptionFilter(void*) { return nullptr; }

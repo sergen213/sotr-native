@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <locale.h>
 
 namespace sotr::host {
 int crtError(int error) {
@@ -223,7 +224,18 @@ template <class Char> struct Printer {
     }
 };
 
+// The DLLs never set a locale, whatever the game does with its own.
+struct PlainLocale {
+    locale_t before;
+    PlainLocale() {
+        static const locale_t plain = newlocale(LC_ALL_MASK, "C", nullptr);
+        before = uselocale(plain);
+    }
+    ~PlainLocale() { uselocale(before); }
+};
+
 template <class Char> bool print(std::basic_string<Char>& out, uint64_t options, const Char* format, const uint64_t* slots) {
+    PlainLocale locale;
     Printer<Char> printer{{}, slots, options};
     if (!format || !printer.print(format)) return crtErrno() = EINVAL, false;
     out = std::move(printer.out);

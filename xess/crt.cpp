@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <locale.h>
 #include <strings.h>
 #include <unistd.h>
 
@@ -167,7 +168,10 @@ int32_t clampLong(long value) {
     crtErrno() = msRange;
     return value < 0 ? INT_MIN : INT_MAX;
 }
-MSABI double atof(const char* text) { return std::strtod(text, nullptr); }
+MSABI double atof(const char* text) {
+    static const locale_t plain = newlocale(LC_ALL_MASK, "C", nullptr); // Not the game's, which may want a decimal comma.
+    return strtod_l(text, nullptr, plain);
+}
 MSABI int32_t atoi(const char* text) { return clampLong(std::strtol(text, nullptr, 10)); }
 MSABI int32_t strtol(const char* text, char** end, int32_t base) { return clampLong(std::strtol(text, end, base)); }
 MSABI int32_t wcstol(const char16_t* text, const char16_t** end, int32_t base) {
