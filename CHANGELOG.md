@@ -2,7 +2,7 @@
 
 Older versions are described in the [GitHub releases](https://github.com/sergen213/sotr-native/releases).
 
-## Unreleased
+## 0.4.0 (2026-12-26)
 
 ### Added
 
