@@ -5,6 +5,9 @@ if(NOT EXISTS "${VKD3D_PROTON}/subprojects/dxil-spirv/meson.build")
     message(STATUS "No vkd3d-proton at ${VKD3D_PROTON}: building without XeSS Frame Generation")
     return()
 endif()
+# Looked for here only so that a missing one shows now and not in the middle of the build.
+find_program(MESON meson REQUIRED)
+find_program(WIDL NAMES widl widl-stable x86_64-w64-mingw32-widl REQUIRED)
 set(vkd3d "${CMAKE_CURRENT_BINARY_DIR}/vkd3d")
 set(vkd3d_library "${vkd3d}/libvkd3d-proton-d3d12core.so")
 add_custom_command(OUTPUT "${vkd3d_library}"
