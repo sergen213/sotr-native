@@ -88,15 +88,18 @@ struct Headless {
         VK_TRY(vkAllocateCommandBuffers(gpu.device, &info, &cb));
         return cb;
     }
-    // Records and submits. Signals the value on the timeline when given one. `cb` must not be running any more.
-    void submit(VkCommandBuffer cb, const std::function<void(VkCommandBuffer)>& record, VkSemaphore timeline = {}, uint64_t value = 0) const {
+    // Records and submits. Signals the value on the timeline when given one, and starts after the other timeline has
+    // reached its value. `cb` must not be running any more.
+    void submit(VkCommandBuffer cb, const std::function<void(VkCommandBuffer)>& record, VkSemaphore timeline = {}, uint64_t value = 0,
+                VkSemaphore after = {}, uint64_t afterValue = 0, VkFence fence = {}) const {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VK_TRY(vkBeginCommandBuffer(cb, &begin));
         record(cb);
         VK_TRY(vkEndCommandBuffer(cb));
-        VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, 1, &value};
-        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, timeline ? &values : nullptr, 0, nullptr, nullptr, 1, &cb, timeline ? 1u : 0u, &timeline};
-        VK_TRY(vkQueueSubmit(queue, 1, &info, VK_NULL_HANDLE));
+        const VkPipelineStageFlags everything = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, after ? 1u : 0u, &afterValue, timeline ? 1u : 0u, &value};
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, after ? 1u : 0u, &after, &everything, 1, &cb, timeline ? 1u : 0u, &timeline};
+        VK_TRY(vkQueueSubmit(queue, 1, &info, fence));
     }
     bool wait(VkSemaphore timeline, uint64_t value, uint64_t nanoseconds = 5'000'000'000) const {
         VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &timeline, &value};

@@ -142,10 +142,10 @@ public:
         auto buffer = screen.buffer(index);
         return buffer ? buffer->QueryInterface(wanted, out) : E_INVALIDARG;
     }
-    HRESULT STDMETHODCALLTYPE Present(UINT, UINT flags) override {
+    HRESULT STDMETHODCALLTYPE Present(UINT interval, UINT flags) override {
         if (flags & 1) return S_OK; // DXGI_PRESENT_TEST
         presents++;
-        return screen.present(queue), S_OK;
+        return screen.present(queue, interval, flags), S_OK;
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS*) override { return Present(interval, flags); }
     HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* out) override { return *out = desc, S_OK; }
