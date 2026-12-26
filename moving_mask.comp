@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// One bit per pixel for everything that moves on its own: characters, and things that can be moved.
+// The game's stencil tells, but only right after the game has read it here is it sure to be readable.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 2) uniform utexture2D stencil; // The game's own view, which has the stencil in green.
+layout(binding = 13, std430) writeonly buffer Moving { uint moving[]; };
+
+void main() {
+    const ivec2 size = textureSize(stencil, 0), word = ivec2(gl_GlobalInvocationID.xy);
+    const int row = (size.x + 31) / 32;
+    if (word.x >= row || word.y >= size.y) return;
+    uint bits = 0u;
+    for (int i = 0; i < 32; ++i) {
+        const ivec2 pixel = ivec2(32 * word.x + i, word.y);
+        if (pixel.x < size.x && (texelFetch(stencil, pixel, 0).g & 16u) != 0u) bits |= 1u << i;
+    }
+    moving[word.y * row + word.x] = bits;
+}

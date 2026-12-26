@@ -503,6 +503,19 @@ void onSpot(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     if(buildReceivers(gpu,cb,frame,f))localShadows(gpu,cb,f,records);
     restore(cb,cmd);
 }
+// The game's pass has just read the stencil that tells moving things apart. Keep that for the lamps.
+void onMotion(VkCommandBuffer cb,const Command& cmd) {
+    Image stencil;
+    {
+        std::shared_lock guard(resources.mutex);
+        const auto it=resources.sets.find(cmd.computeSet.set);
+        if(!it)return;
+        stencil=image(*it,2);
+    }
+    if(stencil.format!=VK_FORMAT_D32_SFLOAT_S8_UINT)return;
+    std::lock_guard guard(effects);
+    if(swapchain && !resetAt && markMoving(gpu,cb,stencil))restore(cb,cmd);
+}
 // Replace only the visibility writer. The game filters the R16F result,
 // reprojects it with motion vectors and applies it to indirect lighting.
 bool onCortao(VkCommandBuffer cb,const Command& cmd,uint32_t x,uint32_t y) {
@@ -578,6 +591,7 @@ void cmdDispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){
             if(profileLevel())profileDispatch(cb,x,y,z);
         }
         if(cmd.cs==depthPass && tracedLight)rememberMotion(cmd.computeSet);
+        if(cmd.cs==depthPass && rt && cmd.computeSet.set)onMotion(cb,cmd);
         if((cmd.cs==viewPass || cmd.cs==depthPass) && fsr)
             rememberProjection(cmd.computeSet,cmd.cs==viewPass?1:0,x,y);
         else if(cmd.cs==spot && rt && cmd.computeSet.set)onSpot(cb,cmd,x,y);
@@ -1635,8 +1649,8 @@ VkResult createDevice(VkPhysicalDevice ph,const VkDeviceCreateInfo* i,const VkAl
         vkGetPhysicalDeviceProperties2(ph,&limits);
     }
     const auto& limits=props.limits;
-    // Traced light pushes 28 bindings, 21 of them storage buffers, next to the game's own set.
-    lightAvailable=lightAvailable && descriptors.maxPushDescriptors>=28 && limits.maxPerStageDescriptorStorageBuffers>=25 &&
+    // Traced light pushes 26 bindings, 21 of them storage buffers, next to the game's own set.
+    lightAvailable=lightAvailable && descriptors.maxPushDescriptors>=26 && limits.maxPerStageDescriptorStorageBuffers>=25 &&
                    limits.maxDescriptorSetStorageBuffers>=25 && limits.maxBoundDescriptorSets>=2;
     // Sun tracing pushes nine bindings, including four storage buffers.
     gpu.cutouts=0;

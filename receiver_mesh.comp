@@ -48,7 +48,7 @@ void triangle(uint first, uvec3 indices, vec4 a, vec4 b, vec4 d, float slopeLimi
     // A depth jump much larger than a cell's projected footprint is a silhouette,
     // not a wall. Mark rejects inactive (NaN first X) instead of inserting
     // thousands of coincident degenerate primitives at the light origin.
-    bool valid = nearest > 0.0 && farthest - nearest <= max(1.0, nearest * slopeLimit);
+    bool valid = nearest > 0.0 && farthest - nearest <= nearest * slopeLimit;
     if (valid && cascades > 0) {
         vec3 lo = min(a.xyz, min(b.xyz, d.xyz)), hi = max(a.xyz, max(b.xyz, d.xyz));
         valid = all(lessThan(lo, vec3(1))) && all(greaterThan(hi, vec3(-1, -1, 0)));
@@ -84,7 +84,7 @@ void main() {
         vertex(base, indices.w, e.xyz);
         if (cell.x == cells.x - 1) vertex(base, indices.z, d.xyz);
     }
-    float slopeLimit = 5.0 * float(spacing) / float(size.y);
+    float slopeLimit = 5.0 * float(spacing) * abs(c[17].y) / float(size.y); // The camera zooms in for a close-up.
     // Split along the shallower diagonal to retain triangles beside a depth edge.
     if (abs(a.w - d.w) <= abs(b.w - e.w)) {
         triangle(first, indices.xyz, a, b, d, slopeLimit);

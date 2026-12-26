@@ -118,6 +118,9 @@ void centerSample() {
     fade = clamp(length(biased) * fadeParams.y + fadeParams.x, 0.0, 1.0);
     original = imageLoad(mask, dst).r;
     if (spacing == 0 ? fade >= 1.0 : !(original > fade)) return;
+    // The grid only knows the visible front of things. In a close-up of a face, hair and nose would cast
+    // hard shadows that the game's own soft ones already have.
+    if (spacing != 0 && (moving[pixel.y * ((imageSize(mask).x + 31) / 32) + pixel.x / 32] >> (pixel.x & 31) & 1u) != 0u) return;
 
     vec3 dx = tangentAt(pixel, ivec2(1, 0), depth, view);
     vec3 dy = tangentAt(pixel, ivec2(0, 1), depth, view);

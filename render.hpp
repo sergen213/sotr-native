@@ -69,6 +69,8 @@ struct ShadowFrame {
 };
 void shadows(const Device&, VkCommandBuffer, uint64_t frame, uint32_t cascades, ShadowFrame&);
 void localShadows(const Device&, VkCommandBuffer, const ShadowFrame&, const VkDescriptorBufferInfo& records);
+// Before the lamps of a frame: remember which pixels belong to something that moves on its own.
+bool markMoving(const Device&, VkCommandBuffer, const Image& stencil);
 void releaseShadowTextures(VkCommandPool, uint32_t count, const VkCommandBuffer*);
 void prepareShadows(const Device&); // Compile in the background. Cheap once started.
 void destroyShadows();

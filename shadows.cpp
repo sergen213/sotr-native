@@ -1,4 +1,5 @@
 #include "casters.hpp"
+#include "memory.hpp"
 #include "menu.hpp"
 #include "profile.hpp"
 #include "sync.hpp"
@@ -25,6 +26,7 @@
 #include "local_disk_cutout.comp.h"
 #include "local_gather.comp.h"
 #include "local_gather_cutout.comp.h"
+#include "moving_mask.comp.h"
 
 #include <algorithm>
 #include <atomic>
@@ -55,14 +57,15 @@ constexpr VkDescriptorType bindings[] = {
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     // Ray lists: indirect arguments, then three kinds of records.
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 };
-constexpr uint32_t historySlot = 8, listSlot = 9, listParts = 4;
+constexpr uint32_t historySlot = 8, listSlot = 9, listParts = 4, movingSlot = 13; // Sun, both, lamps.
 struct ShadowPass {
     VkDevice device{};
     VkDescriptorSetLayout set{};
     VkPipelineLayout layout{};
-    VkPipeline pipeline{}, filter{};
+    VkPipeline pipeline{}, filter{}; // For lamps, the second one marks what moves.
     VkPipeline refine{}; // Second half of the sun's first dispatch.
     VkPipeline rays{}, overflow{}, gather{}; // Only with ray lists.
     std::atomic<bool> ready{}, disabled{}; // Set by the compiler thread.
@@ -88,8 +91,9 @@ bool prepareLists(const Device& d, const ShadowFrame& frame) {
         VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &push};
         vkGetPhysicalDeviceProperties2(d.physical, &props);
         const auto& limits = props.properties.limits;
-        lists = {d.device, push.maxPushDescriptors >= std::size(bindings) && limits.maxPerStageDescriptorStorageBuffers >= 7 &&
-                               limits.maxDescriptorSetStorageBuffers >= 7,
+        // No pass has both the history and the marks.
+        lists = {d.device, push.maxPushDescriptors >= std::size(bindings) - 1 && limits.maxPerStageDescriptorStorageBuffers >= 8 &&
+                               limits.maxDescriptorSetStorageBuffers >= 8,
                  VkDeviceSize(limits.maxComputeWorkGroupCount[0]) * 64};
         if (!lists.supported) std::fprintf(stderr, "[sotr] No ray lists; tracing every shadow ray in place\n");
     }
@@ -121,6 +125,11 @@ Capture captureFor(const ShadowFrame& frame, int rays) {
     return result;
 }
 std::mutex shadowMutex;
+// One bit per pixel of the picture, see moving_mask.comp.
+struct Moving {
+    Block bits;
+    VkExtent2D size{};
+} moving;
 
 struct TextureTable {
     VkCommandPool commandPool;
@@ -225,7 +234,7 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
         if (result != VK_SUCCESS) return result;
     }
     set.bindingCount = cutouts ? 8 : 6;
-    if (!local) slots[set.bindingCount++] = slots[historySlot];
+    slots[set.bindingCount++] = slots[local ? movingSlot : historySlot];
     if (listed) for (uint32_t i = 0; i < listParts; ++i) slots[set.bindingCount++] = slots[listSlot + i];
     set.pBindings = slots;
     auto result = vkCreateDescriptorSetLayout(device, &set, nullptr, &pass.set);
@@ -268,7 +277,10 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
             result = local ? choose(local_overflow_cutout, local_overflow, pass.overflow) : choose(shadow_refine_cutout_tiles, shadow_refine_tiles, pass.overflow);
         if (result != VK_SUCCESS) return result;
     }
-    if (local) return listed ? choose(local_cutout_list, local_trace_list, pass.pipeline) : choose(local_cutout, local_trace, pass.pipeline);
+    if (local) {
+        result = listed ? choose(local_cutout_list, local_trace_list, pass.pipeline) : choose(local_cutout, local_trace, pass.pipeline);
+        return result == VK_SUCCESS && !listed && !cutouts ? compile(moving_mask, pass.filter) : result;
+    }
     result = listed ? choose(shadow_refine_cutout_list, shadow_refine_list, pass.refine) : choose(shadow_refine_cutout, shadow_refine, pass.refine);
     if (result == VK_SUCCESS) result = choose(shadow_cutout, shadow_trace, pass.pipeline);
     return result == VK_SUCCESS ? compile(shadow_filter, pass.filter) : result;
@@ -329,10 +341,12 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
         writes[7].pBufferInfo = &frame.materials->draws;
     }
     uint32_t count = frame.materials ? 8 : 6;
-    if (!records) {
-        writes[count].dstBinding = historySlot;
-        writes[count++].pBufferInfo = &frame.history;
-    }
+    const VkDescriptorBufferInfo marks{moving.bits.buffer, 0, VK_WHOLE_SIZE};
+    const bool marked = marks.buffer && moving.size.width == frame.mask.size.width && moving.size.height == frame.mask.size.height;
+    if (records && frame.meshStep && !marked) return false;
+    // Only rays on the camera's depth look at the marks. The others get any buffer.
+    writes[count].dstBinding = records ? movingSlot : historySlot;
+    writes[count++].pBufferInfo = !records ? &frame.history : marked ? &marks : records;
     // The sun has two kinds of records. Its rays use the space of the last two parts.
     VkDescriptorBufferInfo sunRays = lists.parts[2];
     sunRays.range = std::min(sunRays.range + lists.parts[3].range, lists.most * 32);
@@ -474,6 +488,31 @@ void localShadows(const Device& dev, VkCommandBuffer cmd, const ShadowFrame& fra
                      pass.recorded, params.rays, params.drawCount);
 }
 
+bool markMoving(const Device& dev, VkCommandBuffer cmd, const Image& stencil) {
+    std::lock_guard guard(shadowMutex);
+    auto& pass = spotPass[0];
+    if (!pass.ready.load(std::memory_order_acquire) || pass.device != dev.device) return false;
+    const auto row = (stencil.size.width + 31) / 32;
+    if (moving.size.width != stencil.size.width || moving.size.height != stencil.size.height) {
+        retire(dev, moving.bits);
+        moving.size = stencil.size;
+        createBlock(dev, VkDeviceSize(row) * stencil.size.height * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, moving.bits);
+    }
+    if (!moving.bits.buffer) return false;
+    const VkDescriptorImageInfo source{VK_NULL_HANDLE, stencil.view, stencil.layout};
+    const VkDescriptorBufferInfo bits{moving.bits.buffer, 0, VK_WHOLE_SIZE};
+    const VkWriteDescriptorSet writes[]{
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, 2, 0, 1, bindings[2], &source, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, movingSlot, 0, 1, bindings[movingSlot], nullptr, &bits, nullptr}};
+    barrier(cmd, computeRead, computeWrite);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.filter);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, uint32_t(std::size(writes)), writes);
+    vkCmdDispatch(cmd, (row + 7) / 8, (stencil.size.height + 7) / 8, 1);
+    if (profileLevel()) profileEffect(cmd, "companion: moving things");
+    barrier(cmd, computeWrite, computeRead);
+    return true;
+}
+
 void releaseShadowTextures(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
     std::lock_guard guard(shadowMutex);
     auto releaseTable = [](const TextureTable& table) {
@@ -500,6 +539,8 @@ void prepareShadows(const Device& dev) {
 void destroyShadows() {
     compiler = {}; // Stops after the pipeline in progress.
     std::lock_guard guard(shadowMutex);
+    if (moving.bits.buffer) destroyBlock(spotPass[0].device, moving.bits);
+    moving = {};
     for (auto* passes : {sunPass, cutoutPass, spotPass, spotCutoutPass})
         for (int i = 0; i < 2; ++i) release(passes[i]);
     lists = {};

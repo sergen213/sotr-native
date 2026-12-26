@@ -9,6 +9,10 @@ Older versions are described in the [GitHub releases](https://github.com/sergen2
 - **Graphics → Ray-Traced Global Illumination** (Off, Medium, High, Ultra): light bounces off sunlit ground, walls and lamps and takes on their color, and covered places get darker. Off by default.
 - **Graphics → Ray-Traced Reflections**: wet, polished and metal surfaces also reflect what is outside the picture. Off by default.
 
+### Fixed
+
+- Ray-traced shadows drew hard, jagged shadows of hair, nose and ears on faces in close-ups lit by lamps. Characters now keep the game's own soft shadows there, and such scenes run faster.
+
 ## 0.3.0 (2026-12-23)
 
 ### Faster
