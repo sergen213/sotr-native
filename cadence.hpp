@@ -62,8 +62,29 @@ public:
         return best.cuts;
     }
 
+    // The same for one image of XeSS, which it makes beside the queue in `beside`, but only when the scene is complete.
+    // The game sends its next scene `pause` after the rendered image, and until then the GPU only has what is left of
+    // this one. Of the cuts with the shortest time between two flips the one that completes the scene first.
+    Cuts complete(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t pause, uint64_t now) {
+        const auto &sum = sums(count, now);
+        const auto longest = [&](unsigned a, unsigned b) {
+            const auto between = sum[b] - sum[a], left = sum[count] - sum[b];
+            // XeSS has until the next generated flip: one time, two or three from the flip in front of the last piece on.
+            const auto answer = left ? left + rest + beside : between ? (between + rest + beside) / 2 : (sum[a] + rest + beside) / 3;
+            return std::max({shortest, between, std::max(left + rest, pause) + sum[a], answer});
+        };
+        auto best = longest(0, count);
+        for (unsigned a = 0; a <= count; ++a)
+            for (unsigned b = a; b <= count; ++b) best = std::min(best, longest(a, b));
+        const auto enough = best + best / 50;
+        if (longest(count, count) <= enough) return {count, count};
+        for (unsigned b = count;; --b)
+            for (unsigned a = 0; a <= b; ++a)
+                if (longest(a, b) <= enough) return {a, b};
+    }
+
     // `sent` flips are out: as much as fits before the next one, and before each one that follows `step` later. Also for
-    // a generator that works beside the queue: it starts on a scene when that is complete, so none of it waits longer.
+    // several images of a generator that works beside the queue: it starts on a scene when that is complete.
     Cuts late(unsigned count, uint64_t remaining, uint64_t now, uint64_t step = 0, unsigned images = 1, unsigned sent = 1) {
         if (!newest) return {};
         const auto &sum = sums(count, now);
