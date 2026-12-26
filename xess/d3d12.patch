@@ -2,6 +2,7 @@ vkd3d-proton (LGPL-2.1, https://github.com/HansKristian-Work/vkd3d-proton), comm
 1. COM methods use Microsoft's calling convention in the native Linux build too, so that a Windows DLL can call them.
 2. The host may supply vkGetInstanceProcAddr, to stay below its own Vulkan layer and any overlay.
 3. No shader cache in the current folder, which is the game's. VKD3D_SHADER_CACHE_PATH still turns it on.
+4. GetClockCalibration counts like the QueryPerformanceCounter that the DLLs get, at 10 MHz.
 
 diff --git a/include/vkd3d_windows.h b/include/vkd3d_windows.h
 index 09070685..55f10627 100644
@@ -68,3 +69,19 @@ index 2ab97aa0..b950e659 100644
      if (path)
      {
          separator = &path[strlen(path) - 1];
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c97af6a0..dfed9d4a 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -24618,6 +24618,11 @@ VKD3D_METHODENTRY(HRESULT) d3d12_command_queue_GetClockCalibration(ID3D12Command
+     }
+ #endif
+ 
++#ifndef _WIN32
++    /* The hosted DLLs' QueryPerformanceCounter: 10 MHz like on Windows, from the same clock. */
++    timestamps[1] /= 100;
++#endif
++
+     *gpu_timestamp = timestamps[0];
+     *cpu_timestamp = timestamps[1];
+     return S_OK;
