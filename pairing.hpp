@@ -1,66 +1,57 @@
 #pragma once
-#include <algorithm>
 #include <cstdint>
 #include <utility>
 
 namespace sotr {
-// One number per frame for XeLL and XeSS-FG, given out by the simulation and used up by submissions and presents
-// that follow on other threads. Both libraries want every number once, in order and without holes, so nothing here
-// goes back or leaves one out. When the stages lose each other the simulation gives out one more or one fewer.
-// The caller holds a lock.
+// One number per frame for XeLL and XeSS-FG: the simulation gets it, the submissions and the present that follow on
+// other threads use it. Both libraries want every number once, in order and without holes.
+//
+// How many frames lie between a simulation and the next present changes all the time: none after a slow loop, one with
+// a limiter, two without. Counting them says nothing. The game numbers its frames itself, so a present tells how far
+// its number is from the game's, and the simulation adds that to the game's next one. The caller holds a lock.
 class FramePairs {
 public:
-    // The simulation begins a frame. Zero when this one has to do without a number.
+    // The simulation begins a frame. Zero when it has to do without a number: the last one was not drawn and still has
+    // its own, or no present has told the distance yet.
     uint32_t simulate() {
-        // One frame is on its way to the display now, two when its present is late.
-        const auto ahead = simulated - shown;
-        if (ahead > 2 || lag.tooLong(ahead, 1)) return 0; // One of them never came.
-        if (!ahead) ++simulated; // Presents without a simulation used up what was there. Theirs stays empty.
-        return ++simulated;
+        const auto next = drawn + 1 + distance;
+        if (!known || int32_t(next - simulated) <= 0) return 0;
+        return simulated = next;
+    }
+    // The simulated frame is going to be drawn and has this number in the game.
+    void draw(uint32_t frame) { drawn = frame; }
+    // The render thread begins this frame of the game.
+    void render(uint32_t frame) {
+        rendered = frame;
+        within = false;
+        rendering = true;
     }
     // A submission begins. The number of its frame when it is the first one, otherwise zero.
     uint32_t submit() {
-        if (within) return 0;
+        if (!rendering || within) return 0;
         within = true;
-        const auto ahead = submitted - shown;
-        if (ahead > 1 || late.tooLong(ahead, 0)) return 0; // One was not presented.
-        open = true;
-        return submitted < simulated ? submitted + 1 : 0;
+        return upcoming();
     }
-    // The last submission of a frame is through: the next one belongs to the present after that. Its number or zero.
-    uint32_t close() {
-        within = false;
-        if (!std::exchange(open, false)) return 0;
-        return ++submitted <= simulated ? submitted : 0;
-    }
+    // The last submission of a frame is through. Its number or zero.
+    uint32_t close() { return rendering && std::exchange(within, false) ? rendering = false, upcoming() : 0; }
     // A present, whatever it shows. Never zero.
     uint32_t present() {
         ++shown;
-        simulated = std::max(simulated, shown);
-        if (submitted < shown) submitted = shown, open = within = false;
+        distance = shown - rendered;
+        known = true;
         return shown;
     }
-    // Forget the frames on their way, for a new user of the numbers.
+    // A new user of the numbers. Those of frames on their way stay unused.
     void restart() {
-        shown = submitted = simulated;
-        open = within = false;
-        lag = late = {};
+        simulated = shown;
+        known = false;
     }
 
 private:
-    // Whether a stage stayed further ahead than usual for a whole while, not just once.
-    struct Lead {
-        uint32_t least = ~0u, seen = 0;
-        bool tooLong(uint32_t ahead, uint32_t usual) {
-            least = std::min(least, ahead);
-            if (++seen < 16) return false;
-            const bool stuck = least > usual;
-            *this = {};
-            return stuck;
-        }
-    };
-    uint32_t simulated{}, submitted{}, shown{}; // The newest of each.
-    bool within{}, open{}; // Between the first and the last submission of a frame, and it has a number.
-    Lead lag, late;
+    uint32_t upcoming() const { return int32_t(simulated - shown) > 0 ? shown + 1 : 0; } // Zero: it was simulated without.
+    uint32_t simulated{}, shown{};    // The newest of our numbers.
+    uint32_t drawn{}, rendered{};     // The game's.
+    uint32_t distance{};              // From the game's numbers to ours.
+    bool known{}, rendering{}, within{};
 };
 } // namespace sotr

@@ -48,12 +48,25 @@ void letSimulationRead() {
     lockEvents(events, -1);
 }
 
-// The top of the game's main loop, before it reads input and simulates, once for each frame. What it calls there
-// is a method of an object that has no other caller: this is its place in the method table.
-// The pump above does not fit: it runs 100 times a second on a thread of its own, and the game does not wait for it.
-using LoopTop = void (*)(void*);
-const auto loopSlot = reinterpret_cast<LoopTop*>(0x39ed9c0);
-const auto loopTop = reinterpret_cast<LoopTop>(0x11970e0);
+// The game's main loop runs on a thread of its own: input, simulation, a wait until the render thread takes the frame
+// before, then the draw lists. Each of these methods is called from one place, once a frame, and this is where the
+// method tables hold them. Two get the game's number of the frame. The pump above does not fit: it runs 100 times a second on another thread,
+// and the main loop does not wait for it.
+using Method = void (*)(void*, uint32_t);
+struct Hook {
+    std::atomic<Method>& slot;
+    Method original, ours;
+};
+void beginFrame(void*, uint32_t);
+void endSimulation(void*, uint32_t);
+void drawFrame(void*, uint32_t);
+void renderFrame(void*, uint32_t);
+const Hook hooks[]{
+    {*reinterpret_cast<std::atomic<Method>*>(0x39ed9c0), reinterpret_cast<Method>(0x11970e0), beginFrame}, // Before input.
+    {*reinterpret_cast<std::atomic<Method>*>(0x3a77eb0), reinterpret_cast<Method>(0x1807770), endSimulation}, // Before the wait.
+    {*reinterpret_cast<std::atomic<Method>*>(0x3a77ea8), reinterpret_cast<Method>(0x18065d0), drawFrame}, // After it.
+    {*reinterpret_cast<std::atomic<Method>*>(0x3a77eb8), reinterpret_cast<Method>(0x1806660), renderFrame}, // On the render thread.
+};
 
 struct Driver {
     VkDevice device{};
@@ -177,23 +190,45 @@ void withXell(auto number, auto call) {
     if (!--xellCalls) idle.notify_all();
 }
 
-void beginFrame(void* self) {
+void markSimulationEnd() {
     withXell([](FramePairs&) { return std::exchange(simulating, 0); }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::SimulationEnd); });
+}
+
+void beginFrame(void* self, uint32_t unused) {
+    markSimulationEnd(); // Of a frame that was not drawn.
     withXell([](FramePairs& p) { return simulating = p.simulate(); }, [](Xell& x, uint32_t frame) {
         x.sleep(frame);
         x.mark(frame, Xell::Marker::SimulationStart);
     });
-    loopTop(self);
+    hooks[0].original(self, unused);
 }
 
-// Only `from` is replaced.
-bool patchLoop(LoopTop from, LoopTop to) {
-    if (!knownGame() || __atomic_load_n(loopSlot, __ATOMIC_ACQUIRE) != from) return false;
+void endSimulation(void* self, uint32_t unused) {
+    markSimulationEnd();
+    hooks[1].original(self, unused);
+}
+
+void drawFrame(void* self, uint32_t frame) {
+    if (std::lock_guard guard(lock); true) pairs.draw(frame);
+    hooks[2].original(self, frame);
+}
+
+void renderFrame(void* self, uint32_t frame) {
+    if (std::lock_guard guard(lock); true) pairs.render(frame - 1); // The game has counted on since it was drawn.
+    hooks[3].original(self, frame);
+}
+
+bool patchLoop(bool install) {
+    if (!knownGame()) return false;
+    for (const auto& hook : hooks)
+        if (hook.slot != (install ? hook.original : hook.ours)) return false;
     const auto size = uintptr_t(sysconf(_SC_PAGESIZE));
-    auto* page = reinterpret_cast<void*>(uintptr_t(loopSlot) & ~(size - 1));
-    if (mprotect(page, size, PROT_READ | PROT_WRITE)) return false;
-    __atomic_store_n(loopSlot, to, __ATOMIC_RELEASE);
-    mprotect(page, size, PROT_READ);
+    for (const auto& hook : hooks) {
+        auto* page = reinterpret_cast<void*>(uintptr_t(&hook.slot) & ~(size - 1));
+        if (mprotect(page, size, PROT_READ | PROT_WRITE)) return false;
+        hook.slot = install ? hook.ours : hook.original;
+        mprotect(page, size, PROT_READ);
+    }
     return true;
 }
 
@@ -232,7 +267,7 @@ bool installInputHook(const Device& gpu, bool antiLag) {
     original = next;
     if (!__atomic_compare_exchange_n(pumpSlot, &expected, &pump, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
-    if (!patchLoop(loopTop, beginFrame)) std::fprintf(stderr, "[SOTR] XeLL: no matching main loop, so it cannot wait\n");
+    if (!patchLoop(true)) std::fprintf(stderr, "[SOTR] XeLL: no matching main loop, so it cannot wait\n");
     driver = {gpu.device, fn};
     return fn != nullptr;
 }
@@ -313,7 +348,7 @@ void removeInputHook() {
     if (!driver.device) return;
     Pump expected = pump;
     __atomic_compare_exchange_n(pumpSlot, &expected, original.load(), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-    patchLoop(beginFrame, loopTop);
+    patchLoop(false);
     stop(guard, true);
 }
 } // namespace sotr

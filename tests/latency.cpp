@@ -78,82 +78,128 @@ int Xell::mark(uint32_t frame, Marker marker) {
 } // namespace sotr
 
 namespace {
-// Plays frames one letter at a time: s simulates, r renders the oldest that is not yet, p presents the oldest rendered.
-// e presents something that was never simulated, d drops the oldest frame before it is rendered.
+// Plays frames one letter at a time: s simulates and draws, l simulates without drawing, r renders the oldest that is
+// not yet, p presents it. e presents once more, d renders the oldest without a present.
 struct Play {
     sotr::FramePairs pairs;
-    struct Picture { uint32_t simulated, submitted; };
-    std::deque<Picture> waiting, rendered;
-    uint32_t last = 0;
-    int wrong = 0; // Presents with another number than their simulation or submission.
+    struct Frame { uint32_t game, number; };
+    std::deque<Frame> waiting;
+    std::vector<uint32_t> sleeps;
+    uint32_t game = 700, last = 0, undrawn = 0; // The game counts from anywhere.
+    Frame rendered{};
+    int wrong = 0; // Presents with another number than their simulation.
+    uint32_t simulate() {
+        const auto number = pairs.simulate();
+        check(!number || sleeps.empty() || number > sleeps.back(), "no number sleeps twice");
+        if (number) sleeps.push_back(number);
+        return number;
+    }
     void run(std::string_view steps, int times = 1) {
         while (times--)
             for (const char step : steps) switch (step) {
-                case 's': waiting.push_back({pairs.simulate(), 0}); break;
-                case 'r': {
-                    const auto first = pairs.submit();
-                    check(!pairs.submit(), "only the first submission begins a frame");
-                    check(pairs.close() == first, "submissions begin and end with one number");
-                    waiting.front().submitted = first;
-                    rendered.push_back(waiting.front());
-                    waiting.pop_front();
+                case 'l': undrawn = simulate(); break;
+                case 's': {
+                    const auto number = simulate();
+                    waiting.push_back({++game, number ? number : std::exchange(undrawn, 0)});
+                    undrawn = 0;
+                    pairs.draw(game);
                     break;
                 }
-                case 'd': waiting.pop_front(); break;
-                case 'e': present({}); break;
-                case 'p':
-                    present(rendered.front());
-                    rendered.pop_front();
+                case 'd':
+                case 'r': {
+                    rendered = waiting.front();
+                    waiting.pop_front();
+                    pairs.render(rendered.game);
+                    const auto first = pairs.submit();
+                    check(!pairs.submit(), "only the first submission begins a frame");
+                    check(pairs.close() == first && !pairs.close(), "submissions begin and end with one number");
+                    check(!first || first == last + 1, "submissions have the number of the next present");
+                    break;
+                }
+                case 'e': rendered.number = 0; [[fallthrough]];
+                case 'p': {
+                    const auto number = pairs.present();
+                    check(number == last + 1, "numbers count up by one");
+                    last = number;
+                    wrong += rendered.number != number;
+                }
             }
     }
-    void present(Picture picture) {
-        const auto number = pairs.present();
-        check(number == last + 1, "numbers count up by one");
-        last = number;
-        wrong += picture.simulated != number || picture.submitted != number;
+    // Whether every sleep since then had the number after the one before.
+    bool holes(size_t from) const {
+        for (size_t i = from + 1; i < sleeps.size(); ++i)
+            if (sleeps[i] != sleeps[i - 1] + 1) return true;
+        return false;
     }
 };
-void settles(const char* steady, const char* disturbance, const char* what) {
-    Play play;
-    play.run("s");
-    play.run(steady, 100);
-    play.wrong = 0;
-    play.run(steady, 100);
-    check(!play.wrong, what);
-    play.run(disturbance);
-    play.run(steady, 40);
-    play.wrong = 0;
-    play.run(steady, 200);
-    if (play.wrong) std::printf("%d of 200 frames have the wrong number after \"%s\" in \"%s\"\n", play.wrong, disturbance, steady);
-    check(!play.wrong, what);
-}
 void pairing() {
-    for (auto steady : {"srp", "rsp"}) { // The next frame is always in simulation when one is presented.
-        settles(steady, "", "the normal order");
-        settles(steady, "e", "a present without a simulation");
-        settles(steady, "eeeeeeeeee", "a loading screen");
-        settles(steady, "sd", "a frame that is never rendered");
-        settles(steady, "sdsdsd", "three frames that are never rendered");
-        settles(steady, "sssssssddddddd", "a minimized window");
+    // How far the simulation runs ahead: by nothing, a frame, two frames.
+    const struct { const char *start, *steady; } speeds[]{{"", "srp"}, {"s", "srp"}, {"s", "rsp"}, {"ss", "rsp"}, {"ss", "srp"}};
+    for (const auto [start, steady] : speeds) {
+        const auto settled = [&](const char* disturbance, const char* what) {
+            Play play;
+            play.run(start), play.run(steady, 20);
+            play.run(disturbance), play.run(steady, 6); // Three lost ones, two on their way.
+            play.wrong = 0;
+            const auto from = play.sleeps.size();
+            play.run(steady, 200);
+            check(!play.wrong && !play.holes(from) && play.sleeps.size() == from + 200, what);
+            if (play.wrong) std::printf("%d of 200 frames have the wrong number after \"%s\" in \"%s\"\n", play.wrong, disturbance, steady);
+        };
+        settled("", "the normal order");
+        settled("l", "a loop that draws nothing");
+        settled("e", "a present without a simulation");
+        settled("eeeeeeeeee", "ten presents without a simulation");
+        settled("sd", "a frame that is not presented");
+        settled("sdsdsd", "three frames that are not presented");
     }
-    Play().run("srp", 100); // A loop that waits for its present gets numbers too, only their times are off by one.
+    // The simulation comes early or late, but every frame is drawn and presented: no holes, never a wrong number.
+    Play play;
+    play.run("srp", 3);
+    play.wrong = 0;
+    const auto from = play.sleeps.size();
+    for (int i = 0; i < 200; ++i) play.run(i % 7 ? "srp" : "srsprp"), play.run(i % 5 ? "srp" : "ssrsprprp"), play.run(i % 3 ? "" : "lsrp");
+    check(!play.wrong && !play.holes(from), "a loop that is sometimes early and sometimes late");
+    // A loading screen draws without the main loop.
+    for (int i = 0; i < 700; ++i) play.pairs.draw(++play.game), play.pairs.render(play.game), play.pairs.present();
+    play.last += 700;
+    play.run("srp");
+    play.wrong = 0;
+    const auto after = play.sleeps.size() - 1;
+    play.run("srp", 50);
+    check(!play.wrong && !play.holes(after), "after a loading screen");
 }
 
 // ---- The game
 using Pump = void (*)();
-using Loop = void (*)(void*);
+using Loop = void (*)(void*, uint32_t);
 auto& pumpSlot = *reinterpret_cast<std::atomic<Pump>*>(0x4579708);
-auto& loopSlot = *reinterpret_cast<std::atomic<Loop>*>(0x39ed9c0);
+auto& loopSlot = *reinterpret_cast<std::atomic<Loop>*>(0x39ed9c0); // Before input.
+auto& waitSlot = *reinterpret_cast<std::atomic<Loop>*>(0x3a77eb0); // After simulation.
+auto& drawSlot = *reinterpret_cast<std::atomic<Loop>*>(0x3a77ea8); // After the wait.
+auto& renderSlot = *reinterpret_cast<std::atomic<Loop>*>(0x3a77eb8); // The render thread begins.
+const auto loopTop = reinterpret_cast<Loop>(0x11970e0), waitForRender = reinterpret_cast<Loop>(0x1807770),
+           afterWait = reinterpret_cast<Loop>(0x18065d0), renderBegins = reinterpret_cast<Loop>(0x1806660);
+std::atomic<uint32_t> drawn{700}, begun{700}; // Frames, as the game counts them.
+void draw() {
+    waitSlot.load()(nullptr, 0);
+    drawSlot.load()(nullptr, drawn + 1);
+    ++drawn;
+}
 bool makeGame() {
-    for (const uintptr_t page : {0x4579000, 0x39ed000, 0x6aa6000, 0x1197000})
+    for (const uintptr_t page : {0x4579000, 0x39ed000, 0x3a77000, 0x6aa6000, 0x1197000, 0x1806000, 0x1807000})
         if (mmap(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != reinterpret_cast<void*>(page))
             return false;
-    *reinterpret_cast<uint8_t*>(0x11970e0) = 0xc3; // ret
+    for (auto method : {loopTop, waitForRender, afterWait, renderBegins}) *reinterpret_cast<uint8_t*>(method) = 0xc3; // ret
     pumpSlot = SDL_PumpEvents;
-    loopSlot = reinterpret_cast<Loop>(0x11970e0);
+    loopSlot = loopTop;
+    waitSlot = waitForRender;
+    drawSlot = afterWait;
+    renderSlot = renderBegins;
     return true;
 }
 uint32_t present() { // As the layer does it.
+    renderSlot.load()(nullptr, ++begun + 1);
     sotr::markSubmission();
     sotr::markSubmission();
     sotr::markLastSubmission();
@@ -177,8 +223,9 @@ void hire(sotr::Xell& xell) {
 void markers() {
     const sotr::Device gpu{.device = reinterpret_cast<VkDevice>(1), .deviceProc = proc};
     check(sotr::installInputHook(gpu, true), "Anti-Lag 2 is there");
-    const auto simulate = [] { loopSlot.load()(nullptr); };
+    const auto simulate = [] { loopSlot.load()(nullptr, 0), draw(); };
     const auto pump = [] { pumpSlot.load()(); };
+    simulate();
     check(!present(), "no numbers without XeLL");
 
     choice = sotr::AntiLag;
@@ -210,7 +257,7 @@ void markers() {
     for (int i = 0; i < 10; ++i) present(), simulate(), pump();
     check(driverInputs == inputs && !driverOn && driverOffs == 2, "off is off");
     sotr::removeInputHook();
-    check(pumpSlot == SDL_PumpEvents && loopSlot == reinterpret_cast<Loop>(0x11970e0), "the game gets its functions back");
+    check(pumpSlot == SDL_PumpEvents && loopSlot == loopTop && waitSlot == waitForRender && drawSlot == afterWait && renderSlot == renderBegins, "the game gets its functions back");
 }
 
 // All threads of the game at once, and the menu that keeps changing its mind.
@@ -221,8 +268,11 @@ void threads() {
     std::atomic<unsigned> simulated{}, frames{}, uses{};
     std::thread pump([&] { while (!stop) pumpSlot.load()(), std::this_thread::yield(); });
     std::thread simulation([&] {
+        unsigned loops = 0;
         while (!stop) {
-            loopSlot.load()(nullptr);
+            loopSlot.load()(nullptr, 0);
+            if (loops++ % 7 == 3) continue; // Not every frame is drawn.
+            draw();
             for (++simulated; !stop && simulated > frames + 1;) std::this_thread::yield();
         }
     });
