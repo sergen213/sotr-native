@@ -86,6 +86,7 @@ int Xess::needs(const Device& device, Needs& needs) {
 }
 
 Xess::~Xess() {
+    if (uploader.joinable()) uploader.join();
     if (context) dll.xessDestroyContext(context);
 }
 
@@ -120,9 +121,30 @@ int Xess::create(const Device& device, VkExtent2D from, VkExtent2D to) {
 }
 
 int Xess::ready() {
+    if (state == Uploading) {
+        if (!uploaded.load(std::memory_order_acquire)) return 0;
+        uploader.join();
+        state = uploadResult < 0 ? Failed : Ready;
+        return uploadResult < 0 ? uploadResult : 1;
+    }
     if (state != Building) return state == Ready ? 1 : XESS_RESULT_ERROR_UNINITIALIZED;
-    int result = dll.xessGetPipelineBuildStatus(context);
+    const int result = dll.xessGetPipelineBuildStatus(context);
     if (result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS) return 0;
+    if (result < 0) {
+        state = Failed;
+        return result;
+    }
+    // Never on the caller's thread: it waits for all the work that is already on the queue, and some of
+    // that may itself wait for the caller to go on.
+    state = Uploading;
+    uploader = std::thread([this] {
+        uploadResult = upload();
+        uploaded.store(true, std::memory_order_release);
+    });
+    return 0;
+}
+
+int Xess::upload() {
     xess_vk_init_params_t init{};
     init.outputResolution = {output.width, output.height};
     init.initFlags = flags;
@@ -133,10 +155,9 @@ int Xess::ready() {
             render.width <= range.largest.width && render.height <= range.largest.height)
             init.qualitySetting = xess_quality_settings_t(setting);
     }
-    if (result >= 0) result = init.qualitySetting ? dll.xessVKInit(context, &init) : XESS_RESULT_ERROR_INVALID_ARGUMENT;
-    if (result >= 0) result = dll.xessSetVelocityScale(context, float(render.width), float(render.height));
-    state = result < 0 ? Failed : Ready;
-    return result < 0 ? result : 1;
+    if (!init.qualitySetting) return XESS_RESULT_ERROR_INVALID_ARGUMENT;
+    const int result = dll.xessVKInit(context, &init);
+    return result < 0 ? result : dll.xessSetVelocityScale(context, float(render.width), float(render.height));
 }
 
 int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image& color, const Image& depth, const Image& motion,
