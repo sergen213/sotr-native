@@ -113,6 +113,11 @@ void questions(host::Module* module) {
     CHECK(handle("KERNEL32") && procedure(handle("KERNEL32"), "GetLastError") == host::standIn("GetLastError"));
     CHECK(!procedure(handle("kernel32.dll"), "NoSuchFunction") && host::lastError() == 127);
     CHECK(!library("nvapi64.dll") && host::lastError() == 126);
+    // A system DLL exists as soon as somebody provides one of the functions that stand for it.
+    CHECK(!library("d3d12.dll"));
+    const host::Export part[] = {{"D3D12CreateRootSignatureDeserializer", reinterpret_cast<void*>(&twice)}};
+    host::provide(part);
+    CHECK(library("d3d12.dll") && procedure(handle("D3D12"), part->name) == part->address);
     CHECK(!library("vulkan-1.dll") && library(host::windowsPath(module->path).c_str()) == image->base);
 
     auto query = windows<size_t MSABI(const void*, uint32_t*, size_t)>("VirtualQuery");
