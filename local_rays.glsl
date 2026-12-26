@@ -7,7 +7,7 @@ layout(binding = 2) uniform texture2D cameraDepth;
 layout(binding = 3) uniform image2DArray mask;
 layout(binding = 4) uniform accelerationStructureEXT surfaces;
 layout(binding = 5, std430) readonly buffer Lights { float records[]; };
-layout(binding = 13, std430) readonly buffer Moving { uint moving[]; }; // Only for rays on the grid.
+layout(binding = 8, std430) readonly buffer Moving { uint moving[]; }; // Only for rays on the grid.
 layout(push_constant) uniform Capture {
     int rays, spacing; // Zero spacing selects XFB.
     uint layers, complete, drawCount;

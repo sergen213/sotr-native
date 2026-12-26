@@ -5,7 +5,7 @@
 // The game's stencil tells, but only right after the game has read it here is it sure to be readable.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 2) uniform utexture2D stencil; // The game's own view, which has the stencil in green.
-layout(binding = 13, std430) writeonly buffer Moving { uint moving[]; };
+layout(binding = 8, std430) writeonly buffer Moving { uint moving[]; };
 
 void main() {
     const ivec2 size = textureSize(stencil, 0), word = ivec2(gl_GlobalInvocationID.xy);

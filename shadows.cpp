@@ -57,10 +57,9 @@ constexpr VkDescriptorType bindings[] = {
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     // Ray lists: indirect arguments, then three kinds of records.
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 };
-constexpr uint32_t historySlot = 8, listSlot = 9, listParts = 4, movingSlot = 13; // Sun, both, lamps.
+constexpr uint32_t ownSlot = 8, listSlot = 9, listParts = 4; // Slot 8: the sun's history, or for lamps what moves.
 struct ShadowPass {
     VkDevice device{};
     VkDescriptorSetLayout set{};
@@ -91,8 +90,7 @@ bool prepareLists(const Device& d, const ShadowFrame& frame) {
         VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &push};
         vkGetPhysicalDeviceProperties2(d.physical, &props);
         const auto& limits = props.properties.limits;
-        // No pass has both the history and the marks.
-        lists = {d.device, push.maxPushDescriptors >= std::size(bindings) - 1 && limits.maxPerStageDescriptorStorageBuffers >= 8 &&
+        lists = {d.device, push.maxPushDescriptors >= std::size(bindings) && limits.maxPerStageDescriptorStorageBuffers >= 8 &&
                                limits.maxDescriptorSetStorageBuffers >= 8,
                  VkDeviceSize(limits.maxComputeWorkGroupCount[0]) * 64};
         if (!lists.supported) std::fprintf(stderr, "[sotr] No ray lists; tracing every shadow ray in place\n");
@@ -234,7 +232,7 @@ VkResult initialize(ShadowPass& pass, VkDevice device, bool local, uint32_t text
         if (result != VK_SUCCESS) return result;
     }
     set.bindingCount = cutouts ? 8 : 6;
-    slots[set.bindingCount++] = slots[local ? movingSlot : historySlot];
+    slots[set.bindingCount++] = slots[ownSlot];
     if (listed) for (uint32_t i = 0; i < listParts; ++i) slots[set.bindingCount++] = slots[listSlot + i];
     set.pBindings = slots;
     auto result = vkCreateDescriptorSetLayout(device, &set, nullptr, &pass.set);
@@ -345,7 +343,7 @@ bool bind(ShadowPass& pass, VkDevice device, VkCommandBuffer cmd, const ShadowFr
     const bool marked = marks.buffer && moving.size.width == frame.mask.size.width && moving.size.height == frame.mask.size.height;
     if (records && frame.meshStep && !marked) return false;
     // Only rays on the camera's depth look at the marks. The others get any buffer.
-    writes[count].dstBinding = records ? movingSlot : historySlot;
+    writes[count].dstBinding = ownSlot;
     writes[count++].pBufferInfo = !records ? &frame.history : marked ? &marks : records;
     // The sun has two kinds of records. Its rays use the space of the last two parts.
     VkDescriptorBufferInfo sunRays = lists.parts[2];
@@ -503,7 +501,7 @@ bool markMoving(const Device& dev, VkCommandBuffer cmd, const Image& stencil) {
     const VkDescriptorBufferInfo bits{moving.bits.buffer, 0, VK_WHOLE_SIZE};
     const VkWriteDescriptorSet writes[]{
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, 2, 0, 1, bindings[2], &source, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, movingSlot, 0, 1, bindings[movingSlot], nullptr, &bits, nullptr}};
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, ownSlot, 0, 1, bindings[ownSlot], nullptr, &bits, nullptr}};
     barrier(cmd, computeRead, computeWrite);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.filter);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, uint32_t(std::size(writes)), writes);
