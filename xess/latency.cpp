@@ -1,13 +1,15 @@
 #include "latency.hpp"
-#include "host.hpp"
+#include "win32.hpp"
 
 #include <xell/xell.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 // xell_d3d12.h wants Windows' d3d12.h for this one function.
 extern "C" xell_result_t xellD3D12CreateContext(ID3D12Device*, xell_context_handle_t*);
@@ -30,6 +32,17 @@ struct {
 } dll;
 template <class F, class... A> int call(F function, A... args) { return host::call(XELL_RESULT_ERROR_UNKNOWN, function, args...); }
 
+// XeLL waits by asking for the time until it has come, which would keep a core busy for most of each frame.
+// Its clock therefore naps once a sleep() has asked more often than it does when there is nothing to wait for.
+thread_local unsigned asked; // 0 outside sleep().
+MSABI int64_t performanceCounter() {
+    if (asked && ++asked > 64) std::this_thread::sleep_for(std::chrono::microseconds(20));
+    int64_t ticks;
+    static const auto counter = reinterpret_cast<int32_t(MSABI*)(int64_t*)>(host::standIn("QueryPerformanceCounter"));
+    counter(&ticks);
+    return ticks;
+}
+
 // Of the DLL's own threads too.
 MSABI void log(const char* message, xell_logging_level_t level) {
     std::fprintf(stderr, "[SOTR] XeLL %s: %s\n", level >= XELL_LOGGING_LEVEL_WARNING ? "warns" : "says", message);
@@ -38,6 +51,8 @@ MSABI void log(const char* message, xell_logging_level_t level) {
 
 bool Xell::load(const char* folder) {
     static const bool loaded = [&] {
+        static const host::Export clock{"_Query_perf_counter", reinterpret_cast<void*>(performanceCounter)};
+        host::provide({&clock, 1});
         auto* module = host::load((std::string(folder) + "/libxell.dll").c_str());
         if (!module) return false;
         bool complete = true;
@@ -106,7 +121,13 @@ int Xell::mode(bool& lowLatency, uint32_t& minimumIntervalUs) const {
     return result;
 }
 
-int Xell::sleep(uint32_t frame) { return handle ? call(dll.xellSleep, handle, frame) : XELL_RESULT_ERROR_INVALID_CONTEXT; }
+int Xell::sleep(uint32_t frame) {
+    if (!handle) return XELL_RESULT_ERROR_INVALID_CONTEXT;
+    asked = 1;
+    const int result = call(dll.xellSleep, handle, frame);
+    asked = 0;
+    return result;
+}
 
 int Xell::mark(uint32_t frame, Marker marker) {
     return handle ? call(dll.xellAddMarkerData, handle, frame, xell_latency_marker_type_t(marker)) : XELL_RESULT_ERROR_INVALID_CONTEXT;
