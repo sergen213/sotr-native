@@ -78,6 +78,8 @@ host::Module* loading(const char* path) {
     CHECK(module && host::load(path) == module);
     const auto second = host::load(path, 1);
     CHECK(second && second != module && host::load(path, 1) == second && host::load(path) == module);
+    // The first thing that a thread does, with the GS register it has from this one.
+    std::thread([&] { CHECK(host::load(path) == module); }).join();
     thread = get<Int>(module, "thread");
     step = 2, step.notify_all();
     before.join();
