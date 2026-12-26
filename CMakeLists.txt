@@ -213,7 +213,15 @@ if(BUILD_TESTING)
     add_test(NAME handle_tracking COMMAND test_tracking)
     add_executable(test_upscaler tests/upscaler.cpp settings.cpp)
     add_test(NAME upscaler_settings COMMAND test_upscaler)
-    # Needs any Vulkan device, also one on the CPU. Skipped without one.
+    # The next two need any Vulkan device, also one on the CPU. Skipped without one.
+    add_executable(test_present tests/present.cpp present.cpp memory.cpp completion.cpp ${VOLK_DIR}/volk.c
+        ${CMAKE_CURRENT_BINARY_DIR}/present.comp.h ${CMAKE_CURRENT_BINARY_DIR}/present_split.comp.h ${CMAKE_CURRENT_BINARY_DIR}/present_join.comp.h)
+    target_include_directories(test_present PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
+    target_compile_definitions(test_present PRIVATE VK_NO_PROTOTYPES)
+    target_link_libraries(test_present PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    set_target_properties(test_present PROPERTIES ENABLE_EXPORTS ON) # present.cpp looks SDL up by name.
+    add_test(NAME presentation COMMAND test_present)
+    set_tests_properties(presentation PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_culling tests/culling.cpp culling.cpp memory.cpp completion.cpp ${VOLK_DIR}/volk.c ${CMAKE_CURRENT_BINARY_DIR}/caster_cull.comp.h)
     target_include_directories(test_culling PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
     target_compile_definitions(test_culling PRIVATE VK_NO_PROTOTYPES)

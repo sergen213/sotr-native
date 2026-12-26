@@ -1407,8 +1407,7 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
     bool canGenerate=fgAvailable && canCopyGeneratedFrame(*i);
     canGenerate=canGenerate && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical,i->surface,&caps)==VK_SUCCESS;
     if(canGenerate){
-        auto wanted=std::max(i->minImageCount+1,caps.minImageCount+2);
-        config.minImageCount=caps.maxImageCount?std::min(wanted,caps.maxImageCount):wanted;
+        config.minImageCount=swapchainImages(i->minImageCount,caps.minImageCount,caps.maxImageCount,uint32_t(generatedTimes().size()));
         canGenerate=config.minImageCount>caps.minImageCount;
     }
     if(drainPresentation()!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;

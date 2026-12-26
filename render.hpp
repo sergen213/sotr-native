@@ -2,6 +2,7 @@
 #include <volk.h>
 #include <vulkan/vk_layer.h>
 #include <cstdint>
+#include <span>
 
 namespace sotr {
 struct Device {
@@ -17,6 +18,7 @@ struct Device {
 };
 // The functions of the next layer, except that queues are shared with the presenter. For libraries that call Vulkan themselves.
 PFN_vkVoidFunction VKAPI_PTR sharedDeviceProc(VkDevice, const char* name);
+constexpr uint32_t mostGenerated = 3; // Images between two rendered ones.
 struct Image {
     VkImage image{};
     VkImageView view{};
@@ -42,10 +44,13 @@ struct TemporalFrame {
 struct Output {
     Image upscaled, depth, motion; // The last two as the upscaler got them.
     bool reset; // The frame before shows something else.
-    unsigned generating; // The generator for the image between this frame and the last one. FSR: generate().
+    unsigned generating; // The generator for the images between this frame and the last one. FSR: generate().
 };
 Output temporal(const Device&, VkCommandBuffer, const TemporalFrame&);
-Image generate(VkCommandBuffer); // For the frame upscaled last. No view when there is nothing to show yet.
+// When FSR's images are, between the rendered ones before (0) and after them (1). Up to mostGenerated.
+std::span<const float> generatedTimes();
+// The one at that time, for the frame upscaled last. No view when there is nothing to show yet.
+Image generate(VkCommandBuffer, float at);
 void destroyGeneration(); // The GPU no longer uses it. Made again when a frame asks for it.
 void destroyTemporal();
 
@@ -98,7 +103,7 @@ struct Interface {
 void recordGeneration(const Device&, uint32_t family, uint64_t frame, VkCommandBuffer composite, const Interface&,
                       const Output&, const Camera&, VkFormat swapFormat);
 enum class Generating { Off, Paused, On };
-// Shows `frame` of gameFrames, or none, with the generated image in front if there is one.
+// Shows `frame` of gameFrames, or none, with the generated images in front if there are any.
 VkResult present(const Device&, VkQueue, uint32_t family, const VkPresentInfoKHR&, const VkSwapchainCreateInfoKHR&,
                  uint64_t frame, uint32_t surfaceMinImages, Generating);
 PFN_vkVoidFunction presentationProc(const char*);

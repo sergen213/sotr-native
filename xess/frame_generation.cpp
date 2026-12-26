@@ -170,7 +170,7 @@ struct FrameGeneration::Impl final : Screen {
             e.color = e.colorPicture.image;
             e.depth = e.depthPicture.image;
             e.motion = e.motionPicture.image;
-            e.generated = e.generatedPicture.image;
+            e.generated[0] = e.generatedPicture.image;
         }
         if (!dx->share(input) || !dx->share(finished)) return failed("The two Vulkan devices cannot share semaphores");
         if (FAILED(device->CreateCommandList(0, direct.Type, entries[0].allocator.get(), nullptr, IID_OUT(list))) || FAILED(list->Close()))
@@ -365,7 +365,11 @@ void FrameGeneration::skip(uint32_t number) {
     }
     impl->changed.notify_all();
 }
-FrameGeneration::Result FrameGeneration::result(Slot* slot, uint64_t nanoseconds) {
+std::span<const float> FrameGeneration::times() const {
+    static constexpr float middle[]{0.5f};
+    return middle;
+}
+FrameGeneration::Result FrameGeneration::result(Slot* slot, uint64_t nanoseconds, uint32_t) {
     auto& e = static_cast<Impl::Entry&>(*slot);
     std::unique_lock hold(impl->lock);
     impl->changed.wait_for(hold, std::chrono::nanoseconds(nanoseconds), [&] { return e.use == Impl::Entry::Done; });

@@ -584,15 +584,15 @@ bool quarters(const Headless& game, const char* folder, const char* library, VkE
         if (stages > 1) {
             game.submit(cb[1], [&](VkCommandBuffer cb) {
                 if (cut) return;
-                borrow(game, cb, whole->generated, false);
+                borrow(game, cb, whole->generated[0], false);
                 const auto before = imageBarrier(half->color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, anyWrite, transferWrite);
                 barrier(cb, {}, {&before, 1});
                 const VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {output.width, output.height, 1}};
-                vkCmdCopyImage(cb, whole->generated.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, half->color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                vkCmdCopyImage(cb, whole->generated[0].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, half->color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
                 auto after = imageBarrier(half->color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, half->color.layout, transferWrite, untouched);
                 after.srcQueueFamilyIndex = game.family, after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
                 barrier(cb, {}, {&after, 1});
-                borrow(game, cb, whole->generated, true);
+                borrow(game, cb, whole->generated[0], true);
             }, fg[1]->inputs(), late->value, made ? fg[0]->outputs() : VkSemaphore{}, one.value); // Also reaches the value of `half`.
             frame.motionScaleX = frame.motionScaleY = 0.5f;
             if (cut) fg[1]->release(half);
@@ -616,9 +616,9 @@ bool quarters(const Headless& game, const char* folder, const char* library, VkE
             game.submit(other, [&](VkCommandBuffer cb) {
                 for (int k = 0; k < 3; k++) {
                     if (!slots[k]) continue;
-                    borrow(game, cb, slots[k]->generated, false);
-                    copyOut(cb, slots[k]->generated, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, VkDeviceSize(k) * colorBytes);
-                    borrow(game, cb, slots[k]->generated, true);
+                    borrow(game, cb, slots[k]->generated[0], false);
+                    copyOut(cb, slots[k]->generated[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, VkDeviceSize(k) * colorBytes);
+                    borrow(game, cb, slots[k]->generated[0], true);
                 }
                 barrier(cb, transferWrite, hostRead);
             });
@@ -773,12 +773,12 @@ int main(int argc, char** argv) {
             finished.push_back(now() - sent);
             if (!pace || i == loop - 1) {
                 game.submit(readCb, [&](VkCommandBuffer cb) {
-                    auto b = imageBarrier(slot->generated.image, slot->generated.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, untouched, transferRead);
+                    auto b = imageBarrier(slot->generated[0].image, slot->generated[0].layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, untouched, transferRead);
                     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
                     b.dstQueueFamilyIndex = game.family;
                     barrier(cb, {}, {&b, 1});
                     VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {output.width, output.height, 1}};
-                    vkCmdCopyImageToBuffer(cb, slot->generated.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, 1, &region);
+                    vkCmdCopyImageToBuffer(cb, slot->generated[0].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, 1, &region);
                 });
                 VK_TRY(vkQueueWaitIdle(game.queue));
                 rows(output.height, [&](uint32_t y) { for (uint32_t x = 0; x < output.width; x++) truth[size_t(y) * output.width + x] = scene.color(x, y, float(phase) - 0.5f); });

@@ -7,7 +7,7 @@ using sotr::SceneSplit;
 std::vector<uint64_t> play(std::span<const uint64_t> costs, SceneSplit::Cuts cuts) {
     std::vector<uint64_t> ticks{50000};
     for (unsigned i = 0; i < costs.size(); ++i) {
-        if (i && (i == cuts.generated || i == cuts.real)) ticks.push_back(ticks.back() + 7000);
+        if (i && (i == cuts.generated || i == cuts.real || i == cuts.between[0] || i == cuts.between[1])) ticks.push_back(ticks.back() + 7000);
         ticks.push_back(ticks.back() + costs[i]);
     }
     return ticks;
@@ -73,6 +73,91 @@ bool splits() {
         }
     return true;
 }
+// Three generated images: four flips in front of and between the pieces of a scene.
+bool pieces() {
+    const auto fail = [](const char *what) { return std::fprintf(stderr, "Several images: %s\n", what), false; };
+    std::vector<uint64_t> costs(40, 200);
+    costs[30] = 2600; // Ray tracing cannot be cut.
+    costs[38] = 1500;
+    const auto whole = sum(costs, 0, 40) + 150;
+    const auto longest = [&](SceneSplit::Cuts c, uint64_t beside) {
+        uint64_t result = whole + std::max(beside, sum(costs, 0, c.generated)) - sum(costs, 0, c.real);
+        for (unsigned i = 1; i <= 3; ++i) result = std::max(result, sum(costs, c.flip(i - 1, 3), c.flip(i, 3)));
+        return result;
+    };
+    SceneSplit split;
+    auto cuts = split.early(40, 0, 150, 0, 0, 3);
+    if (!(cuts.generated <= cuts.between[0] && cuts.between[0] <= cuts.between[1] && cuts.between[1] <= cuts.real)) return fail("flips out of order");
+    split.measure(40, play(costs, cuts), cuts, 0);
+    cuts = split.early(40, 0, 150, 0, 1, 3);
+    if (longest(cuts, 0) > whole * 30 / 100) return fail("a flip waits behind a long piece");
+    if (split.early(40, whole, 150, 0, 1, 3).generated) return fail("delayed without need");
+    // The images come from elsewhere, 4 of 13 ms after the scene.
+    if (const auto c = split.early(40, 0, 150, 4000, 1, 3); longest(c, 4000) > whole * 36 / 100) return fail("the queue idles");
+    // Two flips are out. The next one is 700 away, and the last one 1000 behind it.
+    if (split.late(40, 700, 1, 1000, 3, 2) != SceneSplit::Cuts{0, 8, {0, 3}}) return fail("a late scene missed the remaining time");
+    if (split.late(40, 700, 1, 1000, 3, 3) != SceneSplit::Cuts{0, 3}) return fail("a scene behind the last generated flip");
+    // Any cuts read back the same costs.
+    for (const SceneSplit::Cuts c : {SceneSplit::Cuts{0, 9, {0, 4}}, {3, 3, {3, 3}}, {2, 40, {7, 7}}, {0, 0, {}}, {40, 40, {40, 40}}, {1, 39, {2, 31}}}) {
+        SceneSplit fresh;
+        fresh.measure(40, play(costs, c), c, 0);
+        if (fresh.late(40, sum(costs, 0, 33), 0).real != 33) return fail("costs shifted");
+    }
+    // The most buffers there can be, on every frame of the game's thread.
+    const auto start = std::chrono::steady_clock::now();
+    split.early(SceneSplit::limit, 0, 150, 0, 1, 3);
+    if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(5)) return fail("the cuts take too long");
+    return true;
+}
+// Even flips with one to three generated images, below and at the display's limit, with uneven renders.
+bool flips() {
+    using namespace std::chrono_literals;
+    using Clock = sotr::Cadence::Clock;
+    for (int hz : {0, 60, 120, 160, 240, 480})
+        for (int images = 1; images <= 3; ++images)
+            for (auto period : {12ms, 20ms, 33ms}) {
+                sotr::Cadence cadence;
+                auto arrival = Clock::time_point{1s};
+                Clock::time_point due[4], before{};
+                for (int i = 0; i < 400; ++i) {
+                    // At the limit of the display the scene waits for it.
+                    arrival = std::max(arrival + period + (i % 2 ? 600us : -600us), cadence.real);
+                    due[0] = cadence.generatedDeadline(arrival, hz, unsigned(images));
+                    before = cadence.real;
+                    for (int k = 0; k < images; ++k) {
+                        due[k + 1] = cadence.nextDeadline(due[k], before);
+                        before = due[k];
+                    }
+                    const auto shortest = cadence.shortest();
+                    const auto even = std::max<Clock::duration>(shortest, Clock::duration(period) / (images + 1));
+                    if (i > 200)
+                        for (int k = 0; k <= images; ++k) {
+                            const auto gap = due[k] - (k ? due[k - 1] : cadence.real);
+                            if (gap < shortest || std::chrono::abs(gap - even) > 300us || (even > shortest && due[0] - arrival > 3ms)) {
+                                std::fprintf(stderr, "%d images at %d Hz: gap %d is %.2f instead of %.2f ms, %.2f ms after the scene\n", images, hz, k,
+                                             std::chrono::duration<double, std::milli>(gap).count(), std::chrono::duration<double, std::milli>(even).count(),
+                                             std::chrono::duration<double, std::milli>(due[0] - arrival).count());
+                                return false;
+                            }
+                        }
+                    cadence.real = due[images];
+                }
+            }
+    // Fewer images for a moment, when the display has none to spare: the period stays.
+    sotr::Cadence cadence;
+    auto arrival = Clock::time_point{1s};
+    for (int i = 0; i < 200; ++i) {
+        const unsigned images = i % 50 == 49 ? 1 : 3;
+        arrival += 24ms;
+        const auto first = cadence.generatedDeadline(arrival, 240, images);
+        if (i > 100 && std::chrono::abs(cadence.spacing * (images + 1) - 24ms) > 1ms) {
+            std::fprintf(stderr, "Another number of images upset the rhythm at frame %d\n", i);
+            return false;
+        }
+        cadence.real = first + images * cadence.spacing;
+    }
+    return true;
+}
 } // namespace
 
 int main() {
@@ -85,7 +170,7 @@ int main() {
     for (int i = 0; i < 120; ++i) {
         now += i % 2 ? 14800us : 17200us;
         const auto generated = cadence.generatedDeadline(now, 160);
-        const auto real = cadence.realDeadline(generated);
+        const auto real = cadence.nextDeadline(generated, cadence.real);
         if (i > 40 && (generated < now || generated - now > 3ms ||
                        std::chrono::abs(generated - cadence.real - 8ms) > 200us ||
                        std::chrono::abs(real - generated - 8ms) > 200us)) {
@@ -99,7 +184,7 @@ int main() {
     for (int i = 0; i < 30; ++i) {
         now = std::max(now + 10ms, cadence.real);
         const auto generated = cadence.generatedDeadline(now, 160);
-        const auto real = cadence.realDeadline(generated);
+        const auto real = cadence.nextDeadline(generated, cadence.real);
         if (generated - cadence.real < 6250us || real - generated < 6250us ||
             (i == 29 && real - cadence.real > 13ms)) {
             std::fputs("Refresh ceiling or recovery failed\n", stderr);
@@ -112,7 +197,7 @@ int main() {
     // display time, but a blocked swapchain should not cost another refresh.
     auto start = cadence.generatedDeadline(cadence.real + 5ms, 160);
     auto shown = cadence.handoff(start, start + 1400us);
-    if (cadence.realDeadline(shown) - (start + 1400us) < 6250us ||
+    if (cadence.nextDeadline(shown, cadence.real) - (start + 1400us) < 6250us ||
         cadence.handoff(start, start + 20ms) - start > 2ms) {
         std::fputs("Overlay or swapchain wait distorted the midpoint\n", stderr);
         return 1;
@@ -120,7 +205,7 @@ int main() {
 
     sotr::Cadence capped;
     auto midpoint = capped.generatedDeadline(Clock::time_point{1s}, 60);
-    if (capped.realDeadline(midpoint) - midpoint < 16666us) {
+    if (capped.nextDeadline(midpoint, capped.real) - midpoint < 16666us) {
         std::fputs("Overlapping GPU work bypassed the refresh ceiling\n", stderr);
         return 1;
     }
@@ -133,7 +218,7 @@ int main() {
         arrival += 2 * interval;
         loaded.overlapped = true;
         const auto generated = loaded.generatedDeadline(arrival, 160);
-        const auto real = loaded.realDeadline(generated);
+        const auto real = loaded.nextDeadline(generated, loaded.real);
         if (i % 90 > 45 && (std::chrono::abs(real - generated - interval) > 200us ||
                             std::chrono::abs(generated - loaded.real - interval) > 200us)) {
             std::fputs("Rendering the next scene distorted the presentation intervals\n", stderr);
@@ -142,14 +227,14 @@ int main() {
         loaded.real = real;
     }
 
-    if (!splits()) return 1;
+    if (!splits() || !pieces() || !flips()) return 1;
 
     // A sustained 20 FPS render must settle at a 25 ms half-period,
     // not continually reset the timer as if coming out of a loading screen.
     sotr::Cadence slow;
     for (int i = 1; i <= 60; ++i) {
         auto g = slow.generatedDeadline(Clock::time_point{50ms * i}, 160);
-        slow.real = slow.realDeadline(g);
+        slow.real = slow.nextDeadline(g, slow.real);
         if (i > 45 && std::chrono::abs(slow.real - g - 25ms) > 300us) {
             std::fputs("Slow rendering repeatedly reset the frame clock\n", stderr);
             return 1;
@@ -158,7 +243,7 @@ int main() {
 
     now += 250ms;
     const auto resumed = cadence.generatedDeadline(now, 160);
-    if (resumed != now || cadence.realDeadline(resumed) - resumed > 10ms) {
+    if (resumed != now || cadence.nextDeadline(resumed, cadence.real) - resumed > 10ms) {
         std::fputs("Repeated a stall on resume\n", stderr);
         return 1;
     }

@@ -530,7 +530,11 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
     return {};
 }
 
-Image generate(VkCommandBuffer cmd) {
+std::span<const float> generatedTimes() {
+    static constexpr float times[]{0.5f}; // The shaders know no other.
+    return times;
+}
+Image generate(VkCommandBuffer cmd, float) {
     if (!active || active->failed) return {};
     try {
         return active->generateFrame(cmd);

@@ -23,7 +23,7 @@ public:
     struct Slot {
         Image color;         // Without the HUD, as shown on the display. R8G8B8A8_UNORM, output size, also a storage image.
         Image depth, motion; // R32_SFLOAT and R16G16_SFLOAT, render size.
-        Image generated;     // R8G8B8A8_UNORM, output size. For copies and sampling.
+        Image generated[mostGenerated]; // R8G8B8A8_UNORM, output size, one for each of times(). For copies and sampling.
         uint64_t value;      // Signal this on inputs() once the first three are complete. A dropped frame need not.
     };
     struct Frame {
@@ -58,7 +58,7 @@ public:
     const char* reason() const; // After Failed.
     static std::span<const char* const> deviceExtensions(); // For the game's device, besides timeline semaphores.
     // After Ready: how many pictures this GPU can generate for each rendered one. One, unless it is Intel's.
-    // shortcut: this class always asks for one, more needs several `generated` per slot and Intel's hardware to test.
+    // shortcut: this class always asks for one, more needs Intel's hardware to test.
     uint32_t supported() const;
     // Timeline semaphores of the game's device.
     VkSemaphore inputs() const;
@@ -75,8 +75,10 @@ public:
     // On from the start. Off, for menus and loading screens: frames only keep XeLL's count, and nothing is generated.
     // Holds from the next submit() or skip() on that the thread gets to.
     void enable(bool);
-    // Waits up to this long for more than Pending.
-    Result result(Slot*, uint64_t nanoseconds = 0);
+    // When its pictures are, between the rendered one before (0) and the slot's (1), rising. The same for every slot.
+    std::span<const float> times() const;
+    // Waits up to this long for more than Pending. `picture` counts as times() does.
+    Result result(Slot*, uint64_t nanoseconds = 0, uint32_t picture = 0);
 
 private:
     struct Impl;
