@@ -1,0 +1,8 @@
+LIBRARY now.dll
+EXPORTS
+provided
+absent
+clobber
+GetCurrentThreadId
+numbered @7 NONAME
+unknown @8 NONAME
