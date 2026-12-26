@@ -1,26 +1,13 @@
-#include "../win32.hpp"
+#include "check.hpp"
 
-#include <cstdio>
-#include <cstdlib>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <sys/eventfd.h>
 #include <thread>
 
-#define CHECK(condition) \
-    if (!(condition)) std::printf("line %d: %s\n", __LINE__, #condition), std::exit(1)
-
-using namespace sotr;
 namespace {
 template <class F> F* get(host::Module* module, const char* name) {
     auto found = host::symbol(module, name);
-    CHECK(found);
-    return reinterpret_cast<F*>(found);
-}
-template <class F> F* windows(const char* name) {
-    auto found = host::standIn(name);
     CHECK(found);
     return reinterpret_cast<F*>(found);
 }
@@ -106,31 +93,10 @@ void refusing(const char* path, const std::filesystem::path& scratch) {
         std::filesystem::remove(file);
     }
 }
-
-void text() {
-    using namespace std::literals;
-    CHECK(host::widen("a\u00e9\u20ac\U0001f600"sv) == u"a\u00e9\u20ac\U0001f600" && host::narrow(u"a\u00e9\u20ac\U0001f600"sv) == "a\u00e9\u20ac\U0001f600");
-    CHECK(host::widen("\xc0\x80\xe2\x82"sv) == u"\ufffd\ufffd\ufffd" && host::narrow(std::u16string_view(u"\xd800x", 2)) == "\ufffdx");
-    CHECK(host::linuxPath("\\\\?\\Z:\\a\\b.dll") == "/a/b.dll" && host::windowsPath("/a/b.dll") == "Z:\\a\\b.dll");
-}
-
-void events() {
-    auto create = windows<void* MSABI(void*, int, int, const char*)>("CreateEventA");
-    auto wait = windows<uint32_t MSABI(void*, uint32_t)>("WaitForSingleObject");
-    auto close = windows<int MSABI(void*)>("CloseHandle");
-    auto automatic = create(nullptr, 0, 1, nullptr), manual = create(nullptr, 1, 0, nullptr);
-    CHECK(wait(automatic, 0) == 0 && wait(automatic, 1) == 258 && wait(manual, 0) == 258);
-    std::thread([&] { eventfd_write(int(uintptr_t(manual)), 1); }).join(); // As a D3D12 fence does it.
-    CHECK(wait(manual, ~0u) == 0 && wait(manual, 0) == 0);
-    CHECK(windows<int MSABI(void*)>("ResetEvent")(manual) && wait(manual, 0) == 258);
-    CHECK(close(manual) && !close(manual) && wait(manual, 0) == ~0u && close(automatic));
-}
 } // namespace
 
 int main(int count, char** arguments) {
     if (count < 2) return 77; // No compiler for the test DLL.
-    text();
-    events();
     refusing(arguments[1], std::filesystem::path(arguments[1]).parent_path());
     loading(arguments[1]);
     std::puts("ok");
