@@ -229,7 +229,7 @@ struct Gpu {
 
     void wait(Slot& slot) {
         if (!slot.busy) return;
-        check(vkWaitForFences(device, 1, &slot.fence, true, 10'000'000'000), "vkWaitForFences");
+        check(vkWaitForFences(device, 1, &slot.fence, true, UINT64_MAX), "vkWaitForFences");
         check(vkResetFences(device, 1, &slot.fence), "vkResetFences");
         slot.busy = false;
         uint64_t times[2]{};
@@ -330,7 +330,7 @@ struct Pass {
 
 // As in the shaders.
 struct ScenePush {
-    float size[2], jitter[2], time, elapsed, detail, brightness, motionScale[2];
+    float size[2], jitter[2], time, elapsed, detail, brightness, motionScale[2], aspect;
     int32_t samples;
 };
 struct ResolvePush {
@@ -429,13 +429,14 @@ Score run(Gpu& gpu, const Options& options) {
 
     // Intel asks for at least this many different offsets.
     const int sequence = std::max(8, int(std::ceil(8.0f * output.height / render.height * output.height / render.height)));
+    const float aspect = float(output.width) / float(output.height);
     Score total;
     int scored = 0;
     for (int frame = 0; frame < options.frames; ++frame) {
         const float jitter[2]{halton(frame % sequence + 1, 2) - 0.5f, halton(frame % sequence + 1, 3) - 0.5f};
         const float elapsed = options.speed / 60, time = float(frame) * elapsed;
         const ScenePush view{{float(render.width), float(render.height)}, {jitter[0], jitter[1]}, time, elapsed, float(output.height), options.brightness,
-                             {options.flip[2], options.flip[3]}, 1};
+                             {options.flip[2], options.flip[3]}, aspect, 1};
         const ResolvePush up{{float(output.width), float(output.height)}, {jitter[0] * options.flip[0], jitter[1] * options.flip[1]}, options.brightness,
                              frame == 0 ? 1u : elapsed == 0 ? 2u : 0u};
         gpu.begin();
@@ -475,7 +476,7 @@ Score run(Gpu& gpu, const Options& options) {
         const bool judge = last || (frame >= options.frames / 2 && (frame - options.frames / 2) % 8 == 0);
         const ResolvePush show{{float(output.width), float(output.height)}, {}, options.brightness, 0};
         if (judge) {
-            const ScenePush large{{float(output.width), float(output.height)}, {}, time, elapsed, float(output.height), options.brightness, {}, 8};
+            const ScenePush large{{float(output.width), float(output.height)}, {}, time, elapsed, float(output.height), options.brightness, {}, aspect, 8};
             reference.run(large, output, {&truth});
             display.run(show, output, {&upscaled, nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
             display.run(show, output, {&truth, nullptr, nullptr, nullptr, nullptr, nullptr}, &expected);
@@ -496,6 +497,7 @@ Score run(Gpu& gpu, const Options& options) {
             write(options.save + "/" + names[i] + ".ppm", result.data, render);
         }
     }
+    phase = "destruction";
     if (xess) std::printf("recording took %.0f us of CPU time per frame\n", recording / options.frames);
     return {total.psnr / scored, total.ssim / scored, gpu.milliseconds / gpu.timed};
 }
