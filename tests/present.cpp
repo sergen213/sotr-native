@@ -20,7 +20,7 @@
 
 using namespace sotr;
 using Clock = std::chrono::steady_clock;
-#define CHECK(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr, "%s, line %d: %s\n", scenario.c_str(), __LINE__, #__VA_ARGS__); std::exit(1); } } while (0)
+#define CHECK(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr, "%s, line %d: %s\n", scenario.c_str(), __LINE__, #__VA_ARGS__); std::fflush(stdout); std::_Exit(1); } } while (0)
 
 namespace {
 std::string scenario;
@@ -44,6 +44,7 @@ struct Event {
 std::mutex guard;
 std::vector<Event> events;
 std::vector<std::pair<VkCommandBuffer, int>> scenes; // Those on their way.
+VkSemaphore answers{}; // The outputs() of XeSS.
 PFN_vkQueueSubmit realSubmit;
 PFN_vkQueuePresentKHR realPresent;
 PFN_vkAcquireNextImageKHR realAcquire;
@@ -63,6 +64,13 @@ VKAPI_ATTR VkResult VKAPI_CALL noteSubmit(VkQueue queue, uint32_t count, const V
                 for (auto& [cb, number] : scenes)
                     if (cb == info[s].pCommandBuffers[i]) event.pieces.push_back(number);
         event.fence = fence;
+        for (uint32_t s = 0; s < count && answers; ++s) // Nothing on the queue waits for a picture of XeSS: the next scene would, too.
+            for (uint32_t i = 0; i < info[s].waitSemaphoreCount; ++i) {
+                if (info[s].pWaitSemaphores[i] != answers) continue;
+                uint64_t reached;
+                VK_TRY(vkGetSemaphoreCounterValue(game.gpu.device, answers, &reached));
+                CHECK(static_cast<const VkTimelineSemaphoreSubmitInfo*>(info[s].pNext)->pWaitSemaphoreValues[i] <= reached);
+            }
         if (!event.pieces.empty()) events.push_back(std::move(event));
     }
     return realSubmit(queue, count, info, fence);
@@ -530,6 +538,7 @@ int main() {
     const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
     VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->input));
     VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->output));
+    answers = stand->output;
     VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->drawn));
     for (auto& e : stand->entries) {
         for (int k = 0; k < 4; ++k) e.kept[k] = keep(VK_FORMAT_R8G8B8A8_UNORM);

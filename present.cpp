@@ -430,6 +430,11 @@ VkResult fetch(Pending &pair) {
         while (which < rendering && made[which].state != Result::Ready) ++which;
         const bool ready = which < rendering, again = which == std::exchange(last, which); // Still in `composed`.
         pair.made += ready && !again;
+        // Here and not on the queue, where the game's next scene would have to wait as well.
+        if (const auto outputs = pair.source->outputs(); ready && !again) {
+            const VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &outputs, &made[which].value};
+            vkWaitSemaphores(pair.device, &info, second);
+        }
         const VkSemaphore waits[]{pair.acquired[flip], pair.source->outputs()};
         const uint64_t values[]{0, ready ? made[which].value : 0};
         constexpr VkPipelineStageFlags stages[]{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
