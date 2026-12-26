@@ -144,19 +144,39 @@ int main() {
     finishMemory();
     CHECK(alive()==0);
 
-    // The same for memory that the game frees.
-    VkDeviceMemory theirs{};
-    const VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,mb,0};
-    CHECK(vkAllocateMemory(d.device,&info,nullptr,&theirs)==VK_SUCCESS && alive()==1);
-    const auto last=frameValue();
-    retire(d,theirs);
-    finished=last-1;
+    // What the game destroys stays one frame longer, also when our own things go at once.
+    const auto theirs=[&] {
+        VkDeviceMemory memory{};
+        VkBuffer buffer{};
+        const VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,mb,0};
+        const VkBufferCreateInfo contents{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,nullptr,0,mb};
+        CHECK(vkAllocateMemory(d.device,&info,nullptr,&memory)==VK_SUCCESS && vkCreateBuffer(d.device,&contents,nullptr,&buffer)==VK_SUCCESS);
+        retire(d,VK_OBJECT_TYPE_DEVICE_MEMORY,number(memory));
+        retire(d,VK_OBJECT_TYPE_BUFFER,number(buffer));
+        return frameValue();
+    };
+    finished=theirs();
     collectRetired();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    CHECK(alive()==1);
-    finished=last;
-    collectRetired();
+    finishMemory();
+    CHECK(alive()==2 && !freeRetired());
+    ++finished;
+    collectRetired(); // Starts the thread again.
     CHECK(soon([] { return alive()==0; }));
+    // At once when the game has no room left, and when the device goes.
+    finished=theirs()+1;
+    CHECK(freeRetired() && alive()==0);
+    recorded+=5;
+    theirs();
+    finishMemory(true);
+    CHECK(alive()==0);
+    // From any thread, while ours are being finished.
+    {
+        std::vector<std::jthread> threads;
+        for(int i=0;i<4;++i)threads.emplace_back([&] { for(int k=0;k<200;++k)theirs(); });
+        for(int i=0;i<50;++i)finishMemory(),collectRetired();
+    }
+    finishMemory(true);
+    CHECK(alive()==0);
 
     // The arena of the frames: wraps around, never into a part that is still read.
     FrameArena arena;
