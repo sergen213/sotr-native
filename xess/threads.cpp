@@ -187,8 +187,9 @@ MSABI void _Thrd_sleep(const Time* until) {
 }
 MSABI void _Thrd_yield() { sched_yield(); }
 MSABI int64_t _Xtime_get_ticks() { return now(CLOCK_REALTIME) / 100; }
-MSABI int64_t _Query_perf_counter() { return now(CLOCK_MONOTONIC); } // As QueryPerformanceCounter.
-MSABI int64_t _Query_perf_frequency() { return second; }
+// As QueryPerformanceCounter. Windows counts in 10 MHz since 2018, and libxell.dll waits forever with other units.
+MSABI int64_t _Query_perf_counter() { return now(CLOCK_MONOTONIC) / 100; }
+MSABI int64_t _Query_perf_frequency() { return second / 100; }
 
 // The work queue. Work may wait for other work, so there is always a thread for the next piece.
 struct Chore { // _Threadpool_chore
