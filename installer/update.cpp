@@ -110,7 +110,7 @@ bool download(QNetworkAccessManager& network, const char* name, QIODevice& out, 
         }
     });
     QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    QTimer::singleShot(hash ? 120000 : 15000, &loop, &QEventLoop::quit);
+    QTimer::singleShot(hash ? 300000 : 15000, &loop, &QEventLoop::quit);
     if (!reply->isFinished())
         loop.exec();
     const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);

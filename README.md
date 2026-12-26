@@ -41,11 +41,11 @@ Use the **native Linux** version from Steam, not Proton. On Steam Deck, switch t
 
 On a Wayland desktop the launcher selects native Wayland using the system SDL2 library. You don’t need a different launch option. X11 sessions keep the original video driver.
 
-The installer leaves `sotr-native.so`, the `sotr-native/` launcher folder, and a reusable `SOTR-Native-Installer-x86_64.AppImage` **inside the game’s `bin/` folder**. It doesn’t edit Steam settings, game binaries or saves. After reinstalling your OS, reconnect the game library in Steam, open the saved AppImage and copy the launch option again. Your personal graphics preferences live outside the game and may need to be reset.
+The installer leaves `sotr-native.so`, the `sotr-native/` launcher folder, and a reusable `SOTR-Native-Installer-x86_64.AppImage` **inside the game’s `bin/` folder**, about 250 MB together. `sotr-native/xess/` holds Intel’s unmodified XeSS DLLs with their license, and [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) as a Linux library, with its licenses and where to get its source in `vkd3d-proton.txt`. It doesn’t edit Steam settings, game binaries or saves. After reinstalling your OS, reconnect the game library in Steam, open the saved AppImage and copy the launch option again. Your personal graphics preferences live outside the game and may need to be reset.
 
 ### Automatic updates
 
-AppImage and Decky installs check [GitHub Releases](https://github.com/sergen213/sotr-native/releases) in the background at most once per day when you play. Only newer companion releases signed with the project’s Ed25519 key are accepted. The launcher applies a verified download on the **next launch**, before the game loads the layer. No service runs at login. If you’re offline or verification fails, the game keeps using the installed copy. To skip update checks and installation, use `SOTR_AUTO_UPDATE=0 ./bin/sotr-native/run %command%`.
+AppImage and Decky installs check [GitHub Releases](https://github.com/sergen213/sotr-native/releases) in the background at most once per day when you play. Only newer companion releases signed with the project’s Ed25519 key are accepted. The launcher applies a verified download on the **next launch**, before the game loads the layer. No service runs at login. If you’re offline or verification fails, the game keeps using the installed copy. An update needs about 450 MB of free space on the game’s drive and 350 MB in the temporary folder while it installs. Version 0.4.0 gives up a download after two minutes: if it doesn’t update on a connection slower than about 8 Mbit/s, download the installer yourself and open it once. To skip update checks and installation, use `SOTR_AUTO_UPDATE=0 ./bin/sotr-native/run %command%`.
 
 ### Optional Decky plugin
 
@@ -60,6 +60,7 @@ Disable the toggle before removing the plugin to restore the previous launch opt
 
 - Use x86-64 Linux with a Vulkan 1.2 or newer driver. In Steam → **Properties → Compatibility**, don’t force Proton.
 - Install Git, `patch`, CMake 3.22+, Ninja, a C compiler, a C++20 compiler, Python 3.9+ and `glslangValidator`.
+- For XeSS, also install Meson 0.54+, `curl`, `unzip` and `widl`. `widl` comes with Wine, or with `mingw-w64-tools` on Ubuntu.
 - Install SDL2, SPIR-V and Vulkan development headers (including `vk_layer.h`, `VK_AMD_anti_lag` and `VK_KHR_compute_shader_derivatives`), plus [volk](https://github.com/zeux/volk) **with both `volk.c` and `volk.h`**. The Vulkan headers in Ubuntu 24.04 (1.3.275) are too old; use current [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers).
 
 ## 2. Build outside the game folder
@@ -84,15 +85,23 @@ git -C fsr4up-vk checkout --detach bef010431d775de1d07e1145d387798ecf84c47b
 git clone --filter=blob:none --no-checkout --depth 1 --branch v2.4.0 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git FidelityFX-SDK-2.4.0
 git -C FidelityFX-SDK-2.4.0 checkout HEAD -- Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll
 
+git clone https://github.com/HansKristian-Work/vkd3d-proton.git
+git -C vkd3d-proton checkout --detach f5210c14b390d2d8000f5d234a3e4d97b3e6d415
+git -C vkd3d-proton submodule update --init --recursive
+curl -fLO https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip
+unzip -q XeSS_SDK_3.0.2.zip -d XeSS_SDK_3.0.2
+
 cmake -S sotr-native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ```
 
 CMake builds only the required [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) components and generates `build/ffx/ffx_shader_blobs.cpp` using [ETI Yami](https://github.com/sergen213/etiyami). [OpenUnderworld](https://github.com/sergen213/openunderworld) supplies the Anti-Lag helper and Daniel Isheden’s [CORTAO](https://github.com/theagentd/CORTAO). You don’t need to build either game.
 
-FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) native provider. The build reads the [AMD SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0) Vulkan upscaler DLL as data, verifies its hash and embeds the Full INT8 and Lite shaders and models in `sotr-native.so`. No Windows DLL, Wine or Proton is needed at runtime.
+FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) native provider. The build reads the [AMD SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0) Vulkan upscaler DLL as data, verifies its hash and embeds the Full INT8 and Lite shaders and models in `sotr-native.so`. FSR 4 needs no Windows DLL at runtime.
 
-For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk` and `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
+XeSS runs from the DLLs in [Intel’s XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2). The companion loads them itself, without Wine or Proton. They are not in this repository and stay as Intel made them. XeSS Frame Generation also needs D3D12, which `xess/build-vkd3d.sh` builds from vkd3d-proton as a Linux library.
+
+For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk`, `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll`, `-DVKD3D_PROTON=/path/to/vkd3d-proton` and `-DXESS_SDK=/path/to/XeSS_SDK_3.0.2` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
 ### Build the installer instead
 
@@ -126,7 +135,11 @@ game="$HOME/.local/share/Steam/steamapps/common/Shadow of the Tomb Raider"
 install -Dm755 sotr-native/run "$game/bin/sotr-native/run"
 install -Dm644 sotr-native/sotr.json "$game/bin/sotr-native/sotr.json"
 install -Dm755 sotr-native.so "$game/bin/sotr-native.so"
+install -Dm644 -t "$game/bin/sotr-native/xess" XeSS_SDK_3.0.2/{bin/lib{xess,xess_fg,xell}.dll,LICENSE.txt,third-party-programs.txt}
+install -Dm755 -t "$game/bin/sotr-native/xess" build/xess/vkd3d/libvkd3d-proton-d3d12core.so
 ```
+
+Without the last two lines everything except XeSS works.
 
 Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General → Launch Options**. Start the game from Steam. The wrapper can skip Feral’s launcher; look for the new options **in the game**.
 
@@ -155,6 +168,7 @@ On supported hardware, ray-traced shadows start at **High**. Everything else in 
 - **Window or input problems on Wayland:** Use `SOTR_WAYLAND=0 ./bin/sotr-native/run %command%` to keep the game's original display backend.
 - **Startup problems or missing Feral launcher:** Prefix the launch option with `SOTR_STEAM_RUNTIME=1 ` to keep Steam’s runtime instead of using host libraries. To bypass just the layer, use `SOTR_DISABLE=1 ` instead.
 - **No new menus:** Check that Steam launches the Linux executable, that `sotr-native.so` sits in `bin/` (not `bin/sotr-native/`), and that `run` is executable. The menu hook checks the executable’s build ID and original functions; an update can prevent it from loading.
+- **No XeSS choices:** Check that `bin/sotr-native/xess/` contains `libxess.dll`, `libxess_fg.dll`, `libxell.dll` and `libvkd3d-proton-d3d12core.so`. To restore them, download the installer again and choose **Reinstall**.
 - **An option is unavailable:** Support depends on the GPU, driver and presentation format. If you start Steam from a terminal, look for `[SOTR]` lines reporting the swapchain, Anti-Lag support and menu options.
 
 ## How it works
