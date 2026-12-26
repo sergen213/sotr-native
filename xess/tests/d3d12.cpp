@@ -36,7 +36,20 @@ int main(int argc, char** argv) {
     assert(dx->share(back, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, size, true));
     assert(dx->share(asked) && dx->share(answered));
 
-    // D3D12 is queued first and has to wait for the game, which fills `there`. D3D12 copies it to `back` and clears a corner.
+    const auto cb = game.commands();
+    game.submit(cb, [&](VkCommandBuffer cb) {
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        auto b = imageBarrier(there.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, untouched, transferWrite);
+        barrier(cb, {}, {&b, 1});
+        const VkClearColorValue red{{1, 0, 0, 1}};
+        vkCmdClearColorImage(cb, there.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &all);
+        b = imageBarrier(there.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, there.image.layout, transferWrite, untouched);
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        b.srcQueueFamilyIndex = game.family;
+        barrier(cb, {}, {&b, 1});
+    }, asked.game, 1);
+
+    // The game fills `there`. D3D12 waits for that on the GPU, copies it to `back` and clears a corner.
     assert(dx->wait(queue.get(), asked, 1));
     const auto barrier12 = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
@@ -57,18 +70,6 @@ int main(int argc, char** argv) {
     queue->ExecuteCommandLists(1, lists);
     assert(dx->signal(queue.get(), answered, 1));
 
-    const auto cb = game.commands();
-    game.submit(cb, [&](VkCommandBuffer cb) {
-        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        auto b = imageBarrier(there.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, untouched, transferWrite);
-        barrier(cb, {}, {&b, 1});
-        const VkClearColorValue red{{1, 0, 0, 1}};
-        vkCmdClearColorImage(cb, there.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &all);
-        b = imageBarrier(there.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, there.image.layout, transferWrite, untouched);
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-        b.srcQueueFamilyIndex = game.family;
-        barrier(cb, {}, {&b, 1});
-    }, asked.game, 1);
     assert(game.wait(answered.game, 1));
 
     auto read = game.buffer(size.width * size.height * 4);
@@ -88,7 +89,7 @@ int main(int argc, char** argv) {
     std::printf("corner %08x, rest %08x, layouts %d %d\n", pixel(5, 5), pixel(600, 300), there.image.layout, back.image.layout);
     const bool good = pixel(0, 0) == 0xff00ff00 && pixel(15, 15) == 0xff00ff00 && pixel(16, 16) == 0xff0000ff && pixel(639, 359) == 0xff0000ff;
 
-    queue.reset();
+    list.reset(), allocator.reset(), heap.reset(), queue.reset();
     dx->destroy(there), dx->destroy(back), dx->destroy(asked), dx->destroy(answered);
     game.destroy(read);
     dx.reset();
