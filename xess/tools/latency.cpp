@@ -232,7 +232,7 @@ public:
             for (int i = 0; i < 10; ++i) submit(i, 20);
             idle();
             collect(10);
-            const double wrong = 20 / (gpuTime(19) - gpuTime(18));
+            const double wrong = (gpuTime(19) - gpuTime(18)) / 20;
             steady = std::abs(wrong - 1) < .03 ? steady + 1 : 0;
             copyMs *= wrong;
         }
@@ -258,7 +258,7 @@ public:
 
     // What a player would notice, with frames shown the way the layer shows them: a thread of its own waits for the
     // generated picture, shows it, and shows the rendered one half a frame later.
-    enum class Pacing { None, Xell, Driver };
+    enum class Pacing { None, Xell, XellLate, Driver };
     struct Pace {
         double frame, uneven, slowest, sleep, untilDone, untilShown, shownUneven;
         unsigned generated;
@@ -276,7 +276,7 @@ public:
         const uint32_t first = number + 1;
         number += frames;
         const auto mark = [&](unsigned i, Marker marker) {
-            if (pacing == Pacing::Xell) xell.mark(first + i, marker);
+            if (pacing == Pacing::Xell || pacing == Pacing::XellLate) xell.mark(first + i, marker);
         };
         const auto driver = [&](unsigned i, VkAntiLagStageAMD stage) {
             const VkAntiLagPresentationInfoAMD info{VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, nullptr, stage, first + i};
@@ -346,15 +346,16 @@ public:
             }
         });
         for (unsigned i = 0; i < frames; ++i) {
-            if (i) mark(i - 1, Marker::SimulationEnd); // As in the layer: with the next frame.
+            if (i && pacing == Pacing::XellLate) mark(i - 1, Marker::SimulationEnd); // With the next frame, so waits count as work.
             const double before = now();
-            if (pacing == Pacing::Xell) xell.sleep(first + i);
+            if (pacing == Pacing::Xell || pacing == Pacing::XellLate) xell.sleep(first + i);
             driver(i, VK_ANTI_LAG_STAGE_INPUT_AMD);
             input[i] = now();
             ++alive;
             sleeping[i] = input[i] - before;
             mark(i, Marker::SimulationStart);
             work(3);
+            if (pacing == Pacing::Xell) mark(i, Marker::SimulationEnd);
             std::unique_lock hold(lock);
             changed.wait(hold, [&] { return waiting.empty(); });
             waiting.push_back(i);
@@ -551,16 +552,16 @@ int main(int argc, char** argv) {
         std::printf(" gpu  pacing      |   fps   change | frame  uneven    99%% |  sleep | input to done  to shown | shown uneven | generated\n");
         for (const double gpu : {8., 12., 20.}) {
             double before = 0;
-            for (const auto pacing : {Loop::Pacing::None, Loop::Pacing::Xell, Loop::Pacing::Driver}) {
+            for (const auto pacing : {Loop::Pacing::None, Loop::Pacing::Xell, Loop::Pacing::XellLate, Loop::Pacing::Driver}) {
                 if (generate) { // Every line starts with nothing learned.
                     loop.stopGenerator();
                     xell.destroy();
                     if (xell.create(d3d->device()) < 0 || loop.startGenerator(*d3d)) return 1;
                 }
-                xell.setMode(generate || pacing == Loop::Pacing::Xell, 0);
+                xell.setMode(generate || pacing == Loop::Pacing::Xell || pacing == Loop::Pacing::XellLate, 0);
                 const auto r = loop.pace(pacing, gpu, generate, 200, &display);
                 if (!before) before = r.frame;
-                static constexpr const char* names[]{"none", "XeLL", "Anti-Lag 2"};
+                static constexpr const char* names[]{"none", "XeLL", "XeLL late", "Anti-Lag 2"};
                 std::printf("%4.0f  %-10s | %6.1f %+6.1f%% | %6.2f %5.2f %6.2f | %6.2f | %8.2f %14.2f | %7.2f | %u\n", gpu, names[int(pacing)], 1e3 / r.frame, 100 * (before / r.frame - 1),
                     r.frame, r.uneven, r.slowest, r.sleep, r.untilDone, r.untilShown, r.shownUneven, r.generated);
             }

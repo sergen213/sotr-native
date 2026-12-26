@@ -143,14 +143,17 @@ void pairing() {
 using Pump = void (*)();
 using Loop = void (*)(void*);
 auto& pumpSlot = *reinterpret_cast<std::atomic<Pump>*>(0x4579708);
-auto& loopSlot = *reinterpret_cast<std::atomic<Loop>*>(0x39ed9c0);
+auto& loopSlot = *reinterpret_cast<std::atomic<Loop>*>(0x39ed9c0); // Before input.
+auto& waitSlot = *reinterpret_cast<std::atomic<Loop>*>(0x3a77eb0); // After simulation.
+const auto loopTop = reinterpret_cast<Loop>(0x11970e0), waitForRender = reinterpret_cast<Loop>(0x1807770);
 bool makeGame() {
-    for (const uintptr_t page : {0x4579000, 0x39ed000, 0x6aa6000, 0x1197000})
+    for (const uintptr_t page : {0x4579000, 0x39ed000, 0x3a77000, 0x6aa6000, 0x1197000, 0x1807000})
         if (mmap(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != reinterpret_cast<void*>(page))
             return false;
-    *reinterpret_cast<uint8_t*>(0x11970e0) = 0xc3; // ret
+    *reinterpret_cast<uint8_t*>(loopTop) = *reinterpret_cast<uint8_t*>(waitForRender) = 0xc3; // ret
     pumpSlot = SDL_PumpEvents;
-    loopSlot = reinterpret_cast<Loop>(0x11970e0);
+    loopSlot = loopTop;
+    waitSlot = waitForRender;
     return true;
 }
 uint32_t present() { // As the layer does it.
@@ -177,7 +180,7 @@ void hire(sotr::Xell& xell) {
 void markers() {
     const sotr::Device gpu{.device = reinterpret_cast<VkDevice>(1), .deviceProc = proc};
     check(sotr::installInputHook(gpu, true), "Anti-Lag 2 is there");
-    const auto simulate = [] { loopSlot.load()(nullptr); };
+    const auto simulate = [] { loopSlot.load()(nullptr), waitSlot.load()(nullptr); };
     const auto pump = [] { pumpSlot.load()(); };
     check(!present(), "no numbers without XeLL");
 
@@ -210,7 +213,7 @@ void markers() {
     for (int i = 0; i < 10; ++i) present(), simulate(), pump();
     check(driverInputs == inputs && !driverOn && driverOffs == 2, "off is off");
     sotr::removeInputHook();
-    check(pumpSlot == SDL_PumpEvents && loopSlot == reinterpret_cast<Loop>(0x11970e0), "the game gets its functions back");
+    check(pumpSlot == SDL_PumpEvents && loopSlot == loopTop && waitSlot == waitForRender, "the game gets its functions back");
 }
 
 // All threads of the game at once, and the menu that keeps changing its mind.
@@ -223,6 +226,7 @@ void threads() {
     std::thread simulation([&] {
         while (!stop) {
             loopSlot.load()(nullptr);
+            if (simulated % 7) waitSlot.load()(nullptr); // Not every frame is drawn.
             for (++simulated; !stop && simulated > frames + 1;) std::this_thread::yield();
         }
     });
