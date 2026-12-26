@@ -141,6 +141,10 @@ int Xess::ready() {
 int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image& color, const Image& depth, const Image& motion,
                    const Image& target, bool reset) {
     if (state != Ready) return XESS_RESULT_ERROR_UNINITIALIZED;
+    // The DLL looks at the handles only.
+    const auto fits = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
+    if (!fits(color.size, render) || !fits(depth.size, render) || !fits(motion.size, render) || !fits(target.size, output))
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT;
 
     constexpr auto readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageMemoryBarrier2 before[3], after[3];

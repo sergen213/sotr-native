@@ -44,8 +44,9 @@ struct Options {
     VkExtent2D output{1920, 1080}, input{};
     float scale = 2, speed = 1, brightness = 1;
     int frames = 96;
+    VkFormat from = VK_FORMAT_B10G11R11_UFLOAT_PACK32, to = from; // Colour, before and after.
     bool sizes = false; // Only show what the settings want.
-    bool queues = false;
+    bool queues = false, wait = false;
     std::string upscaler = "temporal", save, dll;
     float flip[4]{1, 1, 1, 1}; // Jitter x and y, motion x and y.
 };
@@ -93,11 +94,20 @@ struct Gpu {
     VkPhysicalDevice& physical = layer.physical;
     VkDevice& device = layer.device;
     VkQueue queue{};
-    VkQueryPool queries{};
     float tick{};
     Xess::Needs needs{};
     VkCommandPool pool{};
-    VkCommandBuffer cmd{};
+    struct Slot { // One frame that the GPU may still be working on.
+        VkCommandBuffer cmd{};
+        VkFence fence{};
+        VkQueryPool queries{};
+        bool busy{}, timed{};
+    };
+    std::array<Slot, 3> slots;
+    uint32_t current{};
+    VkCommandBuffer cmd{}; // Of the current slot.
+    double milliseconds{};
+    int timed{};
     VkSampler sampler{};
     VkPhysicalDeviceMemoryProperties memory{};
 
@@ -159,14 +169,18 @@ struct Gpu {
         volkLoadDevice(device);
         pipelineBarrier2 = vkCmdPipelineBarrier2;
         tick = properties.limits.timestampPeriod / 1e6f;
-        VkQueryPoolCreateInfo times{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2};
-        check(vkCreateQueryPool(device, &times, nullptr, &queries), "vkCreateQueryPool");
         vkGetDeviceQueue(device, 0, 0, &queue);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
         VkCommandPoolCreateInfo pools{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
         check(vkCreateCommandPool(device, &pools, nullptr, &pool), "vkCreateCommandPool");
         VkCommandBufferAllocateInfo one{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        check(vkAllocateCommandBuffers(device, &one, &cmd), "vkAllocateCommandBuffers");
+        VkQueryPoolCreateInfo times{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2};
+        VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        for (auto& slot : slots) {
+            check(vkAllocateCommandBuffers(device, &one, &slot.cmd), "vkAllocateCommandBuffers");
+            check(vkCreateFence(device, &fence, nullptr, &slot.fence), "vkCreateFence");
+            check(vkCreateQueryPool(device, &times, nullptr, &slot.queries), "vkCreateQueryPool");
+        }
         VkSamplerCreateInfo linear{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         linear.magFilter = linear.minFilter = VK_FILTER_LINEAR;
         linear.addressModeU = linear.addressModeV = linear.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -213,17 +227,35 @@ struct Gpu {
         return out;
     }
 
+    void wait(Slot& slot) {
+        if (!slot.busy) return;
+        check(vkWaitForFences(device, 1, &slot.fence, true, 10'000'000'000), "vkWaitForFences");
+        check(vkResetFences(device, 1, &slot.fence), "vkResetFences");
+        slot.busy = false;
+        uint64_t times[2]{};
+        if (!slot.timed || vkGetQueryPoolResults(device, slot.queries, 0, 2, sizeof(times), times, 8, VK_QUERY_RESULT_64_BIT)) return;
+        milliseconds += double(times[1] - times[0]) * tick, ++timed;
+    }
     void begin() {
+        current = (current + 1) % slots.size();
+        wait(slots[current]);
+        slots[current].timed = false;
+        cmd = slots[current].cmd;
         VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         check(vkBeginCommandBuffer(cmd, &info), "vkBeginCommandBuffer");
     }
-    void finish() {
+    void finish(bool idle) {
         check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
-        check(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
-        check(vkQueueWaitIdle(queue), "vkQueueWaitIdle");
+        check(vkQueueSubmit(queue, 1, &submit, slots[current].fence), "vkQueueSubmit");
+        slots[current].busy = true;
+        if (idle) for (auto& slot : slots) wait(slot);
+    }
+    void stamp(uint32_t which) {
+        if (!which) vkCmdResetQueryPool(cmd, slots[current].queries, 0, 2);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slots[current].queries, which);
     }
     // Compute only: everything written so far becomes visible to the next pass and to the CPU.
     void barrier() {
@@ -358,10 +390,9 @@ Score run(Gpu& gpu, const Options& options) {
 
     const auto output = options.output;
     const VkExtent2D render = options.input.width ? options.input : VkExtent2D{uint32_t(std::lround(float(output.width) / options.scale)), uint32_t(std::lround(float(output.height) / options.scale))};
-    auto color = gpu.image(render, VK_FORMAT_B10G11R11_UFLOAT_PACK32), depth = gpu.image(render, VK_FORMAT_R32_SFLOAT),
-               motion = gpu.image(render, VK_FORMAT_R16G16_SFLOAT),
-         upscaled = gpu.image(output, std::getenv("RGBA8") ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B10G11R11_UFLOAT_PACK32),
-               truth = gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT);
+    auto color = gpu.image(render, options.from), depth = gpu.image(render, VK_FORMAT_R32_SFLOAT),
+         motion = gpu.image(render, VK_FORMAT_R16G16_SFLOAT), upscaled = gpu.image(output, options.to),
+         truth = gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT);
     Image history[2]{gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT), gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT)};
     const VkDeviceSize bytes = VkDeviceSize(output.width) * output.height * 4;
     const Buffer result = gpu.buffer(bytes), expected = gpu.buffer(bytes);
@@ -388,12 +419,13 @@ Score run(Gpu& gpu, const Options& options) {
         int result = scaler.create(gpu.layer, render, output);
         phase = "ready()";
         const auto created = passed();
-        while (result >= 0 && !(result = scaler.ready()) && passed() < 10000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        std::printf("XeSS %ux%u -> %ux%u: %d, created in %.1f ms, ready after %.1f ms\n", render.width, render.height, output.width, output.height, result, created, passed());
+        double asked = 0;
+        while (result >= 0 && (asked = passed(), !(result = scaler.ready())) && passed() < 10000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::printf("XeSS %ux%u -> %ux%u: %d, created in %.1f ms, ready after %.1f ms, the last %.1f of them in ready()\n", render.width, render.height, output.width, output.height, result, created, passed(), passed() - asked);
         if (result <= 0) return {};
     }
-    double milliseconds = 0;
-    int timed = 0;
+    gpu.milliseconds = gpu.timed = 0;
+    double recording = 0;
 
     // Intel asks for at least this many different offsets.
     const int sequence = std::max(8, int(std::ceil(8.0f * output.height / render.height * output.height / render.height)));
@@ -410,10 +442,9 @@ Score run(Gpu& gpu, const Options& options) {
         if (!frame) for (auto* image : {&upscaled, &truth, &history[0], &history[1]}) gpu.transition(*image, general);
         for (auto* image : inputs) gpu.transition(*image, general);
         scene.run(view, render, {&color, &depth, &motion});
-        for (auto* image : inputs) gpu.transition(*image, readable);
+        gpu.transition(color, readable); // The others stay as they are, like those of prepare.comp.
 
-        vkCmdResetQueryPool(gpu.cmd, gpu.queries, 0, 2);
-        vkCmdWriteTimestamp2(gpu.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu.queries, 0);
+        gpu.stamp(0);
         if (xess) {
             TemporalFrame info{};
             info.camera.jitterX = up.jitter[0];
@@ -421,7 +452,11 @@ Score run(Gpu& gpu, const Options& options) {
             // The game records on whichever thread is free.
             int result = 0;
             phase = "dispatch()";
-            const auto record = [&] { result = scaler.dispatch(gpu.cmd, info, color, depth, motion, upscaled, frame == 0); };
+            const auto record = [&] {
+                const auto start = std::chrono::steady_clock::now();
+                result = scaler.dispatch(gpu.cmd, info, color, depth, motion, upscaled, frame == 0);
+                recording += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            };
             if (frame & 1) std::thread(record).join();
             else record();
             if (result) std::printf("frame %d: %d\n", frame, result);
@@ -432,7 +467,8 @@ Score run(Gpu& gpu, const Options& options) {
             temporal.run(up, output, {&color, &depth, &motion, &history[~frame & 1], &upscaled, &history[frame & 1]});
         }
 
-        vkCmdWriteTimestamp2(gpu.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu.queries, 1);
+        gpu.stamp(1);
+        gpu.slots[gpu.current].timed = frame >= options.frames / 2;
 
         // Late frames only, when the past is complete.
         const bool last = frame == options.frames - 1;
@@ -444,10 +480,7 @@ Score run(Gpu& gpu, const Options& options) {
             display.run(show, output, {&upscaled, nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
             display.run(show, output, {&truth, nullptr, nullptr, nullptr, nullptr, nullptr}, &expected);
         }
-        gpu.finish();
-        uint64_t times[2]{};
-        vkGetQueryPoolResults(gpu.device, gpu.queries, 0, 2, sizeof(times), times, 8, VK_QUERY_RESULT_64_BIT);
-        if (frame >= options.frames / 2) milliseconds += double(times[1] - times[0]) * gpu.tick, ++timed;
+        gpu.finish(judge || options.wait);
         if (!judge) continue;
         const auto score = compare(result.data, expected.data, output);
         total.psnr += score.psnr, total.ssim += score.ssim, ++scored;
@@ -459,19 +492,22 @@ Score run(Gpu& gpu, const Options& options) {
             gpu.begin();
             const ResolvePush small{{float(render.width), float(render.height)}, {}, options.brightness, i};
             display.run(small, render, {inputs[i], nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
-            gpu.finish();
+            gpu.finish(true);
             write(options.save + "/" + names[i] + ".ppm", result.data, render);
         }
     }
-    return {total.psnr / scored, total.ssim / scored, milliseconds / timed};
+    if (xess) std::printf("recording took %.0f us of CPU time per frame\n", recording / options.frames);
+    return {total.psnr / scored, total.ssim / scored, gpu.milliseconds / gpu.timed};
 }
 
 int usage() {
     std::puts("xess_upscale [--output 1920x1080] [--scale 2] [--frames 96] [--speed 1, 0 stands still]\n"
               "             [--upscaler bilinear|temporal|xess] [--dll folder of libxess.dll] [--input 1130x636 instead of --scale]\n"
-              "             [--brightness 1] [--flip jx|jy|mx|my]... [--save folder for .ppm pictures] [--queues shows XeSS's queue calls]\n"
+              "             [--brightness 1] [--flip jx|jy|mx|my]... [--from and --to r11g11b10|rgba8|rgba16]\n"
+              "             [--save folder for .ppm pictures] [--queues shows XeSS's queue calls]\n"
+              "             [--wait for the GPU after every frame instead of having three in flight]\n"
               "xess_upscale --sizes [--output 1920x1080]   the input size of every XeSS setting\n"
-              "xess_upscale --check   proves on a small picture that colour, jitter, depth and motion fit together");
+              "xess_upscale --check [--upscaler xess]   proves on a small picture that colour, jitter, depth and motion fit together");
     return 2;
 }
 } // namespace
@@ -482,6 +518,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string name = argv[i];
         if (name == "--check") { checking = true; continue; }
+        if (name == "--wait") { options.wait = true; continue; }
         if (name == "--queues") { options.queues = true; continue; }
         if (name == "--sizes") { options.sizes = true; options.upscaler = "xess"; continue; }
         if (++i == argc) return usage();
@@ -489,9 +526,16 @@ int main(int argc, char** argv) {
         if (name == "--output") { if (std::sscanf(value, "%ux%u", &options.output.width, &options.output.height) != 2) return usage(); }
         else if (name == "--input") { if (std::sscanf(value, "%ux%u", &options.input.width, &options.input.height) != 2) return usage(); }
         else if (name == "--scale") options.scale = float(std::atof(value));
-        else if (name == "--brightness") options.brightness = float(std::atof(value));
+        else if (name == "--from" || name == "--to") {
+            const char* names[]{"r11g11b10", "rgba8", "rgba16"};
+            constexpr VkFormat formats[]{VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+            const auto found = std::find(names, names + 3, std::string(value)) - names;
+            if (found == 3) return usage();
+            (name == "--from" ? options.from : options.to) = formats[found];
+        } else if (name == "--brightness") options.brightness = float(std::atof(value));
         else if (name == "--frames") options.frames = std::atoi(value);
         else if (name == "--speed") options.speed = float(std::atof(value));
+        else if (name == "--dll") options.dll = value;
         else if (name == "--upscaler") options.upscaler = value;
         else if (name == "--save") options.save = value;
         else if (name == "--flip") {
@@ -512,18 +556,19 @@ int main(int argc, char** argv) {
         std::printf("%-24s PSNR %6.2f dB  SSIM %.4f  GPU %.2f ms\n", name, score.psnr, score.ssim, score.milliseconds);
         return score.psnr;
     };
-    if (!checking) return show(options.upscaler.c_str(), options), 0;
+    if (!checking) return show(options.upscaler.c_str(), options) <= 0 && !options.sizes;
 
     // Standing still shows whether the jitter is right, moving whether the motion is.
     options.output = {640, 360};
     options.frames = 64;
+    const auto judged = options.upscaler;
     bool good = true;
     for (const bool moving : {false, true}) {
         options.speed = moving;
         options.upscaler = "bilinear";
         const auto plain = show(moving ? "moving, bilinear" : "still, bilinear", options);
-        options.upscaler = "temporal";
-        const auto right = show(moving ? "moving, temporal" : "still, temporal", options);
+        options.upscaler = judged;
+        const auto right = show((std::string(moving ? "moving, " : "still, ") + judged).c_str(), options);
         good &= right > plain + (moving ? 0.2 : 4);
         for (int axis = moving ? 2 : 0; axis < (moving ? 4 : 2); ++axis) {
             const char* names[]{"still, wrong jitter x", "still, wrong jitter y", "moving, wrong motion x", "moving, wrong motion y"};

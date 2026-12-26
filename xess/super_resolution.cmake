@@ -35,5 +35,7 @@ if(BUILD_TESTING)
     target_link_libraries(xess_upscale PRIVATE xess_sr sotr_xess ${CMAKE_DL_LIBS})
     # Needs a Vulkan device, but neither Intel's DLLs nor the loader. Skipped without one.
     add_test(NAME xess_test_scene COMMAND xess_upscale --check)
-    set_tests_properties(xess_test_scene PROPERTIES SKIP_RETURN_CODE 77)
+    # The same with Intel's DLL. Skipped without it.
+    add_test(NAME xess_super_resolution COMMAND xess_upscale --check --upscaler xess)
+    set_tests_properties(xess_test_scene xess_super_resolution PROPERTIES SKIP_RETURN_CODE 77)
 endif()
