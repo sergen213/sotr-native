@@ -43,9 +43,18 @@ if command -v dpkg-query >/dev/null; then
     done
     install -Dm644 /usr/share/common-licenses/{LGPL-3,GPL-3,Apache-2.0} -t usr/share/common-licenses
 fi
+# Intel's DLLs may only be passed on unchanged.
+sdk=$(sed -n 's/^XESS_SDK:PATH=//p' "$build/CMakeCache.txt")
+for dll in libxess libxess_fg libxell; do
+    cmp "$sdk/bin/$dll.dll" "usr/share/sotr-native/xess/$dll.dll"
+done
+(cd usr/share/sotr-native && sha256sum sotr-native.so sotr.json run xess/* > SHA256SUMS)
 cd "$build"
 runtime=()
 if [[ -n ${APPIMAGE_RUNTIME:-} ]]; then runtime=(--runtime-file "$APPIMAGE_RUNTIME"); fi
-ARCH=x86_64 appimagetool --no-appstream "${runtime[@]}" "$appdir" "$name"
+# Installed updaters up to 0.4.0 give a download two minutes: every megabyte costs players with a slow line their update.
+squash=()
+for option in -b 1M -Xcompression-level 22; do squash+=(--mksquashfs-opt "$option"); done
+ARCH=x86_64 appimagetool --no-appstream "${runtime[@]}" "${squash[@]}" "$appdir" "$name"
 sha256sum "$name" > "$name.sha256"
 printf 'Installer: %s/%s\n' "$build" "$name"

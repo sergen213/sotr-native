@@ -1,6 +1,8 @@
+#include "install.hpp"
 #include "update.hpp"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -9,6 +11,9 @@
 #include <QNetworkRequest>
 #include <QProcess>
 #include <QTemporaryDir>
+
+#include <csignal>
+#include <sys/resource.h>
 
 #define CHECK(condition) do { if (!(condition)) { qCritical() << __LINE__ << #condition; return 1; } } while (false)
 
@@ -40,14 +45,15 @@ public:
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
-    // The signed fixture is this executable. Only a valid launch can write the receipt.
+    // The signed fixture is this executable. Only a valid launch can write the receipt. Like the real one it brings
+    // its own files, so an older updater delivers what it has never heard of.
     if (argc == 3 && app.arguments()[1] == "--upgrade") {
         CHECK(qEnvironmentVariableIsEmpty("APPDIR") && qEnvironmentVariableIsEmpty("APPIMAGE"));
         CHECK(qEnvironmentVariableIsEmpty("QT_PLUGIN_PATH") && qEnvironmentVariableIsEmpty("LD_LIBRARY_PATH"));
         CHECK(qEnvironmentVariable("APPIMAGE_EXTRACT_AND_RUN") == "1");
         const auto root = app.arguments()[2];
         CHECK(QDir::isAbsolutePath(root) && save(root + "/receipt", "upgraded"));
-        return 0;
+        return installer::install(root, QFileInfo(root).dir().filePath("payload"), app.applicationFilePath()).isEmpty() ? 0 : 1;
     }
 
     QTemporaryDir tmp;
@@ -62,7 +68,22 @@ int main(int argc, char** argv) {
     const auto asset = tmp.filePath("SOTR-Native-Installer-x86_64.AppImage");
     const auto manifest = tmp.filePath("manifest.txt");
     const auto signature = tmp.filePath("manifest.sig");
-    CHECK(QDir().mkpath(mod));
+    const auto payload = tmp.filePath("payload");
+    CHECK(QDir().mkpath(mod) && QDir().mkpath(payload + "/xess"));
+    for (const auto name : {"/ShadowOfTheTombRaider.sh", "/bin/ShadowOfTheTombRaider", "/bin/signalwrapper"})
+        CHECK(QFile::copy("/bin/true", root + name));
+    const QStringList files = {"sotr-native.so", "run", "sotr.json", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll",
+                               "xess/LICENSE.txt", "xess/third-party-programs.txt", "xess/libvkd3d-proton-d3d12core.so"};
+    // Larger than the image: a disk can hold the update and still be too small to install it.
+    const auto imageSize = QFileInfo(app.applicationFilePath()).size();
+    QByteArray sums;
+    for (const auto& name : files) {
+        const auto data = "new " + name.toUtf8() + QByteArray(name == "xess/libxess.dll" ? imageSize + 200'000 : 0, 'x');
+        CHECK(save(payload + '/' + name, data));
+        sums += QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() + "  " + name.toUtf8() + '\n';
+    }
+    CHECK(save(payload + "/SHA256SUMS", sums));
+    const auto left = [&] { return QDir(mod).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot); };
     CHECK(QFile::copy(QFileInfo(__FILE__).dir().filePath("sign.sh"), signer));
     CHECK(QFile::copy(app.applicationFilePath(), asset));
     CHECK(QProcess::execute("openssl", {"genpkey", "-algorithm", "ED25519", "-out", key}) == 0);
@@ -100,6 +121,19 @@ int main(int argc, char** argv) {
     CHECK(check() != 0 && apply() != 0 && QFileInfo(ready).isSymLink());
     CHECK(QFile::remove(ready));
 
+    signal(SIGXFSZ, SIG_IGN);
+    rlimit limit;
+    CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+    // Stands for a full disk, here and in the image that is started.
+    const auto full = [&](qint64 size, const auto& action) {
+        const rlimit small{rlim_t(size), limit.rlim_max};
+        setrlimit(RLIMIT_FSIZE, &small);
+        const int result = action();
+        setrlimit(RLIMIT_FSIZE, &limit);
+        return result;
+    };
+    CHECK(full(imageSize - 1, check) != 0 && left().isEmpty());
+
     CHECK(check() == 0);
     const auto package = load(ready);
     CHECK(package == text + sig + load(asset));
@@ -113,7 +147,15 @@ int main(int argc, char** argv) {
     for (const auto name : {"APPDIR", "APPIMAGE", "QT_PLUGIN_PATH", "LD_LIBRARY_PATH"})
         qputenv(name, tmp.path().toUtf8());
     qputenv("APPIMAGE_EXTRACT_AND_RUN", "1");
+    CHECK(full(imageSize - 1, apply) != 0 && !QFileInfo::exists(receipt) && left().isEmpty());
+    CHECK(save(ready, package));
+    CHECK(full(imageSize + 100'000, apply) != 0 && QFile::remove(receipt) && left().isEmpty());
+    CHECK(!QFileInfo::exists(root + "/bin/sotr-native.so"));
+    CHECK(save(ready, package));
     CHECK(apply() == 0 && load(receipt) == "upgraded" && !QFileInfo::exists(ready));
+    for (const auto& name : files)
+        CHECK(load((name == "sotr-native.so" ? root + "/bin/" : mod + '/') + name) == load(payload + '/' + name));
+    CHECK(load(root + "/bin/" + installer::imageName) == load(asset));
     CHECK(QFile::remove(receipt));
     CHECK(apply() == 0 && !QFileInfo::exists(receipt));
     return 0;

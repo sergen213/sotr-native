@@ -27,6 +27,11 @@ endforeach()
 install(TARGETS sotr LIBRARY DESTINATION usr/share/sotr-native)
 install(PROGRAMS ../run DESTINATION usr/share/sotr-native)
 install(FILES ../sotr.json release-public.pem DESTINATION usr/share/sotr-native)
+# Intel's DLLs as they come: files, not targets, so that nothing strips them.
+install(FILES "${XESS_SDK}/bin/libxess.dll" "${XESS_SDK}/bin/libxess_fg.dll" "${XESS_SDK}/bin/libxell.dll"
+    "${XESS_SDK}/LICENSE.txt" "${XESS_SDK}/third-party-programs.txt" DESTINATION usr/share/sotr-native/xess)
+get_target_property(vkd3d xess_vkd3d BINARY_DIR)
+install(PROGRAMS "${vkd3d}/vkd3d/libvkd3d-proton-d3d12core.so" DESTINATION usr/share/sotr-native/xess)
 install(FILES sotr-native.png DESTINATION usr/share/icons/hicolor/256x256/apps)
 install(FILES sotr-native.desktop DESTINATION usr/share/applications)
 install(FILES "${FFX}/LICENSE.txt" DESTINATION usr/share/doc/fidelityfx)
