@@ -1,5 +1,4 @@
-# Every part adds its sources to this library. An object library, so that exceptions.cpp and streams.cpp
-# replace the empty tables of host.cpp wherever they are linked.
+# Every part adds its sources to this library.
 find_package(Threads REQUIRED)
 add_library(sotr_xess OBJECT)
 foreach(source host win32 files crt stdio)

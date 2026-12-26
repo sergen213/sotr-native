@@ -21,9 +21,6 @@
 #endif
 
 namespace sotr::host {
-// Replaced by streams.cpp where it is part of the build.
-[[gnu::weak]] std::span<const Export> streamExports() { return {}; }
-
 namespace {
 constexpr size_t page = 4096, maxModules = 64;
 
