@@ -113,6 +113,8 @@ Everything here was tried on the same scenes. "At most" means a measured upper l
 |---|---|
 | Look for characters along each ray in the picture, because they are not in the traced level | +0.3 to 1.1 ms. They cover so little of the sky that one hardly sees it, and the game's ambient occlusion already darkens the ground below them |
 | Rays in groups of 32 | 9% faster in the jungle, nothing elsewhere |
+| Add the meshes that only the sun and lamps draw, into their shadow maps | Nothing changes in the close-ups that need it: nobody draws the room behind the camera there |
+| Boost the guess for walls that were never on the screen as well | The light still changes about as much when the player first looks around, and sunny places get too bright |
 | Trace reflections on water | Its shader already searches the picture and then uses a cube map. Rays would only add places that were never on the screen, and nothing knows their color |
 
 **The game's own renderer**

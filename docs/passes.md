@@ -47,6 +47,8 @@ Everything runs on one graphics queue: one submission of about 82 command buffer
 - Meshes pull their vertices from storage buffers, with offsets in push constants. The game issues no indirect draws.
 - Sun slice 0 is the nearest. Slices 3 and 5 take turns, 4 holds characters. Some areas draw no sun slices at all.
 - Two more local light masks exist besides `spot`: fe4f892440def9da (same bindings, softer edge) and 158009e00db42f4f (normals at binding 4, later bindings shifted by one).
+- Pass 1 sets stencil bit 16 on what brings its own motion: skinned meshes, and rigid ones that can move. `depthPass` fills in the rest. Later passes keep the stencil writable, so `moving_mask.comp` copies the bit right behind `depthPass`.
+- Lamp rays that only have the camera's depth to trace leave out receivers with that bit. The depth knows only the front of a face, and hair and nose would cast hard shadows on it.
 - Every colour target of both geometry passes is compressed (DCC) and every depth target has HTILE. No layout transition in the frame decompresses them on RDNA 3. Storage usage does not disable DCC there, except on R32 formats.
 
 ## Traced light
@@ -54,9 +56,12 @@ Everything runs on one graphics queue: one submission of about 82 command buffer
 With global illumination or reflections on, the companion runs a changed copy of `viewPass` instead of the original (`probe_light.cpp`). Everything the original reads is still bound, so the new passes in front of it use the game's depth, normals, materials, light probes and exposure directly.
 
 1. **The level** (`world.cpp`). Geometry pass 1 draws everything the camera sees. Each rigid mesh gets one ray tracing structure, built once from the game's own vertex and index buffers. The GPU reads where its instances stand from the game's constants. Things that leave the picture stay in a table until they are far away, or the picture shows that they are gone. Ground that the game tessellates goes in as its flat triangles. The visible surface lies a little higher or lower, so rays that start below them pass.
-2. **Rays** (`light_trace.comp`, `light_mirror.comp`). One ray per pixel at half size. Where it ends, it takes the light from the last picture, or from a table of small cubes that remembers what was seen before. If neither knows the place, most of the probe light stays.
+2. **Rays** (`light_trace.comp`, `light_mirror.comp`). One ray per pixel at half size. Where it ends, it takes the light from the last picture, or from a table of small cubes that remembers what was seen before. If neither knows the place, a part of the probe light stays.
 3. **Smoothing** (`light_history.comp`, `light_blur.comp`, `light_resolve.comp`). Average over up to 40 frames, blur along the surface, then bring it to full size.
-4. **Light** (the changed `viewPass`). The probe light is multiplied by the share that is not blocked, and the bounced light is added. A gain keeps the average over many views where the game's artists put it, so a level gets more contrast and color, but not darker.
+4. **Light** (the changed `viewPass`). The probe light is multiplied by the share that is not blocked, and the bounced light is added, three times as strong as in nature and up to fourteen times in the dark, where the game's contrast would swallow it. A gain keeps a level from getting darker on average.
+5. **Memory** (`light_store.comp`). What every surface sends out, for the rays of the next frame. This stays as strong as in nature. With the boost, strongly colored walls would light themselves more in every frame.
+
+The rays know a room only as far as the camera has seen it. After a jump into a new place, half of them end behind the camera, and the light gets its full strength once the player has looked around. Close-ups in cutscenes change the least.
 
 Characters are not in the traced level. They receive the light, but only the game's ambient occlusion darkens the ground below them. Water has its own shaders and keeps its reflections.
 

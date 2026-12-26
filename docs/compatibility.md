@@ -9,10 +9,10 @@ Every feature is detected on its own when the game creates its Vulkan device. A 
 | Frame generation | FSR, push descriptors, an 8-bit RGBA or BGRA swapchain that can be copied to, one spare swapchain image | Real frames only |
 | AMD Anti-Lag 2 | `VK_AMD_anti_lag` and the known game build | Off |
 | Ray-traced shadows | Ray queries, acceleration structures, buffer device addresses, transform feedback, push descriptors | The game's shadow maps |
-| Ray-traced global illumination and reflections | Everything ray-traced shadows need, `VK_KHR_ray_tracing_position_fetch`, 28 push descriptors, 25 storage buffers per stage | The game's light probes and screen space reflections |
+| Ray-traced global illumination and reflections | Everything ray-traced shadows need, `VK_KHR_ray_tracing_position_fetch`, 26 push descriptors, 25 storage buffers per stage | The game's light probes and screen space reflections |
 | Fast geometry capture | Geometry shaders that may write to buffers | Transform feedback (slower on RDNA 3) |
 | Foliage and other cutouts in ray-traced shadows | Non-uniform texture indexing, 9 push descriptors, 4 storage buffers per stage | Those casters stay in the game's shadow maps |
-| Ray lists (denser ray dispatches) | 13 push descriptors, 7 storage buffers per stage, about 30 bytes of video memory per rendered pixel | Same picture, every ray is traced in place |
+| Ray lists (denser ray dispatches) | 13 push descriptors, 8 storage buffers per stage, about 30 bytes of video memory per rendered pixel | Same picture, every ray is traced in place |
 | CORTAO | Push descriptors, formatless storage images | The game's BTAO |
 | One timeline semaphore for finished frames | Vulkan 1.2 timeline semaphores | Fences, one more submit per frame |
 | Precise barriers | `VK_KHR_synchronization2` or Vulkan 1.3 | The older barrier call, same picture |
@@ -25,7 +25,7 @@ Every feature is detected on its own when the game creates its Vulkan device. A 
 - Frame generation needs an upscaler. Turning the upscaler off turns frame generation off.
 - Ray-traced shadows, CORTAO, Anti-Lag 2 and either upscaler can be combined freely.
 - Adaptive ray tracing only has an effect while ray-traced shadows are on.
-- Global illumination and reflections work on their own, with or without each other and ray-traced shadows. Once on, they keep their video memory until the game closes: 570 MB for the level on a 24 GB card, 190 MB on one with 4 GB, and 53 bytes per rendered pixel.
+- Global illumination and reflections work on their own, with or without each other and ray-traced shadows. Once on, they keep their video memory until the game closes: 570 MB for the level on a 24 GB card, 190 MB on one with 4 GB, and 49 bytes per rendered pixel.
 - While FSR runs, the game's TAA is skipped. The first frame without an upscaled image runs it again.
 - Integrated GPUs get a smaller ray tracing scene. When it does not fit, the affected shadow cascade uses the game's shadow map.
 
