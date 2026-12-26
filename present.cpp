@@ -427,7 +427,7 @@ VkResult fetch(Pending &pair) {
         if (made[i].state == Result::None) pair.missing = made[i].reason;
         if (made[i].state == Result::Pending) {
             pair.missing = "XeSS did not answer";
-            withdraw(Generation, XessGenerator);
+            withdraw(Generation, rendering > 1 ? XessFour : XessGenerator);
             break;
         }
     }
@@ -996,7 +996,7 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
         }
     }
     if (state.size.width != size.width || state.size.height != size.height) return;
-    const bool xess = made.generating == XessGenerator;
+    const bool xess = madeByXess(made.generating);
     if (!pass.pool || (xess && !pass.interface.image)) {
         auto result = pass.pool ? VK_SUCCESS : createPass(d, family, pass);
         if (result == VK_SUCCESS && xess) result = create(d, VK_IMAGE_USAGE_SAMPLED_BIT, pass.interface);
@@ -1007,7 +1007,7 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
         }
     }
     auto *const source = xess ? intelFrames() : nullptr;
-    const auto times = source ? source->times() : generatedTimes();
+    const auto times = source ? source->times() : generatedTimes(made.generating);
     if (xess) {
         if (!source) return;
         // The frame that had the last one was never presented.
@@ -1031,10 +1031,10 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
         split(pass.cmd, family, pass, made, ui);
         describe(pass.shot, made, camera);
     } else {
-        for (size_t i = 0; i < times.size() && shows; ++i) {
+        for (size_t i = 0; i < times.size(); ++i) {
             const auto generated = generate(pass.cmd, times[i]);
-            shows = generated.view != VK_NULL_HANDLE;
-            if (shows) compose(pass.cmd, generated, state.composed[i], ui, bgra);
+            shows &= generated.view != VK_NULL_HANDLE;
+            if (generated.view) compose(pass.cmd, generated, state.composed[i], ui, bgra);
         }
     }
     if (profileLevel()) profileEnd(pass.cmd);
@@ -1183,12 +1183,14 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     state.waits.assign(info.pWaitSemaphores, info.pWaitSemaphores + count);
     state.waits.insert(state.waits.end(), slot.acquired.begin(), slot.acquired.begin() + images);
     state.stages.resize(count + images, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    // The images of XeSS follow from the worker. Now it only learns that the scene is complete.
+    auto *const source = turn.slot && turn.number ? std::exchange(turn.source, nullptr) : nullptr;
     std::array<VkSemaphore, mostGenerated + 1> signals{state.ready[info.pImageIndices[0]]};
     std::array<VkSemaphore, mostGenerated> middle{};
     std::array<VkCommandBuffer, mostGenerated> copies{};
     for (uint32_t i = 0; i < images; ++i) {
         signals[i + 1] = middle[i] = state.ready[extra[i]];
-        copies[i] = state.copies[imageForFlip(i, images, {pass.times.data(), pass.images})][extra[i]];
+        if (!source) copies[i] = state.copies[imageForFlip(i, images, {pass.times.data(), pass.images})][extra[i]];
     }
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.waitSemaphoreCount = count + images;
@@ -1198,8 +1200,6 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     submit.pCommandBuffers = copies.data();
     submit.signalSemaphoreCount = images + 1;
     submit.pSignalSemaphores = signals.data();
-    // The images of XeSS follow from the worker. Now it only learns that the scene is complete.
-    auto *const source = turn.slot && turn.number ? std::exchange(turn.source, nullptr) : nullptr;
     const uint64_t values[]{0, source ? turn.slot->value : 0};
     const VkTimelineSemaphoreSubmitInfo numbers{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, 2, values};
     if (source) {
@@ -1328,6 +1328,7 @@ void forgetGeneration() {
     drainPresentation();
     for (auto &pass : passes) {
         pass.slot = {};
+        pass.images = 0;
         destroy(state.device, pass.interface);
     }
     beside = 0;

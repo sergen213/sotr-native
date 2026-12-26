@@ -10,8 +10,8 @@
 namespace sotr {
 namespace {
 // All choices share one word, so that the renderer never sees half of a change.
-constexpr unsigned widths[]{3, 2, 2, 2, 1, 1, 1, 2, 1};
-constexpr unsigned highest[]{XessUpscaler, XessGenerator, 3, XeLL, 1, 1, 1, 3, 1};
+constexpr unsigned widths[]{3, 3, 2, 2, 1, 1, 1, 2, 1};
+constexpr unsigned highest[]{XessUpscaler, XessFour, 3, XeLL, 1, 1, 1, 3, 1};
 static_assert(std::size(widths) == FeatureCount && std::size(highest) == FeatureCount);
 constexpr unsigned shift(Feature f) {
     unsigned bits = 0;
@@ -22,7 +22,7 @@ constexpr unsigned get(unsigned flags, Feature f) { return flags >> shift(f) & (
 constexpr unsigned with(unsigned flags, Feature f, unsigned choice) {
     return (flags & ~(((1u << widths[f]) - 1) << shift(f))) | choice << shift(f);
 }
-static_assert(get(with(~0u, Generation, XessGenerator), Generation) == XessGenerator && get(with(0, Upscaling, 7), Generation) == 0);
+static_assert(get(with(~0u, Generation, XessFour), Generation) == XessFour && get(with(0, Upscaling, 7), Generation) == 0);
 
 std::atomic<Abilities> able{};
 // Choices that failed in this session. Only the rows up to Latency have some that can.
@@ -129,7 +129,7 @@ void update(unsigned flags, RenderScale scale) {
     settings.scale = scale;
     if (!save(flags, scale)) std::perror("[SOTR] Saving graphics options");
     constexpr const char *upscalers[]{"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite", "XeSS"},
-                         *generators[]{"Off", "FSR", "XeSS"}, *latencies[]{"Off", "Anti-Lag 2", "XeLL"};
+                         *generators[]{"Off", "FSR 2x", "XeSS 2x", "FSR 3x", "XeSS 4x"}, *latencies[]{"Off", "Anti-Lag 2", "XeLL"};
     std::fprintf(stderr, "[SOTR] Graphics: Upscaler=%s FG=%s Latency=%s RT=%u CORTAO=%d Adaptive=%d Diagnostics=%d GI=%u Reflections=%d\n",
                  upscalers[upscaler()], generators[generator()], latencies[lowLatency()], shadowQuality(), selected(Cortao),
                  selected(AdaptiveRays), selected(Diagnostics), lightQuality(), selected(Reflections));
@@ -144,7 +144,7 @@ bool offered(Feature f, unsigned choice) {
     switch (f) {
     case Upscaling: return choice == Fsr3 ? a.fsr : choice == XessUpscaler ? a.xess : a.fsr4;
     // Both need the inputs that the layer prepares for an upscaler.
-    case Generation: return (a.fsr || a.xess) && (choice == FsrGenerator ? a.generation : a.xessGeneration);
+    case Generation: return (a.fsr || a.xess) && (madeByFsr(choice) ? a.generation : a.xessGeneration);
     case Latency: return choice == AntiLag ? a.antiLag : a.xell;
     case SunShadows: case AdaptiveRays: return a.shadows;
     case IndirectLight: case Reflections: return a.light;
@@ -161,7 +161,7 @@ void withdraw(Feature f, unsigned choice) {
 unsigned upscaler() { return effective(Upscaling); }
 unsigned generator() { return upscaler() ? effective(Generation) : 0u; }
 // XeSS frame generation refuses to run without XeLL, and XeLL allows no other pacing next to it.
-unsigned lowLatency() { return generator() == XessGenerator ? XeLL : effective(Latency); }
+unsigned lowLatency() { return madeByXess(generator()) ? XeLL : effective(Latency); }
 unsigned shadowQuality() { return effective(SunShadows); }
 unsigned lightQuality() { return effective(IndirectLight); }
 bool selected(Feature f) {
@@ -177,7 +177,7 @@ void select(Feature f, unsigned choice, RenderScale scale) {
     if (!(supported(f) || (f == Cortao && !choice)) || !offered(f, choice)) return;
     auto flags = with(requested().flags.load(), f, choice);
     if (f == Generation && choice && !get(flags, Upscaling))
-        flags = with(flags, Upscaling, choice == XessGenerator && offered(Upscaling, XessUpscaler) ? unsigned(XessUpscaler) : firstOffered(Upscaling));
+        flags = with(flags, Upscaling, madeByXess(choice) && offered(Upscaling, XessUpscaler) ? unsigned(XessUpscaler) : firstOffered(Upscaling));
     if (f == Upscaling && !choice) flags = with(flags, Generation, NoGenerator);
     update(flags, scale);
 }

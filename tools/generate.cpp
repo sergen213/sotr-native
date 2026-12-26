@@ -219,7 +219,8 @@ struct Test {
 
     // What the layer does with every frame. Returns the images of the judged ones, empty where there was none.
     using Images = std::array<std::vector<std::vector<uint8_t>>, judgedFrames>;
-    Images run(const std::vector<float>& times) const {
+    Images run(Generator generator) const {
+        const auto times = generatedTimes(generator);
         const ScenePass scene(scene_spv, 3);
         VkDeviceMemory memory[4];
         auto color = game.image(render, VK_FORMAT_R16G16B16A16_SFLOAT, memory[0]), depth = game.image(render, VK_FORMAT_R32_SFLOAT, memory[1]),
@@ -255,7 +256,7 @@ struct Test {
                 frame.camera.nearPlane = 10, frame.camera.farPlane = 20000, frame.camera.verticalFov = 2 * std::atan(0.577f); // In cm.
                 frame.outputSize = output;
                 frame.serial = i + 1;
-                frame.generator = FsrGenerator;
+                frame.generator = generator;
                 frame.directColor = true;
                 frame.upscaler = Fsr3;
                 const auto upscaled = temporal(game.gpu, cb, frame).upscaled;
@@ -348,9 +349,9 @@ int main(int argc, char** argv) {
     test.draw();
     std::printf("%ux%u from %ux%u, scene at %d%%, frames %u to %u after a cut\n", output.width, output.height, test.render.width, test.render.height,
                 option(argc, argv, "speed", 100), test.frames - judgedFrames, test.frames - 1);
-    const auto middle = test.run({0.5f});
+    const auto middle = test.run(FsrGenerator);
     bool good = test.judge(3, &middle, 0, middle, keep);
-    const auto thirds = images == 3 ? test.run({1 / 3.f, 2 / 3.f}) : Test::Images{};
+    const auto thirds = images == 3 ? test.run(FsrThree) : Test::Images{};
     for (uint32_t k = 0; good && k < 2; ++k) good = test.judge(2 + 2 * k, images == 3 ? &thirds : nullptr, k, middle, keep);
     for (uint32_t s : {1, 5}) if (keep) save("truth-" + std::to_string(s) + "of6", test.truth[judgedFrames - 1][s].data(), output);
     if (keep) save("before", test.truth[judgedFrames - 1][0].data(), output), save("after", test.truth[judgedFrames - 1][steps].data(), output);

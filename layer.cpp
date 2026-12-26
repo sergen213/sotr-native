@@ -207,7 +207,7 @@ void updateOptions() {
     }
     // The game may composite front-end UI after the HUD draw we intercept.
     // Never interpolate a menu, loading screen, or the transition into one.
-    const bool able=!resetAt && !generationResetAt && (wanted!=XessGenerator || intelFrames());
+    const bool able=!resetAt && !generationResetAt && (!madeByXess(wanted) || intelFrames());
     generation=!wanted?Generating::Off:inGameplay() && able?Generating::On:Generating::Paused;
     fg=generation==Generating::On;
     if(resetAt){
@@ -371,7 +371,7 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     }
     inputSize=f.color.size;
     inputUpscaler=mode;
-    if(madeGenerator==XessGenerator && !generationResetAt)startIntel(gpu,f.outputSize,f.color.size,displayRefresh());
+    if(madeByXess(madeGenerator) && !generationResetAt)startIntel(gpu,f.outputSize,f.color.size,displayRefresh());
     f.serial=++serial; f.generator=fg?madeGenerator:NoGenerator;
     const auto output=temporal(gpu,cb,f);
     const bool ready=output.upscaled.image!=VK_NULL_HANDLE;
@@ -1407,7 +1407,7 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
     bool canGenerate=fgAvailable && canCopyGeneratedFrame(*i);
     canGenerate=canGenerate && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical,i->surface,&caps)==VK_SUCCESS;
     if(canGenerate){
-        config.minImageCount=swapchainImages(i->minImageCount,caps.minImageCount,caps.maxImageCount,uint32_t(generatedTimes().size()));
+        config.minImageCount=swapchainImages(i->minImageCount,caps.minImageCount,caps.maxImageCount,uint32_t(std::max<size_t>(generatedTimes(generator()).size(),1)));
         canGenerate=config.minImageCount>caps.minImageCount;
     }
     if(drainPresentation()!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;

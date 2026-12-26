@@ -446,8 +446,12 @@ Module* load(const char* path, uint32_t copy) {
         lastError() = error;
         return nullptr;
     };
-    unsigned long foreign = 0;
-    if (!self && (syscall(SYS_arch_prctl, ARCH_GET_GS, &foreign) || foreign)) {
+    // Only the first time: a new thread starts with the value of the thread that made it, so later ones can have ours.
+    static const bool taken = [] {
+        unsigned long value = 0;
+        return !self && (syscall(SYS_arch_prctl, ARCH_GET_GS, &value) || value);
+    }();
+    if (taken) {
         std::fprintf(stderr, "[SOTR] XeSS: something else in this process uses the GS register\n");
         return nullptr;
     }

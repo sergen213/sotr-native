@@ -274,7 +274,7 @@ if(BUILD_TESTING)
     target_include_directories(test_generate PRIVATE "${spirv}" ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
     target_compile_options(test_generate PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-missing-field-initializers>)
     target_link_libraries(test_generate PRIVATE ffx fsr4 xess_sr sotr_xess ${CMAKE_DL_LIBS} Threads::Threads)
-    add_test(NAME fsr_generation COMMAND test_generate width=640 height=360)
+    add_test(NAME fsr_generation COMMAND test_generate width=640 height=360 images=3)
     set_tests_properties(fsr_generation PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 

@@ -115,6 +115,28 @@ bool regression() {
             select(Generation, FsrGenerator, savedScale());
             return upscaler() == Fsr3 && generator() == FsrGenerator;
         }) &&
+        // Several images have numbers behind the old ones, and those keep their meaning.
+        write("upscaler=2\nframe_generation=2\n") && session("XeSS 2x of an older version", everything, [] {
+            if (generator() != XessGenerator || generatedTimes(generator()).size() != 1) return false;
+            select(Generation, FsrThree, savedScale());
+            return generator() == FsrThree && lowLatency() != XeLL && upscaler() == Fsr4Int8 && generatedTimes(FsrThree).size() == 2;
+        }) &&
+        session("FSR 3x saved, XeSS 4x beside FSR", everything, [] {
+            if (generator() != FsrThree || upscaler() != Fsr4Int8) return false;
+            select(Generation, XessFour, savedScale());
+            if (generator() != XessFour || lowLatency() != XeLL || upscaler() != Fsr4Int8 || generatedTimes(XessFour).size() != 3) return false;
+            withdraw(Generation, XessFour); // The second generator found no memory.
+            return generator() == FsrGenerator && offered(Generation, XessGenerator) && !offered(Generation, XessFour);
+        }) &&
+        session("XeSS 4x without its files", plain, [] {
+            return generator() == FsrGenerator && offered(Generation, FsrThree) && !offered(Generation, XessFour);
+        }) &&
+        session("FSR 3x beside XeSS", everything, [] {
+            select(Upscaling, XessUpscaler, savedScale());
+            select(Generation, FsrThree, savedScale());
+            return upscaler() == XessUpscaler && generator() == FsrThree && lowLatency() != XeLL;
+        }) &&
+        write("upscaler=1\nframe_generation=1\nlow_latency=1\nshadows=1\nquality=444\nrestore=810\nshadow_quality=3\ncortao=1\n") &&
         session("an Intel card", {.fsr = true, .xess = true, .generation = true, .xell = true}, [] {
             return offered(Latency, XeLL) && !offered(Latency, AntiLag) && lowLatency() == XeLL;
         }) &&

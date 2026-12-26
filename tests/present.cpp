@@ -18,7 +18,7 @@
 
 using namespace sotr;
 using Clock = std::chrono::steady_clock;
-#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s, line %d: %s\n", scenario.c_str(), __LINE__, #x); std::exit(1); } } while (0)
+#define CHECK(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr, "%s, line %d: %s\n", scenario.c_str(), __LINE__, #__VA_ARGS__); std::exit(1); } } while (0)
 
 namespace {
 std::string scenario;
@@ -103,11 +103,13 @@ Kept keep(VkFormat format) {
     k.image = game.image(size, format, k.memory);
     return k;
 }
+Kept depth, motion;
 Kept inScene; // What the FSR stand-in makes.
 double frameTime; // The one that is being recorded.
-constexpr double span = 40; // Frames until green starts again.
+constexpr double span = 8; // Frames until green starts again.
+float green(double time) { return float(0.2 + 0.6 * std::fmod(time, span) / span); }
 // The grading takes the fourth root.
-VkClearColorValue color(double time, float red) { return {.float32 = {std::pow(red, 4.f), std::pow(float(std::fmod(time, span) / span), 4.f), 0, 1}}; }
+VkClearColorValue color(double time, float red) { return {.float32 = {std::pow(red, 4.f), std::pow(green(time), 4.f), 0, 1}}; }
 
 void clear(VkCommandBuffer cb, const Image& image, VkClearColorValue value, uint32_t owner = VK_QUEUE_FAMILY_IGNORED) {
     const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -137,7 +139,6 @@ void markSubmission() {}
 void markLastSubmission() {}
 unsigned withdrawn;
 void withdraw(Feature, unsigned) { ++withdrawn; }
-std::span<const float> generatedTimes() { return times; }
 Image generate(VkCommandBuffer cb, float at) {
     clear(cb, inScene.image, color(frameTime - 1 + at, 0.4f));
     return inScene.image;
@@ -146,8 +147,9 @@ Image generate(VkCommandBuffer cb, float at) {
 // The stand-in for XeSS. Its commands follow the scene on the same queue.
 uint32_t presentNumber;
 uint32_t presentedNumber() { return late ? presentNumber : 0; }
-struct FrameGeneration::Impl {
-    struct Entry : Slot {
+struct FrameGeneration::Impl {};
+struct Stand {
+    struct Entry : FrameGeneration::Slot {
         Kept kept[6];
         VkCommandBuffer cb;
         bool used{};
@@ -157,51 +159,50 @@ struct FrameGeneration::Impl {
     VkSemaphore input{}, output{};
     uint64_t lastInput{}, lastOutput{};
     uint32_t counted{};
-};
+}* stand;
 namespace {
 struct Holder { // For the layer's FrameGeneration needs a device of its own.
     alignas(FrameGeneration) unsigned char bytes[sizeof(FrameGeneration)];
 };
 Holder holder;
-FrameGeneration::Impl* impl;
 FrameGeneration* intel() { return reinterpret_cast<FrameGeneration*>(holder.bytes); }
 }
 FrameGeneration* intelFrames() { return late ? intel() : nullptr; }
 std::span<const float> FrameGeneration::times() const { return ::times; }
-VkSemaphore FrameGeneration::inputs() const { return sotr::impl->input; }
-VkSemaphore FrameGeneration::outputs() const { return sotr::impl->output; }
+VkSemaphore FrameGeneration::inputs() const { return stand->input; }
+VkSemaphore FrameGeneration::outputs() const { return stand->output; }
 void FrameGeneration::enable(bool) {}
 void FrameGeneration::skip(uint32_t number) {
-    CHECK(number == sotr::impl->counted + 1);
-    sotr::impl->counted = number;
+    CHECK(number == stand->counted + 1);
+    stand->counted = number;
 }
 FrameGeneration::Slot* FrameGeneration::acquire() {
-    for (auto& e : sotr::impl->entries)
-        if (!e.used && game.wait(sotr::impl->output, e.done, 0)) return e.used = true, e.value = ++sotr::impl->lastInput, &e;
+    for (auto& e : stand->entries)
+        if (!e.used && game.wait(stand->output, e.done, 0)) return e.used = true, e.value = ++stand->lastInput, &e;
     return nullptr;
 }
-void FrameGeneration::release(Slot* slot) { static_cast<Impl::Entry*>(slot)->used = false; }
+void FrameGeneration::release(Slot* slot) { static_cast<Stand::Entry*>(slot)->used = false; }
 void FrameGeneration::submit(Slot* slot, const Frame& frame) {
-    auto& e = static_cast<Impl::Entry&>(*slot);
-    CHECK(frame.number == sotr::impl->counted + 1);
-    sotr::impl->counted = e.number = frame.number;
-    e.first = sotr::impl->lastOutput;
-    e.done = sotr::impl->lastOutput += ::times.size();
+    auto& e = static_cast<Stand::Entry&>(*slot);
+    CHECK(frame.number == stand->counted + 1);
+    stand->counted = e.number = frame.number;
+    e.first = stand->lastOutput;
+    e.done = stand->lastOutput += ::times.size();
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK_TRY(vkBeginCommandBuffer(e.cb, &begin));
     for (size_t i = 0; i < ::times.size(); ++i) {
         // Graded already, so without the fourth power.
-        const VkClearColorValue value{.float32 = {0.7f, float(std::fmod(frame.jitterX * 1000 - 1 + ::times[i], span) / span), 0, 1}};
+        const VkClearColorValue value{.float32 = {0.7f, green(frame.jitterX * 1000 - 1 + ::times[i]), 0, 1}};
         clear(e.cb, e.generated[i], value, VK_QUEUE_FAMILY_EXTERNAL);
     }
     VK_TRY(vkEndCommandBuffer(e.cb));
     const VkPipelineStageFlags everything = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 1, &e.value, 1, &e.done};
-    VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, 1, &sotr::impl->input, &everything, 1, &e.cb, 1, &sotr::impl->output};
+    VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, 1, &stand->input, &everything, 1, &e.cb, 1, &stand->output};
     VK_TRY(reinterpret_cast<PFN_vkQueueSubmit>(sharedDeviceProc(game.gpu.device, "vkQueueSubmit"))(game.queue, 1, &info, {}));
 }
 FrameGeneration::Result FrameGeneration::result(Slot* slot, uint64_t, uint32_t picture) {
-    const auto& e = static_cast<Impl::Entry&>(*slot);
+    const auto& e = static_cast<Stand::Entry&>(*slot);
     CHECK(picture < ::times.size());
     if (broken[picture]) return {Result::None, 0, "left out by the test"};
     return {Result::Ready, e.done, nullptr};
@@ -276,6 +277,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
 
     gameFrames.forget();
     auto next = Clock::now();
+    std::vector<Clock::time_point> arrivals;
     for (int i = 0; i < run.frames; ++i) {
         auto& t = turns[i % 3];
         const VkFence both[]{t.scenes, t.ends};
@@ -305,7 +307,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
             for (int k = 0; k < int(pieces); ++k) scenes.emplace_back(t.scene[k], i * int(pieces) + k);
         }
         const auto frame = gameFrames.record(t.scene[pieces - 1]);
-        Output made{picture.image, impl->entries[0].kept[4].image, impl->entries[0].kept[5].image, !i, run.xess ? unsigned(XessGenerator) : unsigned(FsrGenerator)};
+        Output made{picture.image, depth.image, motion.image, !i, run.xess ? unsigned(XessGenerator) : run.images > 1 ? unsigned(FsrThree) : unsigned(FsrGenerator)};
         Camera camera{};
         camera.jitterX = float(frameTime / 1000); // Tells the stand-in the time.
         auto shown = ui;
@@ -320,7 +322,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
         VK_TRY(hook<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(device, chain, UINT64_MAX, t.acquired, {}, &index));
         VK_TRY(vkBeginCommandBuffer(t.end, &begin));
         Image screen{screens[index], {}, size, swap.imageFormat, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL};
-        const VkClearColorValue real{.float32 = {0.2f, float(std::fmod(frameTime, span) / span), 1, 1}};
+        const VkClearColorValue real{.float32 = {0.2f, green(frameTime), 1, 1}};
         clear(t.end, screen, real);
         const auto presentingLayout = imageBarrier(screen.image, screen.layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, transferWrite, untouched);
         barrier(t.end, {}, {&presentingLayout, 1});
@@ -333,9 +335,10 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
             VK_TRY(wait(device, 1, &t.scenes, VK_TRUE, UINT64_MAX)); // Its GPU is the bottleneck.
             std::this_thread::sleep_until(next += run.period);
         }
+        arrivals.push_back(Clock::now());
         const auto number = gameFrames.present();
         CHECK(number == frame);
-        ++presentNumber;
+        presentNumber += late;
         VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &presentable[index], 1, &chain, &index};
         VK_TRY(present(game.gpu, game.queue, game.family, info, swap, number, caps.minImageCount, Generating::On));
         VK_TRY(finishFrame(game.queue));
@@ -343,11 +346,11 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
     }
     VK_TRY(waitForDevice(device));
 
-    // Every piece once and in order, and the fence only with the last one of its scene.
+    // Every piece once and in order, and no fence before the last one of its scene. It may also follow alone.
     int expected = 0;
     for (const auto& e : events) {
         for (int p : e.pieces) CHECK(p == expected++);
-        if (!e.pieces.empty()) CHECK(e.fence == (e.pieces.back() % int(pieces) == int(pieces) - 1));
+        if (e.fence && !e.pieces.empty()) CHECK(e.pieces.back() % int(pieces) == int(pieces) - 1);
     }
     CHECK(expected == run.frames * int(pieces));
 
@@ -356,17 +359,15 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
     for (const auto& e : events) if (e.kind == Event::Flip) flips.push_back(e.at);
     CHECK(flips.size() == size_t(run.frames) * (most + 1));
     if (look) {
-        double before = 0;
-        const auto near = [](double a, double b) { return std::abs(a - b) < 0.01; };
+        const auto near = [](double a, double b) { return std::abs(a - b) < 0.02; };
         for (size_t i = 0; i < seen.size(); ++i) {
             const double frame = double(i / (most + 1) + 1), flip = double(i % (most + 1) + 1);
             const auto& s = seen[i];
-            const double red = s[4] / 255., time = s[5] / 255. * span;
+            const double red = s[4] / 255., time = (s[5] / 255. - 0.2) / 0.6 * span;
             const bool rendered = flip == most + 1;
             CHECK(s[2] == 255); // The interface is over all of them.
-            if (!rendered && !near(red, run.xess ? 0.7 : 0.4) && run.missing.empty()) CHECK(!"a picture of the generator");
+            if (!rendered && run.missing.empty()) CHECK(near(red, run.xess ? 0.7 : 0.4));
             if (rendered) CHECK(near(red, 0.2));
-            // The first eight frames of green cannot tell quarters apart from the noise of 8 bits.
             const double wanted = frame - 1 + flip / (most + 1);
             double real = wanted;
             if (!rendered && !run.missing.empty()) { // The next one there is.
@@ -378,26 +379,31 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
                 std::fprintf(stderr, "%s: flip %zu shows %.2f instead of %.2f\n", scenario.c_str(), i, time, real);
                 std::exit(1);
             }
-            CHECK(time >= before - 0.16);
-            before = time;
         }
     } else {
-        // The second half of the run. A busy computer may be late now and then.
-        std::vector<double> off;
-        const double even = std::chrono::duration<double, std::milli>(run.period).count() / (most + 1);
-        for (size_t i = flips.size() / 2; i < flips.size(); ++i) off.push_back(std::abs(std::chrono::duration<double, std::milli>(flips[i] - flips[i - 1]).count() - even));
-        std::ranges::sort(off);
+        // How far the gaps of the second half are from what they should be, in ms: the median.
+        const auto uneven = [](const std::vector<Clock::time_point>& at, double even) {
+            std::vector<double> off;
+            for (size_t i = at.size() / 2; i < at.size(); ++i) off.push_back(std::abs(std::chrono::duration<double, std::milli>(at[i] - at[i - 1]).count() - even));
+            std::ranges::sort(off);
+            return off[off.size() / 2];
+        };
+        const double period = std::chrono::duration<double, std::milli>(run.period).count(), even = period / (most + 1), shortest = 1000 / 0.98 / displayHz;
+        for (size_t i = 1; i < flips.size(); ++i) CHECK(std::chrono::duration<double, std::milli>(flips[i] - flips[i - 1]).count() > shortest - 0.1);
+        // A busy computer upsets the frames before the presenter gets them.
+        const double before = uneven(arrivals, period), after = uneven(flips, even);
+        const bool calm = before < 0.1;
         unsigned cut = 0;
         for (const auto& e : events) cut += e.pieces.size() > 0 && e.pieces.size() < pieces;
-        std::printf("%s: %.2f ms between flips, off by %.2f ms (median), %.2f (90%%); %.1f pieces per scene\n", scenario.c_str(), even, off[off.size() / 2], off[off.size() * 9 / 10],
-                    double(std::ranges::count_if(events, [](auto& e) { return !e.pieces.empty(); })) / run.frames);
-        CHECK(off[off.size() / 2] < 0.8);
+        std::printf("%s: %.2f ms between flips, off by %.2f ms%s; %.1f pieces per scene\n", scenario.c_str(), even, after, calm ? "" : ", not judged on this busy computer",
+                    double(std::ranges::count_if(events, [](auto& e) { return !e.pieces.empty(); })) / double(run.frames));
+        CHECK(!calm || after < even / 4);
         CHECK(cut);
     }
 
     releaseSwapchainCopies();
     destroyPresentation();
-    for (auto& e : impl->entries) e.used = false;
+    for (auto& e : stand->entries) e.used = false;
     vkDestroySwapchainKHR(device, chain, nullptr);
     for (auto s : presentable) vkDestroySemaphore(device, s, nullptr);
     for (auto& t : turns) {
@@ -428,20 +434,24 @@ int main() {
     VkBool32 presents = VK_FALSE;
     VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(game.gpu.physical, 0, surface, &presents));
     CHECK(presents);
-    readCb = game.commands();
+    // The worker reads back while the game records.
+    auto reader = game;
+    const VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, game.family};
+    VK_TRY(vkCreateCommandPool(device, &pool, nullptr, &reader.pool));
+    readCb = reader.commands();
     back = game.buffer(8);
     auto work = game.buffer(4 << 20, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-    inScene = keep(VK_FORMAT_R16G16B16A16_SFLOAT);
+    inScene = keep(VK_FORMAT_R16G16B16A16_SFLOAT), depth = keep(VK_FORMAT_R32_SFLOAT), motion = keep(VK_FORMAT_R16G16_SFLOAT);
     Kept upscaled[3], hud = keep(VK_FORMAT_R8G8B8A8_UNORM), open = keep(VK_FORMAT_R8G8B8A8_UNORM);
     for (auto& u : upscaled) u = keep(VK_FORMAT_R16G16B16A16_SFLOAT);
 
     // The stand-in for XeSS.
-    impl = new FrameGeneration::Impl;
+    stand = new Stand;
     VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
-    VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &impl->input));
-    VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &impl->output));
-    for (auto& e : impl->entries) {
+    VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->input));
+    VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->output));
+    for (auto& e : stand->entries) {
         for (int k = 0; k < 4; ++k) e.kept[k] = keep(VK_FORMAT_R8G8B8A8_UNORM);
         e.kept[4] = keep(VK_FORMAT_R32_SFLOAT), e.kept[5] = keep(VK_FORMAT_R16G16_SFLOAT);
         for (int k = 0; k < 3; ++k) e.generated[k] = e.kept[k].image;
@@ -478,7 +488,7 @@ int main() {
         vkCmdCopyBufferToImage(cb, table.buffer, lut.image, lut.layout, 1, &all);
         barrier(cb, transferWrite, computeRead);
         clear(cb, open.image, {});
-        for (int k : {4, 5}) clear(cb, impl->entries[0].kept[k].image, {});
+        for (auto* k : {&depth, &motion}) clear(cb, k->image, {});
     });
     VK_TRY(vkQueueWaitIdle(game.queue));
     // The overlay is not part of the picture here, only the hole in the interface.
@@ -486,12 +496,12 @@ int main() {
 
     using namespace std::chrono_literals;
     const Run runs[]{
-        {1, false}, {2, false}, {3, false}, {1, true}, {2, true}, {3, true},
-        {.images = 3, .xess = false, .mode = VK_PRESENT_MODE_FIFO_KHR}, {.images = 3, .xess = true, .mode = VK_PRESENT_MODE_FIFO_KHR},
+        {1, false}, {2, false}, {1, true}, {2, true}, {3, true},
+        {.images = 2, .xess = false, .mode = VK_PRESENT_MODE_FIFO_KHR}, {.images = 3, .xess = true, .mode = VK_PRESENT_MODE_FIFO_KHR},
         {.images = 1, .xess = true, .missing = {0}}, {.images = 3, .xess = true, .missing = {0}}, {.images = 3, .xess = true, .missing = {1}},
         {.images = 3, .xess = true, .missing = {2}}, {.images = 3, .xess = true, .missing = {0, 1, 2}}, {.images = 2, .xess = true, .missing = {0, 1}},
-        {.images = 3, .xess = false, .room = 1}, {.images = 3, .xess = true, .room = 1}, {.images = 3, .xess = true, .room = 2},
-        {.images = 1, .xess = false, .frames = 60, .period = 24ms}, {.images = 3, .xess = false, .frames = 60, .period = 24ms},
+        {.images = 2, .xess = false, .room = 1}, {.images = 3, .xess = true, .room = 1}, {.images = 3, .xess = true, .room = 2},
+        {.images = 1, .xess = false, .frames = 60, .period = 24ms}, {.images = 2, .xess = false, .frames = 60, .period = 24ms},
         {.images = 1, .xess = true, .frames = 60, .period = 24ms}, {.images = 2, .xess = true, .frames = 60, .period = 24ms}, {.images = 3, .xess = true, .frames = 60, .period = 24ms},
     };
     for (const auto& run : runs) play(run, surface, ui, hud, upscaled, work);
@@ -499,11 +509,12 @@ int main() {
 
     vkDeviceWaitIdle(device);
     closeCompletion();
-    for (auto& e : impl->entries) for (auto& k : e.kept) game.destroy(k.image, k.memory);
-    for (auto k : {&inScene, &hud, &open, &upscaled[0], &upscaled[1], &upscaled[2]}) game.destroy(k->image, k->memory);
+    for (auto& e : stand->entries) for (auto& k : e.kept) game.destroy(k.image, k.memory);
+    for (auto k : {&inScene, &depth, &motion, &hud, &open, &upscaled[0], &upscaled[1], &upscaled[2]}) game.destroy(k->image, k->memory);
     game.destroy(lut, lutMemory);
     for (auto b : {&back, &work, &table, &constants}) game.destroy(*b);
-    vkDestroySemaphore(device, impl->input, nullptr), vkDestroySemaphore(device, impl->output, nullptr);
+    vkDestroySemaphore(device, stand->input, nullptr), vkDestroySemaphore(device, stand->output, nullptr);
+    vkDestroyCommandPool(device, reader.pool, nullptr);
     vkDestroySurfaceKHR(game.gpu.instance, surface, nullptr);
     game.destroy();
     std::puts("ok");

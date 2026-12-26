@@ -118,7 +118,7 @@ static_assert(sizeof(ChoiceList) == 16 && offsetof(ChoiceList, items) == 8);
 using SetChoices = void (*)(void*, const LiteralList*, bool, unsigned);
 // By the numbers in menu.hpp.
 constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite", "XeSS"};
-constexpr Literal generatorNames[] = {"Off", "FSR 3.1.4", "XeSS"};
+constexpr Literal generatorNames[] = {"Off", "FSR 2x", "XeSS 2x", "FSR 3x", "XeSS 4x"};
 constexpr Literal latencyNames[] = {"Off", "AMD Anti-Lag 2", "Intel XeLL"};
 constexpr Literal gradeNames[] = {"Off", "Medium", "High", "Ultra"};
 // ResolutionModifier is an area fraction in thousandths, not a linear percentage. AMD and Intel
@@ -155,7 +155,7 @@ struct MenuData {
     Option options[rowCount] = {
         {Upscaling, "UPSCALER", "Renders fewer pixels and rebuilds the picture at full size. Requires TAA. FSR is made by AMD, XeSS by Intel."},
         {Upscaling, "UPSCALER QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
-        {Generation, "FRAME GENERATION", "Shows a generated image between two rendered ones. Requires TAA and turns on an upscaler. XeSS also turns on Intel XeLL."},
+        {Generation, "FRAME GENERATION", "Shows one (2x), two (3x) or three (4x) generated images between two rendered ones. Requires TAA, turns on an upscaler, and XeSS also Intel XeLL."},
         {Latency, "LOW LATENCY", "Your input reaches the screen sooner: each frame starts as late as possible. XeSS Frame Generation needs Intel XeLL and selects it."},
         {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
         {IndirectLight, "RAY-TRACED GLOBAL ILLUMINATION", "Light bounces off nearby surfaces and takes on their color, and corners get darker. Higher quality traces more rays at a cost to frame rate."},
@@ -259,8 +259,10 @@ Choices choicesOf(unsigned row) {
             if (offered(f, i)) choices.add(i, names[i]);
     };
     if (row == upscalerRow) offer(Upscaling, upscalerNames);
-    else if (row == generationRow) offer(Generation, generatorNames);
-    else if (row == latencyRow && generator() == XessGenerator) choices.add(XeLL, latencyNames[XeLL]);
+    else if (row == generationRow) {
+        for (unsigned i : {NoGenerator, FsrGenerator, FsrThree, XessGenerator, XessFour})
+            if (offered(Generation, i)) choices.add(i, generatorNames[i]);
+    } else if (row == latencyRow && madeByXess(generator())) choices.add(XeLL, latencyNames[XeLL]);
     else if (row == latencyRow) offer(Latency, latencyNames);
     else {
         for (const auto& preset : presets)
