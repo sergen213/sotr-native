@@ -2,10 +2,9 @@
 // picture in between, and measures. xess_generate <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [name=value ...]
 #include "../frame_generation.hpp"
 #include "../d3d12.hpp"
+#include "../latency.hpp"
 #include "../../sync.hpp"
 #include "headless.hpp"
-
-#include <xell/xell_d3d12.h>
 
 #include <algorithm>
 #include <cmath>
@@ -119,9 +118,6 @@ void fill(const Headless& game, VkCommandBuffer cb, VkBuffer from, const FrameGe
     }
     barrier(cb, {}, after);
 }
-template <class> struct Microsofts;
-template <class R, class... A> struct Microsofts<R(A...)> { using type = R(MSABI*)(A...); };
-#define XELL(name) const auto name##_ = reinterpret_cast<Microsofts<decltype(name)>::type>(host::symbol(xellDll, #name))
 } // namespace
 
 int main(int argc, char** argv) {
@@ -137,23 +133,16 @@ int main(int argc, char** argv) {
     std::string why;
     auto dx = D3d12::create(game.gpu, argv[2], why);
     if (!dx) return std::printf("skipped: %s\n", why.c_str()), 77;
-    host::enterThread();
-    const auto xellDll = host::load((folder + "/libxell.dll").c_str());
-    if (!xellDll) return std::printf("libxell.dll does not load\n"), 1;
-    XELL(xellD3D12CreateContext);
-    XELL(xellSetSleepMode);
-    XELL(xellDestroyContext);
-    xell_context_handle_t xell{};
-    if (int r = host::call(XELL_RESULT_ERROR_UNKNOWN, xellD3D12CreateContext_, dx->device(), &xell)) return std::printf("xellD3D12CreateContext: %d\n", r), 1;
+    Xell xell;
+    if (!Xell::load(folder.c_str())) return 1;
+    if (int r = xell.create(dx->device())) return std::printf("XeLL: %s\n", Xell::reason(r)), 1;
 
     double start = now();
-    auto fg = std::make_unique<FrameGeneration>(*dx, xell, folder.c_str(), output, render, false, 120);
+    auto fg = std::make_unique<FrameGeneration>(*dx, xell.context(), folder.c_str(), output, render, false, 120);
     while (fg->state() == FrameGeneration::State::Starting) usleep(200);
     if (fg->state() == FrameGeneration::State::Failed) return std::printf("not available: %s\n", fg->reason()), 1;
     std::printf("ready after %.1f ms\n", now() - start);
-    xell_sleep_params_t mode{};
-    mode.bLowLatencyMode = 1;
-    if (int r = host::call(XELL_RESULT_ERROR_UNKNOWN, xellSetSleepMode_, xell, &mode)) return std::printf("xellSetSleepMode: %d\n", r), 1;
+    if (int r = xell.setMode(true, 0)) return std::printf("XeLL: %s\n", Xell::reason(r)), 1;
 
     // All frames beforehand, so that only the interpolation is measured. The scene repeats, with a cut.
     const Scene scene{output.width, output.height};
@@ -234,7 +223,7 @@ int main(int argc, char** argv) {
     if (pace && frames > loop + 1) std::printf("%.2f ms of processor time per frame, all threads\n", (cpuTime() - cpu) / (frames - loop - 1));
     std::printf("from submit() to the answer %.2f ms (95%% %.2f), to the finished picture %.2f ms (95%% %.2f)\n", median(answered), median(answered, 0.95), median(finished), median(finished, 0.95));
     fg.reset();
-    host::call(XELL_RESULT_ERROR_UNKNOWN, xellDestroyContext_, xell);
+    xell.destroy();
     for (auto& b : uploads) game.destroy(b);
     game.destroy(read);
     dx.reset();
