@@ -2,6 +2,12 @@
 
 Older versions are described in the [GitHub releases](https://github.com/sergen213/sotr-native/releases).
 
+## Unreleased
+
+### Fixed
+
+- AMD Anti-Lag 2 had no effect. It waited in a place that does not hold the game back. Now it more than halves the time from reading the input to the finished frame: from 36 to 16 ms in the village at 4K, at the same frame rate, without frame generation.
+
 ## 0.4.0 (2026-12-26)
 
 ### Added

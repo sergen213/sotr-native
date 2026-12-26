@@ -67,7 +67,9 @@ void waitUntil(Clock::time_point target) {
 
 void beginPair(Cadence &cadence, unsigned images) {
     const int hz = refreshOverride < 0 ? displayHz.load(std::memory_order_relaxed) : refreshOverride;
-    waitUntil(cadence.generatedDeadline(Clock::now(), hz, images));
+    const auto due = cadence.generatedDeadline(Clock::now(), hz, images);
+    holdFrames(cadence.shortest() * int(images + 1));
+    waitUntil(due);
 }
 
 struct SceneTiming {
@@ -166,7 +168,9 @@ void enter(Status::Mode mode) {
     std::fprintf(stderr, "[SOTR] Frame generation %s: generated=%llu real=%llu dropped=%llu\n", names[mode], state.generated,
                  state.real, status.dropped);
     status.mode = mode;
-    if (mode != Status::On) state.cadence = {};
+    if (mode == Status::On) return;
+    state.cadence = {};
+    holdFrames({});
 }
 void miss(const char *reason, unsigned images = 1) {
     // The first images after a menu only start the history.
@@ -187,6 +191,7 @@ void drop(const char *reason) {
 // Until the next swapchain. A window change can lose one at any time, that must not end the feature.
 void disable(const char *operation, VkResult result) {
     state.disabled = true;
+    holdFrames({});
     std::fprintf(stderr, "[SOTR] Frame generation waits for a new swapchain: %s (%d)\n", operation, int(result));
 }
 
@@ -1338,6 +1343,7 @@ void releaseCopies() {
     state.slot = 0;
     state.chain = {};
     state.cadence = {};
+    holdFrames({});
     state.disabled = false;
 }
 } // namespace
