@@ -57,8 +57,8 @@
  
 +    // A secondary vector lies where its object is in the current frame but not at the interpolated time. What shows
 +    // there moves like the pixel as far beyond the object in the current frame. One answer per entry, or the vector would
-+    // not fit the disocclusion mask. The middle stays as AMD made it.
-+    if (vfElement.bSecondary && InterpolationTime() != 0.5f)
++    // not fit the disocclusion mask.
++    if (vfElement.bSecondary)
 +    {
 +        const FfxInt32x2 iPxBeyond = FfxInt32x2(FfxFloat32x2(iPxSample) + 0.5f + ToCurrentFrame(vfElement.fMotionVector) * RenderSize());
 +        if (IsOnScreen(iPxBeyond, RenderSize()))
