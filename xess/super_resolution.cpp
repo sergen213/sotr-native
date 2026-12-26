@@ -110,6 +110,7 @@ int Xess::sizes(VkExtent2D output, Quality quality, Sizes& sizes) const {
 }
 
 int Xess::create(const Device& device, VkExtent2D from, VkExtent2D to) {
+    if (state != Closed) return XESS_RESULT_ERROR_WRONG_CALL_ORDER;
     int result = open(device);
     if (result < 0) return result;
     render = from, output = to;
