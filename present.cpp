@@ -108,8 +108,6 @@ std::array<GenerationPass, FrameQueue::size> passes;
 // The last frame whose pass went to the GPU, and the last one whose present is over.
 // In between, its image waits to be copied and no other pass may write to it.
 std::atomic<uint64_t> passSent{}, frameOver{};
-// From the end of a scene until XeSS has made its images. The worker measures it.
-std::atomic<Clock::rep> beside{};
 
 struct Presentation {
     VkDevice device{};
@@ -412,20 +410,12 @@ void countPair(const Pending &pair) {
 // XeSS answers when the GPU is through with the scene. The game goes on submitting the next one meanwhile.
 VkResult fetch(Pending &pair) {
     constexpr uint64_t second = 1'000'000'000;
-    const auto reached = [&](VkSemaphore semaphore, uint64_t value) {
-        const VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &value};
-        return vkWaitSemaphores(pair.device, &info, second) == VK_SUCCESS;
-    };
-    const bool rendered = reached(pair.source->inputs(), pair.slot->value);
-    const auto begin = Clock::now();
     using Result = FrameGeneration::Result;
     const auto times = pair.source->times();
     const auto rendering = uint32_t(times.size()); // Stands for the rendered image.
     std::array<Result, mostGenerated> made{};
-    uint64_t newest = 0;
     for (uint32_t i = 0; i < rendering; ++i) {
         made[i] = pair.source->result(pair.slot, second, i);
-        if (made[i].state == Result::Ready) newest = std::max(newest, made[i].value);
         if (made[i].state == Result::None) pair.missing = made[i].reason;
         if (made[i].state == Result::Pending) {
             pair.missing = "XeSS did not answer";
@@ -451,10 +441,6 @@ VkResult fetch(Pending &pair) {
         result = submitPoint(pair.queue, &submit, VK_NULL_HANDLE);
         if (result != VK_SUCCESS) return result;
         pair.copied = lastPoint();
-    }
-    if (newest && !pair.missing && rendered && reached(pair.source->outputs(), newest)) {
-        const auto took = (Clock::now() - begin).count(), old = beside.load(std::memory_order_relaxed);
-        beside.store(old ? old + (took - old) / 8 : took, std::memory_order_relaxed);
     }
     result = waitPoint(pair.copied);
     pair.source->release(pair.slot);
@@ -484,14 +470,20 @@ VkResult timedPresent(VkQueue queue, const VkPresentInfoKHR &info, Clock::time_p
     return result;
 }
 
+// Whether so many flips are enough for the whole scene and its fence. Without XeSS the fence and all that the game
+// submits next follow the last flip. XeSS works while the images of the last frame flip, so there it must not wait.
+bool lastPiece(unsigned flips) {
+    return flips > pending.images || (pending.source && tail.ends[flips] == tail.ends[pending.images + 1]);
+}
 // What may follow so many flips. The caller holds wsi.
-VkResult sendTail(unsigned flips, VkFence done = VK_NULL_HANDLE) {
+VkResult sendTail(unsigned flips, VkFence done) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = tail.ends[flips] - tail.first;
     submit.pCommandBuffers = tail.buffers.data() + std::exchange(tail.first, tail.ends[flips]);
-    if (!submit.commandBufferCount && !done) return VK_SUCCESS;
+    const bool last = lastPiece(flips);
+    if (!submit.commandBufferCount && !last) return VK_SUCCESS;
     std::lock_guard access(queueAccess);
-    return vkQueueSubmit(pending.queue, 1, &submit, done);
+    return vkQueueSubmit(pending.queue, 1, &submit, last ? done : VK_NULL_HANDLE);
 }
 
 void presentImages(std::stop_token stop) {
@@ -515,7 +507,13 @@ void presentImages(std::stop_token stop) {
                 pending.deadline = state.cadence.nextDeadline(presented, before);
                 changed.notify_all();
                 // Behind the first flip the game's own thread sends what fits.
-                return ++pending.sent > 1 && tail.fence && sendTail(pending.sent) != VK_SUCCESS ? VK_ERROR_DEVICE_LOST : result;
+                if (++pending.sent == 1 || !tail.fence) return result;
+                if (sendTail(pending.sent, tail.fence) != VK_SUCCESS) return VK_ERROR_DEVICE_LOST;
+                if (!lastPiece(pending.sent)) return result;
+                std::lock_guard update(tail.mutex);
+                tail.fence = VK_NULL_HANDLE;
+                changed.notify_all();
+                return result;
             };
             if (pending.paced) beginPair(state.cadence, pending.images);
             auto shown = state.cadence.real;
@@ -693,9 +691,12 @@ VkResult interleave(std::unique_lock<std::mutex> &lock, const VkSubmitInfo &scen
     // The game's copy to the swapchain and ours follow each scene.
     constexpr auto copies = std::chrono::microseconds(150);
     const auto images = pending.images;
-    auto cuts = pending.sent ? timing.split.late(count, ticks(pending.deadline - Clock::now()), frame, ticks(state.cadence.spacing), images, pending.sent)
-                             : timing.split.early(count, ticks(state.cadence.shortest()), ticks(copies),
-                                                  ticks(Clock::duration(beside.load(std::memory_order_relaxed))), frame, images);
+    // For XeSS always as early as the flips allow: it starts when the scene is complete. What is longer than the time
+    // between two flips delays one, instead of staying behind all of them.
+    const auto step = std::max(ticks(state.cadence.spacing), pending.source ? timing.split.longest(count, frame) : 0);
+    auto cuts = pending.sent || pending.source
+                    ? timing.split.late(count, ticks(pending.deadline - Clock::now()), frame, step, images, pending.sent)
+                    : timing.split.early(count, ticks(state.cadence.shortest()), ticks(copies), frame, images);
     const bool sample = timing.queries && !timing.unread && (frame - timing.sampled >= 5 || !timing.split.fresh(count, frame));
     unsigned end = 0, mark = 0, pieces = 0;
     auto &list = tail.buffers;
@@ -712,14 +713,19 @@ VkResult interleave(std::unique_lock<std::mutex> &lock, const VkSubmitInfo &scen
         tail.ends[flips] = end;
     }
     tail.first = 0;
-    auto result = sendTail(0);
+    auto result = sendTail(0, fence);
     if (result != VK_SUCCESS) return result;
     bool begun = tail.first;
-    changed.wait(lock, [] { return !pending.busy || pending.sent; });
-    result = sendTail(std::max(pending.sent, 1u));
-    if (result != VK_SUCCESS) return begun ? VK_ERROR_DEVICE_LOST : result;
-    begun = tail.first;
-    if (pending.busy) {
+    unsigned flips = 0;
+    if (!lastPiece(0)) {
+        changed.wait(lock, [] { return !pending.busy || pending.sent; });
+        flips = std::max(pending.sent, 1u);
+        result = sendTail(flips, fence);
+        if (result != VK_SUCCESS) return begun ? VK_ERROR_DEVICE_LOST : result;
+        begun = tail.first;
+    }
+    if (lastPiece(flips)) {
+    } else if (pending.busy) {
         // Let Feral prepare the next frame while the worker paces this one.
         std::lock_guard update(tail.mutex);
         tail.fence = fence;
@@ -1060,9 +1066,10 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         FrameGeneration *source;
         FrameGeneration::Slot *slot;
         uint32_t number;
+        bool given{}; // XeSS has got it. Later the worker has.
         ~Turn() {
             if (source && slot) source->release(slot);
-            if (source && number) source->skip(number);
+            if (source && number && !given) source->skip(number);
         }
     } turn{intelFrames(), pass.frame.load(std::memory_order_acquire) == frame ? std::exchange(pass.slot, nullptr) : nullptr, presentedNumber()};
     // From here on the next pass may write to our images: whatever this present shows is on the queue.
@@ -1070,6 +1077,36 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         uint64_t frame;
         ~Over() { if (frame) frameOver.store(frame, std::memory_order_release); }
     } over{frame};
+    auto fail = [&](const char *what, VkResult error) {
+        disable(what, error);
+        if (info.pResults) *info.pResults = error;
+        return error;
+    };
+    auto rendered = info; // To present the game's own picture with.
+    // XeSS learns that the scene is complete. Its images follow from the worker.
+    const auto give = [&] {
+        const auto *ready = &state.ready[info.pImageIndices[0]];
+        const VkSemaphore signals[]{*ready, turn.source->inputs()};
+        const uint64_t values[]{0, turn.slot->value};
+        const VkTimelineSemaphoreSubmitInfo numbers{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, 2, values};
+        state.stages.resize(info.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &numbers, info.waitSemaphoreCount, info.pWaitSemaphores, state.stages.data(), 0, nullptr, 2, signals};
+        const auto result = queueCall<submitPoint>(queue, &submit, VkFence{});
+        if (result != VK_SUCCESS) return result;
+        rendered.waitSemaphoreCount = 1;
+        rendered.pWaitSemaphores = ready;
+        pass.shot.number = turn.number;
+        turn.source->enable(true);
+        turn.source->submit(turn.slot, pass.shot);
+        turn.given = true;
+        return result;
+    };
+    const bool fits = !state.disabled && info.swapchainCount == 1 && canCopyGeneratedFrame(swap) && swap.imageExtent.width == state.size.width &&
+                      swap.imageExtent.height == state.size.height && (!state.chain || state.chain == info.pSwapchains[0]);
+    const bool xess = wanted == Generating::On && shows && fits && turn.source && turn.slot && turn.number;
+    // Before waiting for the last frame: XeSS works while the images of that one flip. The game still waits for them.
+    if (xess && state.chain)
+        if (const auto result = give(); result != VK_SUCCESS) return fail("submitting the inputs of XeSS", result);
     VkResult previous = VK_SUCCESS;
     uint32_t held = 1;
     {
@@ -1088,7 +1125,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     }
     auto ordinary = [&] {
         if (previous == VK_ERROR_DEVICE_LOST) return previous;
-        VkResult result = presentAlone(queue, &info);
+        VkResult result = presentAlone(queue, &rendered);
         if (success(result)) {
             ++state.real;
             if (previous != VK_SUCCESS) {
@@ -1107,9 +1144,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         drop(!frame ? "the game's own picture was shown" : sent ? "its history started again" : "no interface pass");
         return ordinary();
     }
-    if (state.disabled || info.swapchainCount != 1 || !canCopyGeneratedFrame(swap) ||
-        swap.imageExtent.width != state.size.width ||
-        swap.imageExtent.height != state.size.height || (state.chain && state.chain != info.pSwapchains[0])) {
+    if (state.disabled || !fits) {
         drop("the swapchain does not fit");
         return ordinary();
     }
@@ -1129,11 +1164,8 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
                 disable("preparing swapchain copies", result);
                 return ordinary();
             }
-    auto fail = [&](const char *what, VkResult error) {
-        disable(what, error);
-        if (info.pResults) *info.pResults = error;
-        return error;
-    };
+    if (xess && !turn.given)
+        if (const auto result = give(); result != VK_SUCCESS) return fail("submitting the inputs of XeSS", result);
     const auto maxAcquired = surfaceMinImages && state.images.size() >= surfaceMinImages
                                  ? uint32_t(state.images.size()) - surfaceMinImages + 1
                                  : 0u;
@@ -1181,8 +1213,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     state.waits.assign(info.pWaitSemaphores, info.pWaitSemaphores + count);
     state.waits.insert(state.waits.end(), slot.acquired.begin(), slot.acquired.begin() + images);
     state.stages.resize(count + images, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    // The images of XeSS follow from the worker. Now it only learns that the scene is complete.
-    auto *const source = turn.slot && turn.number ? std::exchange(turn.source, nullptr) : nullptr;
+    auto *const source = turn.given ? std::exchange(turn.source, nullptr) : nullptr;
     std::array<VkSemaphore, mostGenerated + 1> signals{state.ready[info.pImageIndices[0]]};
     std::array<VkSemaphore, mostGenerated> middle{};
     std::array<VkCommandBuffer, mostGenerated> copies{};
@@ -1198,26 +1229,16 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     submit.pCommandBuffers = copies.data();
     submit.signalSemaphoreCount = images + 1;
     submit.pSignalSemaphores = signals.data();
-    const uint64_t values[]{0, source ? turn.slot->value : 0};
-    const VkTimelineSemaphoreSubmitInfo numbers{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, 2, values};
-    if (source) {
-        signals[1] = source->inputs();
-        submit.pNext = &numbers;
-        submit.waitSemaphoreCount = count;
-        submit.commandBufferCount = 0;
-        submit.signalSemaphoreCount = 2;
+    if (!source) {
+        result = queueCall<submitPoint>(queue, &submit, VkFence{});
+        if (result != VK_SUCCESS) return fail("submitting generated copy", result);
     }
-    result = queueCall<submitPoint>(queue, &submit, VkFence{});
-    if (result != VK_SUCCESS) return fail("submitting generated copy", result);
     Pending pair{.device = d.device, .queue = queue, .chain = state.chain, .middle = middle, .acquired = slot.acquired,
                  .ready = signals[0], .extra = extra, .images = images, .index = info.pImageIndices[0],
                  .gameLimit = maxAcquired - images - 1, .paced = paced, .source = source, .slot = turn.slot, .late = pass.late,
                  .still = pass.still, .made = source ? 0 : images, .busy = true};
-    if (source) {
-        pass.shot.number = turn.number;
-        source->enable(true);
-        source->submit(turn.slot, pass.shot);
-    }
+    // When its first flip is due.
+    if (source) pair.deadline = state.cadence.real == Clock::time_point{} ? Clock::now() : state.cadence.real + state.cadence.spacing;
     slot.copied = lastPoint();
     state.slot = (state.slot + 1) % state.slots.size();
 
@@ -1272,7 +1293,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         if (first == VK_SUCCESS || !success(one)) first = one;
     }
     {
-        VkPresentInfoKHR real = info;
+        auto real = info;
         real.waitSemaphoreCount = 1;
         real.pWaitSemaphores = &pair.ready;
         result = show(real, state.cadence.real);
@@ -1324,7 +1345,6 @@ void releaseSwapchainCopies() {
 void forgetGeneration() {
     std::lock_guard lock(guard);
     drainPresentation();
-    beside = 0;
     if (!state.device) return;
     for (auto &pass : passes) {
         pass.slot = {};

@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -159,6 +161,18 @@ struct Stand {
     VkSemaphore input{}, output{};
     uint64_t lastInput{}, lastOutput{};
     uint32_t counted{};
+    // The one that answers late: after the scene, and then so long for each picture.
+    std::chrono::microseconds work{};
+    VkSemaphore drawn{};
+    std::jthread thread;
+    std::mutex lock;
+    std::condition_variable_any more;
+    struct Job {
+        uint64_t input, last; // What it waits for, and its last picture.
+        Clock::time_point given;
+    };
+    std::deque<Job> jobs;
+    std::vector<double> took; // From the scene's submission to the last picture, in ms.
 }* stand;
 namespace {
 struct Holder { // For the layer's FrameGeneration needs a device of its own.
@@ -198,14 +212,38 @@ void FrameGeneration::submit(Slot* slot, const Frame& frame) {
     VK_TRY(vkEndCommandBuffer(e.cb));
     const VkPipelineStageFlags everything = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 1, &e.value, 1, &e.done};
-    VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, 1, &stand->input, &everything, 1, &e.cb, 1, &stand->output};
+    const bool slow = stand->work.count();
+    VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, 1, &stand->input, &everything, 1, &e.cb, 1, slow ? &stand->drawn : &stand->output};
     VK_TRY(reinterpret_cast<PFN_vkQueueSubmit>(sharedDeviceProc(game.gpu.device, "vkQueueSubmit"))(game.queue, 1, &info, {}));
+    if (!slow) return;
+    std::lock_guard hold(stand->lock);
+    stand->jobs.push_back({e.value, e.done, Clock::now()});
+    stand->more.notify_one();
+}
+void answerLate(std::stop_token stop) {
+    std::unique_lock hold(stand->lock);
+    while (stand->more.wait(hold, stop, [] { return !stand->jobs.empty(); })) {
+        const auto [input, last, given] = stand->jobs.front();
+        stand->jobs.pop_front();
+        hold.unlock();
+        CHECK(game.wait(stand->input, input) && game.wait(stand->drawn, last));
+        auto at = Clock::now();
+        for (uint64_t value = last - ::times.size() + 1; value <= last; ++value) {
+            std::this_thread::sleep_until(at += stand->work);
+            const VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, stand->output, value};
+            VK_TRY(vkSignalSemaphore(game.gpu.device, &info));
+        }
+        hold.lock();
+        stand->took.push_back(std::chrono::duration<double, std::milli>(Clock::now() - given).count());
+    }
 }
 FrameGeneration::Result FrameGeneration::result(Slot* slot, uint64_t, uint32_t picture) {
     const auto& e = static_cast<Stand::Entry&>(*slot);
     CHECK(picture < ::times.size());
     if (broken[picture]) return {Result::None, 0, "left out by the test"};
-    return {Result::Ready, e.done, nullptr};
+    const uint64_t value = e.done - ::times.size() + 1 + picture;
+    if (stand->work.count()) CHECK(game.wait(stand->output, value)); // Nobody may wait on a queue for what the CPU signals later.
+    return {Result::Ready, value, nullptr};
 }
 FrameGeneration::~FrameGeneration() {}
 } // namespace sotr
@@ -219,6 +257,7 @@ struct Run {
     unsigned then = 0; // From the middle of the run on, so many images. Zero: no change.
     unsigned room = 0; // The swapchain is made for so many generated images. Zero: for all.
     int frames = 24;
+    std::chrono::microseconds work{}; // Of a generator that answers late, for each image. The scene takes 4 ms, and the game does not wait.
     std::chrono::microseconds period{}; // Zero: as fast as it goes, and look at the pictures.
 };
 
@@ -228,7 +267,7 @@ template <class F> F hook(const char* name) { return reinterpret_cast<F>(present
 void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept& hud, Kept (&upscaled)[3], Headless::Buffer& work) {
     scenario = std::string(run.xess ? "XeSS" : "FSR") + ", " + std::to_string(run.images) + " images" + (run.mode == VK_PRESENT_MODE_FIFO_KHR ? ", FIFO" : "") +
                (run.missing.empty() ? "" : ", without number " + std::to_string(run.missing[0]) + (run.missing.size() > 1 ? " and more" : "")) +
-               (run.room ? ", room for " + std::to_string(run.room) : "") + (run.then ? ", then " + std::to_string(run.then) : "") + (run.period.count() ? ", timed" : "");
+               (run.room ? ", room for " + std::to_string(run.room) : "") + (run.then ? ", then " + std::to_string(run.then) : "") + (run.period.count() ? ", timed" : run.work.count() ? ", answers late" : "");
     const auto device = game.gpu.device;
     const auto choose = [&](unsigned images) {
         times.clear();
@@ -240,7 +279,17 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
     broken.assign(run.images, false);
     for (unsigned i : run.missing) broken[i] = true;
     late = run.xess;
-    look = !run.period.count();
+    look = !run.period.count() && !run.work.count();
+    stand->work = run.work;
+    stand->took.clear();
+    if (run.work.count()) {
+        const uint64_t here = stand->lastOutput;
+        const VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, stand->drawn, here};
+        uint64_t before;
+        VK_TRY(vkGetSemaphoreCounterValue(device, stand->drawn, &before));
+        if (before < here) VK_TRY(vkSignalSemaphore(device, &info));
+        stand->thread = std::jthread(answerLate);
+    }
     events.clear(), seen.clear(), scenes.clear();
 
     VkSurfaceCapabilitiesKHR caps;
@@ -290,6 +339,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
         VK_TRY(wait(device, 2, both, VK_TRUE, UINT64_MAX));
         VK_TRY(vkResetFences(device, 2, both));
         frameTime = i + 1;
+        if (run.work.count()) std::this_thread::sleep_for(std::chrono::milliseconds(4));
         const auto& picture = upscaled[i % 3];
         for (uint32_t k = 0; k < pieces; ++k) {
             VK_TRY(vkBeginCommandBuffer(t.scene[k], &begin));
@@ -357,6 +407,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
         endFrame();
     }
     VK_TRY(waitForDevice(device));
+    stand->thread = {};
 
     // Every piece once and in order, and no fence before the last one of its scene. It may also follow alone.
     int expected = 0;
@@ -372,6 +423,20 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
     if (run.then) CHECK(flips.size() == size_t(run.frames / 2) * (run.images + 1 + run.then + 1));
     else CHECK(flips.size() == size_t(run.frames) * (most + 1));
     if (run.then) {
+    } else if (run.work.count()) {
+        // The next frame is made while the images of this one flip, so the longer of both counts and not their sum. If the
+        // generator waited for the last flip, a frame would take its time once per image, as the flips keep even.
+        const double needs = std::chrono::duration<double, std::milli>(run.work).count() * run.images, ceiling = double(most + 1) * 1000 / 0.98 / displayHz;
+        std::vector<double> took;
+        for (size_t i = flips.size() / 2; i + most + 1 < flips.size(); i += most + 1) took.push_back(std::chrono::duration<double, std::milli>(flips[i + most + 1] - flips[i]).count());
+        std::ranges::sort(took);
+        std::ranges::sort(stand->took);
+        const double median = took[took.size() / 2], really = stand->took[stand->took.size() / 2];
+        std::printf("%s: a frame every %.2f ms, the ceiling allows %.2f and the generator needs %.2f, really %.2f%s\n", scenario.c_str(), median, ceiling, needs, really,
+                    median > 1.25 * std::max(ceiling, needs) ? ". Too long, unless this computer is busy" : "");
+        CHECK(median > ceiling - 0.2);
+        // One image leaves too little between right and wrong for a busy computer.
+        CHECK(run.images == 1 || median < 0.95 * really * (most + 1));
     } else if (look) {
         const auto near = [](double a, double b) { return std::abs(a - b) < 0.02; };
         for (size_t i = 0; i < seen.size(); ++i) {
@@ -465,6 +530,7 @@ int main() {
     const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
     VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->input));
     VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->output));
+    VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &stand->drawn));
     for (auto& e : stand->entries) {
         for (int k = 0; k < 4; ++k) e.kept[k] = keep(VK_FORMAT_R8G8B8A8_UNORM);
         for (int k : {4, 6}) e.kept[k] = keep(VK_FORMAT_R32_SFLOAT), e.kept[k + 1] = keep(VK_FORMAT_R16G16_SFLOAT);
@@ -516,6 +582,7 @@ int main() {
         {.images = 3, .xess = true, .missing = {2}}, {.images = 3, .xess = true, .missing = {0, 1, 2}}, {.images = 2, .xess = true, .missing = {0, 1}},
         {.images = 2, .xess = false, .room = 1}, {.images = 3, .xess = true, .room = 1}, {.images = 3, .xess = true, .room = 2},
         {.images = 1, .xess = false, .then = 2}, {.images = 2, .xess = false, .then = 1}, {.images = 1, .xess = true, .then = 3}, {.images = 3, .xess = true, .then = 1},
+        {.images = 1, .xess = true, .frames = 80, .work = 6ms}, {.images = 2, .xess = true, .frames = 80, .work = 6ms}, {.images = 3, .xess = true, .frames = 80, .work = 6ms},
         {.images = 1, .xess = false, .frames = 60, .period = 24ms}, {.images = 2, .xess = false, .frames = 60, .period = 24ms},
         {.images = 1, .xess = true, .frames = 60, .period = 24ms}, {.images = 2, .xess = true, .frames = 60, .period = 24ms}, {.images = 3, .xess = true, .frames = 60, .period = 24ms},
     };
@@ -528,7 +595,7 @@ int main() {
     for (auto k : {&inScene, &depth, &motion, &hud, &open, &upscaled[0], &upscaled[1], &upscaled[2]}) game.destroy(k->image, k->memory);
     game.destroy(lut, lutMemory);
     for (auto b : {&back, &work, &table, &constants}) game.destroy(*b);
-    vkDestroySemaphore(device, stand->input, nullptr), vkDestroySemaphore(device, stand->output, nullptr);
+    vkDestroySemaphore(device, stand->input, nullptr), vkDestroySemaphore(device, stand->output, nullptr), vkDestroySemaphore(device, stand->drawn, nullptr);
     vkDestroyCommandPool(device, reader.pool, nullptr);
     vkDestroySurfaceKHR(game.gpu.instance, surface, nullptr);
     game.destroy();
