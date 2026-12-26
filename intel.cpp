@@ -73,11 +73,7 @@ void startIntel(const Device& device, VkExtent2D output, VkExtent2D render, uint
     session->output = output;
     session->render = render;
     const auto begin = Clock::now();
-    std::string why;
-    {
-        const QuietQueue quiet(device.device);
-        why = session->start(device, hertz);
-    }
+    const auto why = session->start(device, hertz);
     if (why.empty()) {
         const std::chrono::duration<double, std::milli> took = Clock::now() - begin;
         std::fprintf(stderr, "[SOTR] XeSS frame generation with XeLL %s: ready after %.0f ms\n", Xell::version(), took.count());

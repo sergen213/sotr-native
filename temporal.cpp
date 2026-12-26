@@ -240,7 +240,6 @@ struct Temporal {
             Device shared = device;
             shared.deviceProc = sharedDeviceProc;
             xess = std::make_unique<Xess>();
-            const QuietQueue quiet(device.device);
             checkXess(xess->create(shared, render, display), "create XeSS upscaler");
             return;
         }
