@@ -1,5 +1,8 @@
 #include "render.hpp"
+#include "engine.hpp"
 #include "menu.hpp"
+#include "pairing.hpp"
+#include "xess/latency.hpp"
 #include "AntiLag.hpp"
 
 #include <array>
@@ -11,6 +14,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -44,6 +48,13 @@ void letSimulationRead() {
     lockEvents(events, -1);
 }
 
+// The top of the game's main loop, before it reads input and simulates, once for each frame. What it calls there
+// is a method of an object that has no other caller: this is its place in the method table.
+// The pump above does not fit: it runs 100 times a second on a thread of its own, and the game does not wait for it.
+using LoopTop = void (*)(void*);
+const auto loopSlot = reinterpret_cast<LoopTop*>(0x39ed9c0);
+const auto loopTop = reinterpret_cast<LoopTop>(0x11970e0);
+
 struct Driver {
     VkDevice device{};
     PFN_vkAntiLagUpdateAMD update{};
@@ -68,6 +79,13 @@ std::array<Markers, 2> ready;
 unsigned queued{}, unpaired{};
 bool pumping{}, issuing{}, contended{}; // Only the pumping thread uses the last one.
 uint64_t epoch{};
+
+Xell* xell{}; // Under the lock, like the three below. Anti-Lag 2 is off while it is set.
+unsigned xellCalls{}; // Threads that are using it.
+FramePairs pairs;
+uint32_t simulating{}, presenting{}; // The numbers of the frame in simulation and of the last present.
+bool paced{}; // The driver may be on. XeLL waits until it is off.
+bool limited() { return xell || xellCalls; } // And the driver until XeLL has returned.
 
 using Clock = std::chrono::steady_clock;
 const bool trace = [] {
@@ -105,7 +123,7 @@ void pump() {
         else if (site != counts.site) counts.other = site;
     }
     std::unique_lock guard(lock);
-    if (!driver.update || lowLatency() != AntiLag || pumping || queued == ready.size()) {
+    if (!driver.update || lowLatency() != AntiLag || limited() || pumping || queued == ready.size()) {
         if (trace) {
             counts.full += queued == ready.size();
             counts.busy += pumping;
@@ -119,7 +137,7 @@ void pump() {
     const Driver send = driver;
     const auto generation = epoch;
     const bool first = !markers.on();
-    pumping = issuing = true;
+    pumping = issuing = paced = true;
     guard.unlock();
     if (contended) letSimulationRead();
     const auto begin = trace ? Clock::now() : Clock::time_point{};
@@ -131,7 +149,7 @@ void pump() {
     }
     guard.lock();
     issuing = false;
-    idle.notify_one();
+    idle.notify_all();
     guard.unlock();
     if (first) std::fprintf(stderr, "[SOTR] AMD Anti-Lag 2 on\n");
     next();
@@ -145,14 +163,37 @@ void pump() {
     unpaired = 0;
 }
 
-// A thread may already have fetched the GOT target when the Vulkan loader
-// unloads the layer. Keep the trampoline mapped, not the retiring VkDevice.
-bool keepHookMapped() {
-    Dl_info info{};
-    if (!dladdr(reinterpret_cast<void*>(&pump), &info)) return false;
-    void* handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NOW | RTLD_NODELETE);
-    if (!handle) return false;
-    dlclose(handle);
+// Runs number(pairs), then call(xell, that number) without the lock. Does nothing without XeLL or for number zero.
+void withXell(auto number, auto call) {
+    std::unique_lock guard(lock);
+    if (!xell || paced) return; // The next present ends the driver's pacing.
+    auto& user = *xell;
+    const uint32_t frame = number(pairs);
+    if (!frame) return;
+    ++xellCalls;
+    guard.unlock();
+    call(user, frame);
+    guard.lock();
+    if (!--xellCalls) idle.notify_all();
+}
+
+void beginFrame(void* self) {
+    withXell([](FramePairs&) { return std::exchange(simulating, 0); }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::SimulationEnd); });
+    withXell([](FramePairs& p) { return simulating = p.simulate(); }, [](Xell& x, uint32_t frame) {
+        x.sleep(frame);
+        x.mark(frame, Xell::Marker::SimulationStart);
+    });
+    loopTop(self);
+}
+
+// Only `from` is replaced.
+bool patchLoop(LoopTop from, LoopTop to) {
+    if (!knownGame() || __atomic_load_n(loopSlot, __ATOMIC_ACQUIRE) != from) return false;
+    const auto size = uintptr_t(sysconf(_SC_PAGESIZE));
+    auto* page = reinterpret_cast<void*>(uintptr_t(loopSlot) & ~(size - 1));
+    if (mprotect(page, size, PROT_READ | PROT_WRITE)) return false;
+    __atomic_store_n(loopSlot, to, __ATOMIC_RELEASE);
+    mprotect(page, size, PROT_READ);
     return true;
 }
 
@@ -164,6 +205,7 @@ void stop(std::unique_lock<std::mutex>& guard, bool removing) {
     ++epoch;
     pumping = false;
     queued = unpaired = 0;
+    if (removing) paced = false; // Nobody uses XeLL any more.
     guard.unlock();
     if (markers.on()) {
         markers.beginInput(false, retiring);
@@ -172,6 +214,7 @@ void stop(std::unique_lock<std::mutex>& guard, bool removing) {
     if (!removing) {
         guard.lock();
         driver = retiring;
+        paced = false;
     }
 }
 } // namespace
@@ -186,12 +229,39 @@ bool installInputHook(const Device& gpu, bool antiLag) {
     // Calling that thunk would cause the loader to overwrite our hook.
     auto expected = __atomic_load_n(pumpSlot, __ATOMIC_ACQUIRE);
     if (expected != next && expected != reinterpret_cast<Pump>(0x420e06)) return false;
-    if (!keepHookMapped()) return false;
     original = next;
     if (!__atomic_compare_exchange_n(pumpSlot, &expected, &pump, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
+    if (!patchLoop(loopTop, beginFrame)) std::fprintf(stderr, "[SOTR] XeLL: no matching main loop, so it cannot wait\n");
     driver = {gpu.device, fn};
     return fn != nullptr;
+}
+
+void useXell(Xell* next) {
+    std::unique_lock guard(lock);
+    if (xell == next) return;
+    xell = nullptr;
+    idle.wait(guard, [] { return !xellCalls; });
+    simulating = presenting = 0;
+    pairs.restart();
+    xell = next;
+}
+
+uint32_t presentedNumber() {
+    std::lock_guard guard(lock);
+    return xell ? presenting : 0;
+}
+
+void markSubmission() {
+    withXell([](FramePairs& p) { return p.submit(); }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::SubmitStart); });
+}
+
+void markLastSubmission() {
+    withXell([](FramePairs& p) { return p.close(); }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::SubmitEnd); });
+}
+
+void markPresented() {
+    withXell([](FramePairs&) { return presenting; }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::PresentEnd); });
 }
 
 void markPresentation() {
@@ -200,11 +270,13 @@ void markPresentation() {
         ++counts.presents;
     }
     std::unique_lock guard(lock);
-    if (!driver.update) return;
-    if (lowLatency() != AntiLag) {
-        if (issuing || markers.on()) stop(guard, false);
-        return;
+    if (driver.update && (lowLatency() != AntiLag || limited()) && (issuing || markers.on())) stop(guard, false);
+    if (xell) {
+        presenting = pairs.present(); // Also while the main loop has not come to XeLL yet.
+        guard.unlock();
+        return withXell([](FramePairs&) { return presenting; }, [](Xell& x, uint32_t frame) { x.mark(frame, Xell::Marker::PresentStart); });
     }
+    if (!driver.update || lowLatency() != AntiLag || limited()) return;
     if (queued) {
         auto sample = ready[0];
         if (--queued) ready[0] = ready[1];
@@ -236,10 +308,12 @@ void markPresentation() {
 }
 
 void removeInputHook() {
+    useXell(nullptr);
     std::unique_lock guard(lock);
     if (!driver.device) return;
     Pump expected = pump;
     __atomic_compare_exchange_n(pumpSlot, &expected, original.load(), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    patchLoop(beginFrame, loopTop);
     stop(guard, true);
 }
 } // namespace sotr
