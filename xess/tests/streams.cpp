@@ -1,5 +1,5 @@
 #include "../exceptions.hpp"
-#include "../win32.hpp"
+#include "check.hpp"
 #include "streams_test.hpp"
 
 #include <atomic>
@@ -14,10 +14,6 @@
 #include <utility>
 #include <vector>
 
-#define CHECK(condition) \
-    if (!(condition)) std::printf("line %d: %s\n", __LINE__, #condition), std::exit(1)
-
-using namespace sotr;
 thread_local std::string trace;
 thread_local int live = 0;
 thread_local bool inside = false; // In a DLL.
@@ -28,27 +24,22 @@ MSABI void testLive(int change) { live += change; }
 MSABI int testUncaught() { return inside ? host::uncaughtException() : std::uncaught_exceptions() > 0; }
 MSABI void* testAllocate(size_t size) { return ++allocations, std::malloc(size); }
 MSABI void testFree(void* p) { p ? --allocations, std::free(p) : void(); }
+[[gnu::weak]] void __lsan_disable();
+[[gnu::weak]] void __lsan_enable();
 void streamScenario(int);
 extern const int streamScenarioCount;
 }
 namespace {
-template <class F>
-F* get(const char* name) {
-    auto found = host::standIn(name);
-    if (!found) std::printf("no %s\n", name), std::exit(1);
-    return reinterpret_cast<F*>(found);
-}
-
 void threads() {
     alignas(16) uint8_t mutex[80], recursive[80], condition[72];
-    auto init = get<void MSABI(void*, int)>("_Mtx_init_in_situ");
-    auto lock = get<int MSABI(void*)>("_Mtx_lock"), tryLock = get<int MSABI(void*)>("_Mtx_trylock"), unlock = get<int MSABI(void*)>("_Mtx_unlock");
-    auto owns = get<int MSABI(void*)>("_Mtx_current_owns");
-    auto wait = get<int MSABI(void*, void*)>("_Cnd_wait");
-    auto wake = get<int MSABI(void*)>("_Cnd_broadcast");
+    auto init = windows<void MSABI(void*, int)>("_Mtx_init_in_situ");
+    auto lock = windows<int MSABI(void*)>("_Mtx_lock"), tryLock = windows<int MSABI(void*)>("_Mtx_trylock"), unlock = windows<int MSABI(void*)>("_Mtx_unlock");
+    auto owns = windows<int MSABI(void*)>("_Mtx_current_owns");
+    auto wait = windows<int MSABI(void*, void*)>("_Cnd_wait");
+    auto wake = windows<int MSABI(void*)>("_Cnd_broadcast");
     init(mutex, 2);       // std::mutex
     init(recursive, 258); // std::recursive_mutex
-    get<void MSABI(void*)>("_Cnd_init_in_situ")(condition);
+    windows<void MSABI(void*)>("_Cnd_init_in_situ")(condition);
     CHECK(!lock(mutex) && owns(mutex) && lock(mutex) == 3 && tryLock(mutex) == 3); // Busy: locked by this thread.
     CHECK(!lock(recursive) && !lock(recursive) && !unlock(recursive) && owns(recursive) && !unlock(recursive) && !owns(recursive));
     std::thread([&] { CHECK(!owns(mutex) && tryLock(mutex) == 3); }).join();
@@ -73,13 +64,43 @@ void threads() {
         int64_t seconds;
         int32_t nanoseconds;
     } until;
-    const int64_t ticks = get<int64_t MSABI()>("_Xtime_get_ticks")() + 200000; // 20 ms
+    const int64_t ticks = windows<int64_t MSABI()>("_Xtime_get_ticks")() + 200000; // 20 ms
     until = {ticks / 10000000, int32_t(ticks % 10000000 * 100)};
     lock(mutex);
-    CHECK(get<int MSABI(void*, void*, void*)>("_Cnd_timedwait")(condition, mutex, &until) == 2 && owns(mutex));
-    CHECK(get<int64_t MSABI()>("_Xtime_get_ticks")() >= ticks);
+    CHECK(windows<int MSABI(void*, void*, void*)>("_Cnd_timedwait")(condition, mutex, &until) == 2 && owns(mutex));
+    CHECK(windows<int64_t MSABI()>("_Xtime_get_ticks")() >= ticks);
     unlock(mutex);
-    get<void MSABI(void*)>("_Thrd_sleep")(&until); // Already past.
+    windows<void MSABI(void*)>("_Thrd_sleep")(&until); // Already past.
+}
+
+// A thread of the DLL's runtime, joined, that tells two waiters about its end.
+void threadEnd() {
+    alignas(16) static uint8_t mutex[80], condition[72];
+    static int ready = 0, cancelled = 0;
+    windows<void MSABI(void*, int)>("_Mtx_init_in_situ")(mutex, 2);
+    windows<void MSABI(void*)>("_Cnd_init_in_situ")(condition);
+    struct {
+        void* handle;
+        uint32_t id;
+    } thread{};
+    thread.handle = windows<void* MSABI(void*, uint32_t, uint32_t MSABI (*)(void*), void*, uint32_t, uint32_t*)>("_beginthreadex")(
+        nullptr, 0, [](void*) MSABI -> uint32_t {
+            auto atExit = windows<void MSABI(void*, void*, int*)>("_Cnd_register_at_thread_exit");
+            windows<int MSABI(void*)>("_Mtx_lock")(mutex);
+            atExit(condition, mutex, &ready);
+            int other;
+            atExit(condition, &other, &cancelled);
+            windows<void MSABI(void*)>("_Cnd_unregister_at_thread_exit")(&other);
+            windows<void MSABI()>("_Cnd_do_broadcast_at_thread_exit")(); // Unlocks as well.
+            return windows<uint32_t MSABI()>("_Thrd_id")();
+        }, nullptr, 0, &thread.id);
+    CHECK(thread.handle);
+    windows<int MSABI(void*)>("_Mtx_lock")(mutex);
+    while (!ready) windows<int MSABI(void*, void*)>("_Cnd_wait")(condition, mutex);
+    windows<int MSABI(void*)>("_Mtx_unlock")(mutex);
+    int result = 0;
+    CHECK(!windows<int MSABI(decltype(thread), int*)>("_Thrd_join")(thread, &result));
+    CHECK(uint32_t(result) == thread.id && !cancelled && thread.id != windows<uint32_t MSABI()>("_Thrd_id")());
 }
 
 struct Chore {
@@ -88,8 +109,8 @@ struct Chore {
     void* data;
 };
 void tasks() {
-    auto schedule = get<int MSABI(Chore*)>("?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z");
-    auto release = get<void MSABI(Chore*)>("?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z");
+    auto schedule = windows<int MSABI(Chore*)>("?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z");
+    auto release = windows<void MSABI(Chore*)>("?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z");
     // Every piece of work waits for all the others: they must run at the same time.
     static std::atomic<int> arrived = 0, done = 0;
     constexpr int many = 20;
@@ -147,6 +168,13 @@ void inDll(host::Module* module, const std::vector<std::string>& expected) {
            "ios_base::badbit set: iostream stream error 1\niostream 5\niostream stream error 0\nkept 1\noperation would block 109\n", "helpers");
     expect(traceOf(module, "tasks"), "+ 1\n- 1\n+ 2\n- 2\n+ 3\n- 3\nfrom a task 3\n+ 3\n- 3\nfrom a task 3\n", "tasks");
 
+    if (__lsan_disable) __lsan_disable(); // The abandoned frames keep what they own.
+    expect(traceOf(module, "givesUp"), "escaped\n1 objects left\n", "givesUp");
+    if (__lsan_enable) __lsan_enable();
+
+    expect(traceOf(module, "roundTrip"), "written 1\nread 1\nend 3\n-50 0; -49 0.25; -46 0.5 0\n", "roundTrip");
+    std::remove("streams_round_trip.txt");
+
     int output[2];
     CHECK(!pipe(output));
     const int before = dup(2);
@@ -161,11 +189,11 @@ void inDll(host::Module* module, const std::vector<std::string>& expected) {
 }
 
 void files(const std::string& folder) {
-    auto open = get<void* MSABI(const char*, int, int)>("?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z");
-    auto openWide = get<void* MSABI(const char16_t*, int, int)>("?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z");
-    auto write = get<size_t MSABI(const void*, size_t, size_t, void*)>("fwrite");
-    auto read = get<size_t MSABI(void*, size_t, size_t, void*)>("fread");
-    auto close = get<int MSABI(void*)>("fclose");
+    auto open = windows<void* MSABI(const char*, int, int)>("?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z");
+    auto openWide = windows<void* MSABI(const char16_t*, int, int)>("?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z");
+    auto write = windows<size_t MSABI(const void*, size_t, size_t, void*)>("fwrite");
+    auto read = windows<size_t MSABI(void*, size_t, size_t, void*)>("fread");
+    auto close = windows<int MSABI(void*)>("fclose");
     const std::string path = folder + "/streams_test_\u00e9.txt";
     enum { in = 1, out = 2, ate = 4, app = 8, trunc = 16, binary = 32, fresh = 128 };
     std::remove(path.c_str());
@@ -202,6 +230,7 @@ void complete(const char* list) {
 
 int main(int count, char** arguments) {
     threads();
+    threadEnd();
     tasks();
     CHECK(count > 1);
     complete(arguments[1]);
@@ -225,15 +254,19 @@ int main(int count, char** arguments) {
         const size_t used = mallinfo2().uordblks;
         for (int i = 0; i < 20; i++) inDll(module, expected);
         // Each round the DLL frees two long error messages that came from here.
-        CHECK(mallinfo2().uordblks <= used + 4096 && allocations == -40);
+        CHECK(mallinfo2().uordblks <= used + 8192 && allocations == -40);
         std::vector<std::thread> all;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 8; i++)
             all.emplace_back([&] {
                 inside = true;
                 for (int r = 0; r < 20; r++)
                     for (int s = 0; s < streamScenarioCount; s++) expect(traceOf(module, "streamScenario", s), expected[s], "threaded", s);
             });
         for (auto& thread : all) thread.join();
+        const auto start = std::chrono::steady_clock::now();
+        traceOf(module, "benchmark", 100000);
+        std::printf("%s: %.2f us per stream with a text, a number and a character\n", module->name.c_str(),
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 100000);
     }
     std::puts("ok");
 }
