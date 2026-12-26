@@ -75,6 +75,12 @@ int main() {
     uint32_t v = 0;
     CHECK(msabi(version, instanceProc(nullptr, "vkEnumerateInstanceVersion"))(&v) == VK_SUCCESS && v == 77);
 
+    // The DLL gets our instance for its own, and cannot destroy it.
+    VkInstance made{};
+    VkInstanceCreateInfo wish{};
+    CHECK(reinterpret_cast<VkResult(MSABI*)(const VkInstanceCreateInfo*, const void*, VkInstance*)>(instanceProc(nullptr, "vkCreateInstance"))(&wish, nullptr, &made) == VK_SUCCESS && made == instance);
+    CHECK(instanceProc(instance, "vkDestroyInstance") && !deviceProc(device, "vkDestroyInstance"));
+
     const VkAllocationCallbacks windows{};
     VkBufferCreateInfo info{};
     info.size = 1234;

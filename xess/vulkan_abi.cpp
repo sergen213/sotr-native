@@ -6,9 +6,9 @@ namespace sotr {
 namespace {
 // Vulkan 1.3 with the names from before promotion, and what else a compute library may ask for.
 // Left out on purpose: functions that take a callback, which the driver would call with the wrong
-// convention, and vkCreateInstance and vkCreateDevice, because only one device is bound at a time.
+// convention, and vkCreateDevice, because only one device is bound at a time.
 #define VULKAN_COMMANDS(X) \
-    X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceFeatures) \
+    X(EnumeratePhysicalDevices) X(GetPhysicalDeviceFeatures) \
     X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceProperties) \
     X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties) X(DestroyDevice) \
     X(EnumerateInstanceExtensionProperties) X(EnumerateDeviceExtensionProperties) \
@@ -142,6 +142,19 @@ MSABI void getDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQu
     if (*out && setLoaderData) setLoaderData(device, *out);
 }
 
+// The DLL makes an instance of its own to look around when it is asked what it needs. It gets ours:
+// a second one cannot be made from inside a layer.
+MSABI VkResult createInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks*, VkInstance* out) {
+    if (tracingXess()) {
+        std::fprintf(stderr, "[SOTR] XeSS wants an instance: Vulkan %x", info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0);
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) std::fprintf(stderr, " %s", info->ppEnabledExtensionNames[i]);
+        std::fputc('\n', stderr);
+    }
+    *out = boundInstance;
+    return boundInstance ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+}
+MSABI void destroyInstance(VkInstance, const VkAllocationCallbacks*) {}
+
 struct Command {
     const char* name;
     Level level;
@@ -167,7 +180,11 @@ MSABI void* deviceProc(VkDevice, const char*);
 void* find(const char* name, bool known, bool deviceOnly) {
     if (!known) return trace(name, "not our instance or device"), nullptr;
     if (!std::strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<void*>(deviceProc);
-    if (!std::strcmp(name, "vkGetInstanceProcAddr") && !deviceOnly) return reinterpret_cast<void*>(instanceProc);
+    if (!deviceOnly) {
+        if (!std::strcmp(name, "vkGetInstanceProcAddr")) return reinterpret_cast<void*>(instanceProc);
+        if (!std::strcmp(name, "vkCreateInstance")) return reinterpret_cast<void*>(createInstance);
+        if (!std::strcmp(name, "vkDestroyInstance")) return reinterpret_cast<void*>(destroyInstance);
+    }
     for (const auto& c : commands)
         if (!std::strcmp(name, c.name)) {
             if (*c.next && (c.level == Level::Device || !deviceOnly)) return c.thunk;
