@@ -20,38 +20,47 @@ public:
     }
     // The simulated frame is going to be drawn and has this number in the game.
     void draw(uint32_t frame) { drawn = frame; }
-    // The render thread begins this frame of the game.
+    // The render thread begins this frame of the game, and is through with it.
     void render(uint32_t frame) {
-        rendered = frame;
-        within = false;
-        rendering = true;
+        rendering = frame;
+        submitting = false;
     }
-    // A submission begins. The number of its frame when it is the first one, otherwise zero.
-    uint32_t submit() {
-        if (!rendering || within) return 0;
-        within = true;
-        return upcoming();
-    }
-    // The last submission of a frame is through. Its number or zero.
-    uint32_t close() { return rendering && std::exchange(within, false) ? rendering = false, upcoming() : 0; }
-    // A present, whatever it shows. Never zero.
+    void finish() { finished = rendering; }
+    // A submission begins. The number of the frame in the render thread when it is its first one, otherwise zero.
+    uint32_t submit() { return std::exchange(submitting, true) ? 0 : awaited(rendering + distance); }
+    // The last submission of the frame that is presented next. Its number or zero.
+    uint32_t close() { return awaited(shown + 1); }
+    // A present, whatever it shows. Never zero. The game has a thread for it, so the next frame may have begun, and
+    // now and then it is even finished: the presents follow the finished frames in their order.
     uint32_t present() {
         ++shown;
-        distance = shown - rendered;
+        if (!known) presented = finished;
+        else if (finished != presented) {
+            ++presented; // Otherwise it shows nothing new.
+            behind = finished == presented ? 0 : behind + 1;
+            if (behind == patience) presented = finished, behind = 0; // One was never presented.
+        }
+        distance = shown - presented;
         known = true;
         return shown;
     }
     // A new user of the numbers. Those of frames on their way stay unused.
     void restart() {
         simulated = shown;
+        behind = 0;
         known = false;
     }
+    static constexpr unsigned patience = 8;
 
 private:
-    uint32_t upcoming() const { return int32_t(simulated - shown) > 0 ? shown + 1 : 0; } // Zero: it was simulated without.
-    uint32_t simulated{}, shown{};    // The newest of our numbers.
-    uint32_t drawn{}, rendered{};     // The game's.
-    uint32_t distance{};              // From the game's numbers to ours.
-    bool known{}, rendering{}, within{};
+    // Zero when that frame was simulated without a number.
+    uint32_t awaited(uint32_t number) const {
+        return known && int32_t(number - shown) > 0 && int32_t(simulated - number) >= 0 ? number : 0;
+    }
+    uint32_t simulated{}, shown{}; // The newest of our numbers.
+    uint32_t drawn{}, rendering{}, finished{}, presented{}; // The game's.
+    uint32_t distance{}; // From the game's numbers to ours.
+    unsigned behind{}; // Presents in a row with another finished frame waiting.
+    bool known{}, submitting{};
 };
 } // namespace sotr
