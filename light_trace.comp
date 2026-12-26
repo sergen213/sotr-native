@@ -26,7 +26,8 @@ void main() {
     if (gl_GlobalInvocationID.xy == uvec2(0u)) {
         const uint last = ~frame.serial & 1u;
         const float next = clamp(float(wanted[last]) / max(float(arrived[last]), 1.0), 0.8, 1.8);
-        gain = arrived[last] == 0u || !(gain >= 0.5) ? max(gain, 1.0) : mix(gain, next, frame.history < 30u ? 0.2 : 0.02);
+        // An average over many views. Otherwise a wall would change with what else is in the picture.
+        gain = arrived[last] == 0u || !(gain >= 0.5) ? max(gain, 1.0) : mix(gain, next, max(2.0 / float(frame.history + 2u), 0.0008));
         wanted[last ^ 1u] = arrived[last ^ 1u] = 0u;
     }
     ivec2 waits, pixel;

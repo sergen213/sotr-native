@@ -88,7 +88,7 @@ struct Command {
     bool casting{};
     uint32_t activeQueries{};
     uint64_t cs{}, ps{};
-    BoundSet computeSet{}, graphics[3]{};
+    BoundSet computeSet{}, graphics[5]{};
     // Only used in the camera's first geometry pass.
     bool geometry{};
     uint8_t mesh{}; // As meshKind().
@@ -130,7 +130,8 @@ struct Resources {
     // For traced light: the passes and pipelines that draw the level, and the pass that lights it.
     std::unordered_set<VkRenderPass> geometryPasses;
     std::unordered_map<VkPipeline,uint8_t> meshes;
-    std::unordered_set<VkShaderModule> rigid, discarding;
+    std::unordered_map<VkShaderModule,uint8_t> rigid; // As rigidMeshSet().
+    std::unordered_set<VkShaderModule> discarding;
     struct SetLayout { VkDescriptorSetLayout set; std::vector<VkPushConstantRange> ranges; };
     std::unordered_map<VkPipelineLayout,SetLayout> setLayouts;
     std::unordered_map<VkShaderModule,std::vector<uint32_t>> applyCode;
@@ -778,10 +779,10 @@ void cmdPushConstants(VkCommandBuffer cb,VkPipelineLayout layout,VkShaderStageFl
     if((stages&VK_SHADER_STAGE_VERTEX_BIT) && !offset && size>=sizeof(uint32_t))std::memcpy(&commandFor(cb).vertexStride,data,sizeof(uint32_t));
     vkCmdPushConstants(cb,layout,stages,offset,size,data);
 }
-// Remember a rigid mesh that the camera sees. Set 0 starts with the matrices, set 2 with the positions.
+// Remember a rigid mesh that the camera sees. Set 0 starts with the matrices, another one with the positions.
 void noteDraw(const Command& cmd,uint32_t count,uint32_t instances,uint32_t first,int32_t base){
     if(!cmd.indexBuffer || (cmd.indexType!=VK_INDEX_TYPE_UINT16 && cmd.indexType!=VK_INDEX_TYPE_UINT32))return;
-    const auto constants=resources.sets.find(cmd.graphics[0].set),streams=resources.sets.find(cmd.graphics[2].set);
+    const auto constants=resources.sets.find(cmd.graphics[0].set),streams=resources.sets.find(cmd.graphics[cmd.mesh&7].set);
     if(!constants || !streams || constants->dynamicCount!=cmd.graphics[0].count)return;
     auto matrices=constants->buffers[0];
     const auto& vertices=streams->buffers[0];
@@ -791,7 +792,7 @@ void noteDraw(const Command& cmd,uint32_t count,uint32_t instances,uint32_t firs
        matrices.range<16*(8+8ull*instances))return;
     const bool wide=cmd.indexType==VK_INDEX_TYPE_UINT32;
     noteMesh(gpu,{cmd.indexBuffer,vertices.buffer,matrices.buffer,cmd.indexOffset+first*(wide?4ull:2ull),vertices.offset,vertices.range,
-                  matrices.offset,count,instances,cmd.vertexStride*4,base,wide,cmd.mesh==2});
+                  matrices.offset,count,instances,cmd.vertexStride*4,base,wide,bool(cmd.mesh&8),(cmd.mesh&7)==4});
 }
 void cmdDrawIndexed(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t first,int32_t offset,uint32_t base){
     captureDraw(cb,count,instances,base,true,[&]{vkCmdDrawIndexed(cb,count,instances,first,offset,base);});
@@ -928,7 +929,7 @@ uint64_t shaderFor(VkPipeline pipeline) {
         return lookup(resources.pipelines,pipeline);
     });
 }
-// 1: draws solid rigid meshes of the level. 2: the same with holes. 0: anything else.
+// The set with the positions if it draws rigid meshes of the level, plus 8 if they can have holes. Otherwise 0.
 uint8_t meshKind(VkPipeline pipeline) {
     thread_local Recent<VkPipeline,uint8_t,12> recent;
     return recent.find(pipeline,pipelineVersion.load(std::memory_order_acquire),[&] {
@@ -955,13 +956,13 @@ void cmdBindDescriptorSets(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeli
                            uint32_t dynamicCount,const uint32_t* offsets){
     vkCmdBindDescriptorSets(cb,point,layout,first,count,sets,dynamicCount,offsets);
     if(profileLevel())profileCount(cb,Counter::DescriptorBinds,count);
-    if(first>=3 || !count)return;
+    if(first>=5 || !count)return;
     auto& cmd=commandFor(cb);
     bool compute=point==VK_PIPELINE_BIND_POINT_COMPUTE;
     if(compute && first!=0)return;
     // The sole set always consumes all offsets, without a metadata lookup.
     unsigned index=0;
-    for(unsigned j=0;j<count && first+j<(compute?1u:3u);j++){
+    for(unsigned j=0;j<count && first+j<(compute?1u:5u);j++){
         auto& dst=compute?cmd.computeSet:cmd.graphics[first+j];
         unsigned n=dynamicCount-index;
         if(n && j+1!=count){
@@ -1197,9 +1198,10 @@ VkResult createShaderModule(VkDevice d,const VkShaderModuleCreateInfo* i,const V
         {std::lock_guard guard(resources.mutex);resources.hashes[*out]=hash;}
         if(lightAvailable){
             const std::span<const uint32_t> words(i->pCode,i->codeSize/4);
-            const bool rigid=placesRigidMesh(words),hollow=!rigid && discards(words);
+            const auto rigid=rigidMeshSet(words);
+            const bool hollow=!rigid && discards(words);
             std::lock_guard guard(resources.mutex);
-            if(rigid)resources.rigid.insert(*out);
+            if(rigid)resources.rigid[*out]=rigid;
             else if(hollow)resources.discarding.insert(*out);
             if(hash==applyPass || hash==flaggedApplyPass)resources.applyCode[*out].assign(words.begin(),words.end());
         }
@@ -1254,12 +1256,18 @@ VkResult createGraphicsPipelines(VkDevice d,VkPipelineCache cache,uint32_t count
         const auto assembly=infos[i].pInputAssemblyState;
         const bool strip=assembly && assembly->topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
         profilePipeline(out[i],0,strip);
-        if(infos[i].stageCount==2 && assembly && assembly->topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-           resources.geometryPasses.contains(infos[i].renderPass)) {
-            const auto* stages=infos[i].pStages;
-            const auto either=[&](const auto& modules){ return modules.contains(stages[0].module) || modules.contains(stages[1].module); };
-            if(either(resources.rigid)) {
-                resources.meshes[out[i]]=either(resources.discarding)?2:1;
+        const auto* patches=infos[i].pTessellationState;
+        const bool triangles=assembly && assembly->topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && infos[i].stageCount==2,
+                   displaced=assembly && assembly->topology==VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && infos[i].stageCount==4 &&
+                             patches && patches->patchControlPoints==3;
+        if((triangles || displaced) && resources.geometryPasses.contains(infos[i].renderPass)) {
+            uint8_t set=0,hollow=0;
+            for(const auto& stage:std::span(infos[i].pStages,infos[i].stageCount)) {
+                if(const auto it=resources.rigid.find(stage.module);it!=resources.rigid.end())set=it->second;
+                if(resources.discarding.contains(stage.module))hollow=8;
+            }
+            if(set==(displaced?4:2)) {
+                resources.meshes[out[i]]=set|hollow;
                 pipelineVersion.fetch_add(1,std::memory_order_release);
             }
         }

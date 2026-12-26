@@ -9,15 +9,16 @@ namespace sotr {
 // once. Recording threads only note where a draw keeps its matrices, and a compute pass reads
 // them: for the CPU every cache line there is a round trip over the bus.
 
-// Whether a vertex shader places rigid triangles that way.
-bool placesRigidMesh(std::span<const uint32_t> code);
+// The descriptor set with the positions if a vertex shader places rigid triangles that way: 2, or 4
+// in front of tessellation. Otherwise 0.
+uint8_t rigidMeshSet(std::span<const uint32_t> code);
 
 struct MeshDraw {
     VkBuffer indices, vertices, matrices;
     VkDeviceSize indexOffset, vertexOffset, vertexBytes, matrixOffset;
     uint32_t count, instances, stride; // Indices per instance. The stride is in bytes.
     int32_t base;
-    bool wide, cutout; // 32-bit indices. Cutout: the fragment shader can discard.
+    bool wide, cutout, displaced; // 32-bit indices. Cutout: the fragment shader can discard. Displaced: by tessellation.
 };
 void noteMesh(const Device&, const MeshDraw&); // Any recording thread.
 void forgetMeshes(VkBuffer); // The game destroys it.

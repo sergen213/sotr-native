@@ -29,7 +29,7 @@ void main() {
         p.mesh = note.mesh;
         p.world = hash;
         p.seen = frame.epoch;
-        p.flags = (now != before ? moving : 0u) | (note.cutout != 0u ? cutout : 0u);
+        p.flags = (now != before ? moving : 0u) | ((note.kind & 1u) != 0u ? cutout : 0u) | ((note.kind & 2u) != 0u ? displaced : 0u);
         p.flags = remembered(p);
         uint slot;
         if (claim(p, slot)) enter(slot, p, mesh.structure);

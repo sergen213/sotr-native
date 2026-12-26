@@ -41,7 +41,7 @@ struct Found {
 };
 Found follow(vec3 origin, vec3 direction, uint seed) {
     rayQueryEXT ray;
-    rayQueryInitializeEXT(ray, scene, gl_RayFlagsNoneEXT, 0xff, origin, 0.05, direction, frame.reach);
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsCullBackFacingTrianglesEXT, 0xff, origin, 0.05, direction, frame.reach);
     // Leaves, fences and things that fade have holes. Off the screen about half of the rays pass, and
     // also far away, where it does not matter which.
     while (rayQueryProceedEXT(ray)) {
@@ -58,9 +58,13 @@ Found follow(vec3 origin, vec3 direction, uint seed) {
     if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return found;
     const float t = rayQueryGetIntersectionTEXT(ray, true);
     const vec3 point = origin + t * direction;
-    const int there = shownAt(point);
-    vote(rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true), there, seed);
-    if (there < 0) return found;
+    // Displaced ground is there, but the picture shows it a hand higher or lower.
+    const bool uneven = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(ray, true) != 0u;
+    if (!uneven) {
+        const int there = shownAt(point);
+        vote(rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true), there, seed);
+        if (there < 0) return found;
+    }
     vec3 corners[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(ray, true, corners);
     vec3 wall = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)) * cross(corners[1] - corners[0], corners[2] - corners[0]));
@@ -68,7 +72,12 @@ Found follow(vec3 origin, vec3 direction, uint seed) {
     found.hit = true;
     found.t = t;
     vec3 light;
-    found.known = shownLight(point, wall, light) || cachedLight(point, wall, light);
+    found.known = shownLight(point, wall, uneven ? 20.0 + 0.1 * length(point) : 2.0 + 0.015 * length(point), light) ||
+                  cachedLight(point, wall, light);
+    if (uneven && !found.known) {
+        const vec3 up = cellSize(point) * wall;
+        found.known = cachedLight(point + up, wall, light) || cachedLight(point - up, wall, light);
+    }
     if (found.known) {
         // Few rays meet a bulb or a flame. A single one must not light a spot for half a second.
         const float most = 8.0 / max(exposure[5], 1e-6);

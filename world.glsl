@@ -6,8 +6,8 @@
 const uint slotMask = 16383u, placeCount = 32768u, maxInstances = 16384u, maxProbes = 192u;
 // Flags of a place. Two counters are what rays found out, see judge(). The third is for how many
 // frames the camera drew the mesh right here.
-const uint moving = 1u, cutout = 2u, absent = 4u, rightShift = 8u, wrongShift = 16u, timesShift = 24u;
-struct Note { uvec2 matrices; uint mesh, instances, epoch, cutout; uvec2 reserved; };
+const uint moving = 1u, cutout = 2u, absent = 4u, displaced = 8u, rightShift = 8u, wrongShift = 16u, timesShift = 24u;
+struct Note { uvec2 matrices; uint mesh, instances, epoch, kind; uvec2 reserved; }; // Kind: 1 cutout, 2 displaced.
 struct Mesh {
     uvec2 structure;
     uint id, triangles;
@@ -55,7 +55,7 @@ uint judge(uint old, uint flags) {
     bool gone = (before & absent) != 0u || wrong > 40u && wrong > ((flags & cutout) != 0u ? 12u : 4u) * right;
     // Give it another chance now and then.
     if (gone && (frame.epoch + old & 1023u) == 0u) { gone = false; right = wrong = 0u; }
-    return flags & (moving | cutout) | (gone ? absent : 0u) | right << rightShift | wrong << wrongShift;
+    return flags & (moving | cutout | displaced) | (gone ? absent : 0u) | right << rightShift | wrong << wrongShift;
 }
 uint remembered(Place p) {
     const uint key = keyOf(p);
@@ -84,8 +84,11 @@ void enter(uint slot, Place p, uvec2 structure) {
     Instance i;
     for (int row = 0; row < 3; ++row) i.rows[row] = vec4(p.axes[row].xyz, p.axes[row].w - view[viewRow][row]);
     i.indexAndMask = slot | 0xff000000u;
-    // Both sides stop a ray. A solid mesh never asks the shader, a cutout always does.
-    i.offsetAndFlags = (1u | ((p.flags & cutout) != 0u ? 8u : 4u)) << 24;
+    // Both sides stop a ray. A solid mesh never asks the shader, a cutout always does. The game moves the
+    // surface of displaced ground, also below the triangles here. A ray from there must not hit them from
+    // below. The holes of such ground only blend two levels of detail.
+    const bool uneven = (p.flags & displaced) != 0u;
+    i.offsetAndFlags = (uneven ? 4u : 1u | ((p.flags & cutout) != 0u ? 8u : 4u)) << 24 | uint(uneven);
     i.structure = structure;
     instances[at] = i;
 }

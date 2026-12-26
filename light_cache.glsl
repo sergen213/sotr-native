@@ -18,9 +18,11 @@ layout(set = 1, binding = 19, std430) buffer Eyes {
 
 const uint cellMask = (1u << 20) - 1u, cellProbes = 6u;
 
+uint cellLevel(vec3 point) { return uint(clamp(ceil(log2(max(length(point), 1.0) / 500.0)), 0.0, 7.0)); }
+float cellSize(vec3 point) { return 14.0 * float(1u << cellLevel(point)); }
 // The point is relative to this frame's camera. Returns the cell's key and its first slot.
 uvec2 cellOf(vec3 point, vec3 normal) {
-    const uint level = uint(clamp(ceil(log2(max(length(point), 1.0) / 500.0)), 0.0, 7.0));
+    const uint level = cellLevel(point);
     const float size = 14.0 * float(1u << level);
     const ivec3 cube = ivec3(floor((point + view[viewRow].xyz) / size));
     const vec3 a = abs(normal);
@@ -73,14 +75,14 @@ vec3 lastPixel(vec3 point) {
     const vec2 uv = (vec2(dot(p, eye.right.xyz), dot(p, eye.up.xyz)) / z - eye.plane.zw) / eye.plane.xy;
     return vec3(uv * vec2(frame.size) * 0.5, z);
 }
-bool shownLight(vec3 point, vec3 normal, out vec3 light) {
+bool shownLight(vec3 point, vec3 normal, float slack, out vec3 light) {
     if (frame.history == 0u) return false;
     const vec3 at = lastPixel(point);
     const ivec2 q = ivec2(at.xy);
     if (at.z < 0.0 || any(lessThan(at.xy, vec2(0.0))) || any(greaterThanEqual(q, frame.halfSize))) return false;
     const uint i = uint(q.y * frame.halfSize.x + q.x);
     const float shown = uintBitsToFloat(pastGuide[i].x);
-    if (abs(shown - at.z) > 0.015 * at.z + 2.0) return false;
+    if (abs(shown - at.z) > slack) return false;
     if (dot(surfaceNormal(pastGuide[i].y), normal) < 0.1) return false;
     light = unpackLight(lit[i]);
     return true;

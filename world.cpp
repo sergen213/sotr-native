@@ -13,23 +13,25 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sotr {
 // Feral keeps the D3D slot names. b0 holds the matrices, b1 the bones of a skinned mesh.
-bool placesRigidMesh(std::span<const uint32_t> code) {
-    if (code.size() <= 5 || code[0] != SpvMagicNumber) return false;
+uint8_t rigidMeshSet(std::span<const uint32_t> code) {
+    if (code.size() <= 5 || code[0] != SpvMagicNumber) return 0;
     std::unordered_map<uint32_t, std::string_view> names;
     std::unordered_map<uint32_t, uint32_t> sets, bindings, pointees;
     std::unordered_map<uint32_t, bool> constants;
     uint32_t matrices = 0;
-    bool positions = false, placed = false;
+    uint8_t positions = 0;
+    bool placed = false;
     for (size_t at = 5; at < code.size();) {
         const auto inst = code.subspan(at);
         const auto words = inst[0] >> SpvWordCountShift, op = inst[0] & SpvOpCodeMask;
-        if (!words || words > inst.size()) return false;
+        if (!words || words > inst.size()) return 0;
         at += words;
-        if (op == SpvOpEntryPoint && inst[1] != SpvExecutionModelVertex) return false;
+        if (op == SpvOpEntryPoint && inst[1] != SpvExecutionModelVertex) return 0;
         if (op == SpvOpName) names[inst[1]] = reinterpret_cast<const char*>(&inst[2]);
         else if (op == SpvOpDecorate && inst[2] == SpvDecorationDescriptorSet) sets[inst[1]] = inst[3];
         else if (op == SpvOpDecorate && inst[2] == SpvDecorationBinding) bindings[inst[1]] = inst[3];
@@ -38,13 +40,13 @@ bool placesRigidMesh(std::span<const uint32_t> code) {
         else if (op == SpvOpVariable && (inst[3] == SpvStorageClassUniform || inst[3] == SpvStorageClassStorageBuffer)) {
             const auto name = names[pointees[inst[1]]];
             const bool first = !bindings[inst[2]];
-            if (name == "cb_vs1") return false;
+            if (name == "cb_vs1") return 0;
             if (name == "cb_vs0" && !sets[inst[2]] && first) matrices = inst[2];
-            if (name == "vertex0_vs" && sets[inst[2]] == 2 && first) positions = true;
+            if (const auto set = sets[inst[2]]; name == "vertex0_vs" && (set == 2 || set == 4) && first) positions = uint8_t(set);
         } else if (op == SpvOpAccessChain && words >= 6 && matrices && inst[3] == matrices && !constants.contains(inst[5]))
             placed = true; // Rows 0-3 are the camera. Only an instance's own matrix has a computed row.
     }
-    return positions && placed;
+    return placed ? positions : 0;
 }
 
 namespace {
@@ -54,7 +56,7 @@ constexpr VkDeviceSize scratchBytes = 48ull << 20;
 constexpr size_t spareSlots = 1024;
 struct Note {
     VkDeviceAddress matrices;
-    uint32_t mesh, instances, epoch, cutout, reserved[2];
+    uint32_t mesh, instances, epoch, kind, reserved[2]; // Kind: 1 cutout, 2 displaced.
 };
 struct MeshRow {
     VkDeviceAddress structure;
@@ -168,19 +170,14 @@ bool take(VkDeviceSize bytes, VkDeviceSize& offset) {
     }
     return false;
 }
-// A frame on the GPU may still trace it. The row goes first, the structure once that frame is done.
+// The GPU finds a structure through the row of its mesh. So beginWorld() clears the row first and only
+// then gives the structure back, once the frames that may still trace it are done.
 void forget(uint32_t slot) {
     auto& mesh = level.meshes[slot];
     if (!mesh.live) return;
     level.slots.erase(mesh.key);
     for (const auto buffer : {mesh.key.indices, mesh.key.vertices})
         if (auto it = level.users.find(buffer); it != level.users.end()) std::erase(it->second, slot);
-    if (mesh.structure) {
-        retire(level.gpu, mesh.structure);
-        level.freed.push_back({frameValue() + 1, mesh.offset, mesh.bytes});
-        level.used -= mesh.bytes;
-    }
-    mesh.structure = {};
     mesh.live = false;
     level.stale.push_back(slot);
     version.fetch_add(1, std::memory_order_release);
@@ -197,6 +194,7 @@ uint32_t find(const MeshDraw& draw, const Key& key) {
     auto id = (mesh.id | slotMask) + 1 + slot;
     if (id <= slotMask) id += maxMeshes;
     mesh = {key, draw.vertexBytes, 0, 0, {}, id, epoch.load(std::memory_order_relaxed), true};
+    lastUse[slot].store(mesh.born, std::memory_order_relaxed);
     level.slots.emplace(key, slot);
     level.users[key.indices].push_back(slot);
     if (key.vertices != key.indices) level.users[key.vertices].push_back(slot);
@@ -254,13 +252,17 @@ VkAccelerationStructureKHR createStructure(VkBuffer buffer, VkDeviceSize offset,
 // Make room by dropping what was not drawn for the longest time. The game writes ropes and cloth to
 // a new place every few frames, so what was drawn only briefly goes before the walls behind the camera.
 void evict(VkDeviceSize bytes, size_t slots) {
-    if (!level.freed.empty()) return; // The last ones have yet to come back.
+    // Some are on their way back already.
+    for (const auto& f : level.freed) bytes -= std::min(bytes, f.bytes);
+    for (const auto slot : level.stale) bytes -= std::min(bytes, level.meshes[slot].bytes);
+    slots -= std::min(slots, level.stale.size());
+    if (!bytes && !slots) return;
     const auto now = epoch.load(std::memory_order_relaxed);
     std::vector<std::tuple<bool, uint32_t, uint32_t>> old;
     for (uint32_t slot = 0; slot < maxMeshes; ++slot) {
         const auto use = lastUse[slot].load(std::memory_order_relaxed);
         const bool lasting = use - level.meshes[slot].born > 60;
-        if (level.meshes[slot].structure && now - use > (lasting ? 300u : 30u)) old.emplace_back(lasting, use, slot);
+        if (level.meshes[slot].live && now - use > (lasting ? 300u : 30u)) old.emplace_back(lasting, use, slot);
     }
     std::ranges::sort(old);
     for (const auto& [lasting, use, slot] : old) {
@@ -356,7 +358,7 @@ void noteMesh(const Device&, const MeshDraw& draw) {
     lastUse[entry.id & slotMask].store(frame, std::memory_order_relaxed);
     const auto part = frame % noteParts, at = noted[part].fetch_add(1, std::memory_order_relaxed);
     if (at >= maxNotes) return;
-    const Note note{addressOf(draw.matrices) + draw.matrixOffset, entry.id, draw.instances, frame, draw.cutout};
+    const Note note{addressOf(draw.matrices) + draw.matrixOffset, entry.id, draw.instances, frame, draw.cutout | draw.displaced * 2u};
     std::memcpy(level.notes.map + (part * maxNotes + at) * sizeof(note), &note, sizeof(note));
 }
 void forgetMeshes(VkBuffer buffer) { forgetMeshes(buffer, 0, VK_WHOLE_SIZE); }
@@ -403,9 +405,19 @@ bool beginWorld(const Device& d, VkCommandBuffer cb, WorldFrame& out) {
         const auto slot = level.stale.back();
         level.stale.pop_back();
         write(slot, {});
+        if (auto& mesh = level.meshes[slot]; mesh.structure) {
+            retire(level.gpu, std::exchange(mesh.structure, {}));
+            level.freed.push_back({frameValue() + 1, mesh.offset, mesh.bytes});
+            level.used -= mesh.bytes;
+        }
         level.spare.push_back(slot);
     }
     std::erase_if(level.waiting, [](uint32_t slot) { return !level.meshes[slot].live || level.meshes[slot].structure; });
+    // Only what this frame draws: the game can free anything else while the GPU still builds from it.
+    const auto now = epoch.load(std::memory_order_acquire), part = now % noteParts;
+    const auto drawn = size_t(std::ranges::stable_partition(level.waiting, [now](uint32_t slot) {
+        return lastUse[slot].load(std::memory_order_relaxed) == now;
+    }).begin() - level.waiting.begin());
     std::vector<Build> builds;
     std::vector<Job> jobs;
     builds.reserve(maxBuilds);
@@ -413,7 +425,7 @@ bool beginWorld(const Device& d, VkCommandBuffer cb, WorldFrame& out) {
     uint32_t triangles = 0;
     std::vector<uint32_t> later; // No gap is large enough for these. Smaller ones may fit.
     size_t next = 0;
-    for (; next < level.waiting.size() && builds.size() < maxBuilds && later.size() < 16; ++next) {
+    for (; next < drawn && builds.size() < maxBuilds && later.size() < 16; ++next) {
         const auto slot = level.waiting[next];
         auto& mesh = level.meshes[slot];
         const auto count = mesh.key.count / 3;
@@ -482,7 +494,6 @@ bool beginWorld(const Device& d, VkCommandBuffer cb, WorldFrame& out) {
     uint32_t live = 0, counted[noteParts];
     std::memcpy(counted, level.counters.map, sizeof(counted));
     for (const auto n : counted) live = std::max(live, n);
-    const auto now = epoch.load(std::memory_order_acquire), part = now % noteParts;
     out.epoch = now;
     out.built = std::min(maxInstances, (live + live / 4 + 512 + 255) & ~255u);
     level.half ^= 1;
