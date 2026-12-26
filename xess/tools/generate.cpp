@@ -713,6 +713,9 @@ int main(int argc, char** argv) {
     }
     auto dx = D3d12::create(game.gpu, argv[2], why);
     if (!dx) return std::printf("skipped: %s\n", why.c_str()), 77;
+    D3d12::Timeline shared{};
+    if (!dx->share(shared)) return std::printf("skipped: this driver cannot share semaphores\n"), 77;
+    dx->destroy(shared);
     Xell xell;
     if (!Xell::load(folder.c_str())) return 1; // It imports from the DXGI that comes with D3D12.
     if (int r = xell.create(dx->device())) return std::printf("XeLL: %s\n", Xell::reason(r)), 1;
