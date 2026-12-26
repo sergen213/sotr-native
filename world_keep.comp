@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+#include "world.glsl"
+
+// Carry over what the camera drew before and does not draw now, as long as it can still be there:
+// behind the camera, behind a wall, or left out by the game's own culling.
+layout(local_size_x = 64) in;
+
+void main() {
+    const uint old = gl_GlobalInvocationID.x;
+    if (oldKeys[old] == 0u) return;
+    Place p = oldPlaces[old];
+    // Many props that people carry move without saying so. They would leave a copy behind in each frame.
+    if ((p.flags & moving) != 0u || p.flags >> timesShift < 16u) return;
+    const Mesh mesh = meshes[p.mesh & slotMask];
+    if (mesh.id != p.mesh) return;
+    const vec4 sphere = sphereOf(mesh);
+    const uint key = keyOf(p);
+    for (uint i = 0u; i < maxProbes; ++i) {
+        const uint slot = (p.world + i) & (placeCount - 1u);
+        const uint other = keys[slot];
+        if (other == 0u) break;
+        if (other == key) return;
+        // Another level of detail of the same object replaced it.
+        if (places[slot].world != p.world || places[slot].seen != frame.epoch) continue;
+        const vec4 next = sphereOf(meshes[places[slot].mesh & slotMask]);
+        if (distance(next.xyz, sphere.xyz) < 0.35 * max(next.w, sphere.w) && next.w < 1.5 * sphere.w && sphere.w < 1.5 * next.w) return;
+    }
+    vec3 centre;
+    for (int row = 0; row < 3; ++row) centre[row] = dot(p.axes[row], vec4(sphere.xyz, 1.0)) - view[viewRow][row];
+    const float radius = sphere.w * max(length(p.axes[0].xyz), max(length(p.axes[1].xyz), length(p.axes[2].xyz)));
+    if (length(centre) - radius > 1.5 * frame.reach) return;
+    // The picture shows something behind its centre, so it is gone.
+    const float z = dot(centre, view[81].xyz);
+    if (z > 10.0 && frame.epoch - p.seen > 8u) {
+        const vec2 plane = vec2(dot(centre, view[79].xyz), dot(centre, view[80].xyz)) / z;
+        const vec2 pixel = ((plane - view[17].zw) / view[17].xy - view[42].xy) / view[42].zw;
+        if (all(greaterThanEqual(pixel, vec2(0.0))) && all(lessThan(pixel, vec2(frame.size)))) {
+            const float shown = distanceAt(ivec2(pixel));
+            if (shown == 0.0 || shown > z + 0.25 * radius) return;
+        }
+    }
+    p.flags = judge(old, p.flags) | p.flags >> timesShift << timesShift;
+    uint slot;
+    if (claim(p, slot)) enter(slot, p, mesh.structure);
+}

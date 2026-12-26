@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+#include "light_cache.glsl"
+#include "light_signal.glsl"
+
+// Average each surface over the frames in which it was visible. MIRROR: the same for reflections.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 11, std430) buffer Signals { uvec4 signals[]; };
+layout(set = 1, binding = 13, std430) readonly buffer Past { uvec4 past[]; };
+layout(set = 1, binding = 14, std430) writeonly buffer Next { uvec4 next[]; };
+layout(set = 1, binding = 20) uniform utexture2D gameMotion;
+
+void main() {
+    const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, frame.halfSize))) return;
+    const uint at = uint(q.y * frame.halfSize.x + q.x);
+    const float z = uintBitsToFloat(guide[at].x);
+    if (z <= 0.0) {
+        next[at] = uvec4(0u);
+        return;
+    }
+    const ivec2 pixel = fullPixel(q);
+    const vec3 normal = surfaceNormal(guide[at].y), position = positionAt(vec2(pixel) + 0.5, z);
+    Signal now = unpackSignal(signals[at].xyz);
+    const bool turns = (frame.features & traceTurns) != 0u;
+    float frames = 0.0, most = turns ? 24.0 : 40.0, fresh = now.sky > 0.0 ? 1.0 : 0.0;
+#if MIRROR
+    const float rough = surfaceRoughness(guide[at].y);
+    if (rough >= roughest) {
+        next[at] = uvec4(signals[at].xyz, 0u);
+        return;
+    }
+    most *= mix(0.25, 1.0, smoothstep(0.05, 0.4, rough));
+#endif
+    if (frame.history != 0u) {
+        // The game writes how far the pixel moved since the last frame, also for characters.
+        const uvec2 moved = texelFetch(gameMotion, pixel, 0).xy;
+        const vec2 motion = unpackHalf2x16(moved.x & 0xffffu | moved.y << 16);
+        vec2 last = vec2(q) - motion * vec2(frame.size) * 0.5;
+        const float expected = lastPixel(position).z;
+#if MIRROR
+        // What a smooth surface shows moves as if it were that far behind the surface.
+        const vec3 image = position + normalize(position) * 100.0 * now.reach, still = lastPixel(image);
+        if (still.z > 0.0) last = mix(vec2(q) + still.xy - (vec2(pixel) + 0.5) * 0.5, last, smoothstep(0.1, 0.4, rough));
+#endif
+        const ivec2 base = ivec2(floor(last));
+        const vec2 f = last - vec2(base);
+        Signal old = Signal(vec3(0.0), 0.0, 0.0, 0.0);
+        float weight = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 tap = base + ivec2(i & 1, i >> 1);
+            if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, frame.halfSize))) continue;
+            const uint there = uint(tap.y * frame.halfSize.x + tap.x);
+            const float shown = uintBitsToFloat(pastGuide[there].x);
+            if (shown <= 0.0 || abs(shown - expected) > 0.03 * expected + 3.0) continue;
+            if (dot(surfaceNormal(pastGuide[there].y), normal) < 0.6) continue;
+#if MIRROR
+            if (abs(surfaceRoughness(pastGuide[there].y) - rough) > 0.15) continue;
+#endif
+            const float w = ((i & 1) != 0 ? f.x : 1.0 - f.x) * (i > 1 ? f.y : 1.0 - f.y) + 1e-4;
+            old = sum(old, scaled(unpackSignal(past[there].xyz), w));
+            frames += w * uintBitsToFloat(past[there].w);
+            weight += w;
+        }
+        if (weight > 0.01) {
+            frames /= weight;
+            old = scaled(old, 1.0 / weight);
+            const float share = fresh / (min(frames, most) + 1.0);
+            now = sum(scaled(old, 1.0 - share), scaled(now, share));
+        } else frames = 0.0;
+    }
+    const uvec4 result = uvec4(packSignal(now), floatBitsToUint(min(frames + fresh, most)));
+    next[at] = result;
+    signals[at] = result;
+}

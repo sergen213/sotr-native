@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+#include "light_cache.glsl"
+#include "light_signal.glsl"
+
+// Bring the half images to full size along the surfaces of the full one.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 11, std430) readonly buffer Signals { uvec4 signals[]; };
+layout(set = 1, binding = 12, std430) readonly buffer Mirrored { uvec4 mirrored[]; };
+layout(set = 1, binding = 22, rgba16f) writeonly uniform image2D bounceOut;
+layout(set = 1, binding = 26, rgba16f) writeonly uniform image2D mirrorOut;
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, frame.size))) return;
+    // Nothing traced: all light of the probes, with the game's own occlusion.
+    vec4 bounce = vec4(0.0, 0.0, 0.0, -1.0), mirror = vec4(0.0, 0.0, 0.0, 1.0);
+    const float z = distanceAt(pixel);
+    if (z > 0.0) {
+        const vec3 normal = normalAt(pixel), position = positionAt(vec2(pixel) + 0.5, z);
+        const float rough = roughnessAt(pixel);
+        const vec2 at = (vec2(pixel) - 0.5) * 0.5;
+        const ivec2 base = ivec2(floor(at));
+        const vec2 f = at - vec2(base);
+        Signal matt = Signal(vec3(0.0), 0.0, 0.0, 0.0), glossy = matt;
+        float mattWeight = 0.0, glossyWeight = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 tap = clamp(base + ivec2(i & 1, i >> 1), ivec2(0), frame.halfSize - 1);
+            const uint there = uint(tap.y * frame.halfSize.x + tap.x);
+            const float far = uintBitsToFloat(guide[there].x);
+            if (far <= 0.0) continue;
+            const float off = abs(dot(positionAt(vec2(fullPixel(tap)) + 0.5, far) - position, normal)) / (0.004 * z + 1.0);
+            const float bend = max(dot(surfaceNormal(guide[there].y), normal), 0.0), same = exp(-off);
+            const float share = ((i & 1) != 0 ? f.x : 1.0 - f.x) * (i > 1 ? f.y : 1.0 - f.y) + 0.02;
+            const Signal s = unpackSignal(signals[there].xyz);
+            if (s.sky > 0.0) {
+                const float w = share * (same * bend * bend * bend * bend + 1e-4);
+                matt = sum(matt, scaled(s, w));
+                mattWeight += w;
+            }
+            if ((frame.features & traceMirror) != 0u && rough < roughest) {
+                const float w = share * (same * pow(bend, 32.0) * max(1.0 - 8.0 * abs(surfaceRoughness(guide[there].y) - rough), 0.0) + 1e-4);
+                glossy = sum(glossy, scaled(unpackSignal(mirrored[there].xyz), w));
+                glossyWeight += w;
+            }
+        }
+        if (mattWeight > 0.0 && (frame.features & traceMatt) != 0u) bounce = gain * vec4(matt.bounce / mattWeight, clamp(matt.open / max(matt.sky, 1e-6), 0.0, 1.0));
+        if (glossyWeight > 0.0) mirror = vec4(glossy.bounce, glossy.open) / glossyWeight;
+    }
+    imageStore(bounceOut, pixel, bounce);
+    imageStore(mirrorOut, pixel, mirror);
+}

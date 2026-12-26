@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+#include "light_cache.glsl"
+#include "light_signal.glsl"
+
+// One step of a wide blur that stays on its surface. Each step doubles the distance of the taps.
+// MIRROR: the same for reflections, which only blur as far as the surface is rough.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 11, std430) readonly buffer Signals { uvec4 signals[]; };
+layout(set = 1, binding = 12, std430) writeonly buffer Blurred { uvec4 blurred[]; };
+layout(set = 1, binding = 14, std430) writeonly buffer Next { uvec4 next[]; };
+layout(set = 1, binding = 21, std430) readonly buffer Step { int spread; };
+
+void main() {
+    const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, frame.halfSize))) return;
+    const uint at = uint(q.y * frame.halfSize.x + q.x);
+    const float z = uintBitsToFloat(guide[at].x);
+    if (z <= 0.0) {
+        blurred[at] = uvec4(0u);
+        return;
+    }
+    const vec3 normal = surfaceNormal(guide[at].y);
+    const vec3 position = positionAt(vec2(fullPixel(q)) + 0.5, z);
+    const Signal centre = unpackSignal(signals[at].xyz);
+    const float frames = uintBitsToFloat(signals[at].w), texel = 2.0 * z * abs(view[17].x) * view[42].z;
+#if MIRROR
+    const float rough = surfaceRoughness(guide[at].y);
+    if (rough >= roughest) {
+        blurred[at] = signals[at];
+        return;
+    }
+    // The width of what the surface mixes together, seen from where the light comes from.
+    const float allowed = max(100.0 * centre.reach * rough * rough * mix(1.5, 0.5, min(frames / 16.0, 1.0)), 0.5 * texel);
+    const float bendPower = mix(64.0, 8.0, rough / roughest);
+#else
+    // Light that comes from close by changes quickly along the surface. Keep its taps close as well.
+    const float allowed = max(100.0 * centre.reach * mix(1.5, 0.35, min(frames / 24.0, 1.0)), 2.0 * texel);
+    const float bendPower = 4.0;
+#endif
+    float weight = 4.0 * max(min(frames, 8.0) / 8.0, 1e-3);
+    Signal total = scaled(centre, weight);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        if (x == 0 && y == 0) continue;
+        const ivec2 tap = q + ivec2(x, y) * spread;
+        if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, frame.halfSize))) continue;
+        const uint there = uint(tap.y * frame.halfSize.x + tap.x);
+        const float far = uintBitsToFloat(guide[there].x);
+        if (far <= 0.0) continue;
+        const vec3 away = positionAt(vec2(fullPixel(tap)) + 0.5, far) - position;
+        const float off = abs(dot(away, normal)) / (0.004 * z + 1.0);
+        const float range = length(away) / allowed;
+        float w = (x == 0 || y == 0 ? 2.0 : 1.0) * exp(-off - range * range) *
+                  pow(max(dot(surfaceNormal(guide[there].y), normal), 0.0), bendPower);
+#if MIRROR
+        w *= max(1.0 - 8.0 * abs(surfaceRoughness(guide[there].y) - rough), 0.0);
+#endif
+        w *= min(uintBitsToFloat(signals[there].w), 8.0) / 8.0;
+        total = sum(total, scaled(unpackSignal(signals[there].xyz), w));
+        weight += w;
+    }
+    const uvec4 result = uvec4(packSignal(scaled(total, 1.0 / weight)), signals[at].w);
+    blurred[at] = result;
+    // What just came into view starts from the average of its neighbours, not from single rays.
+    if (spread == 1 && frames < 12.0) next[at] = result;
+}

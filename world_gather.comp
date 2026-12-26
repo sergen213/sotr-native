@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+#include "world.glsl"
+
+// Enter every instance that the camera drew this frame.
+layout(local_size_x = 32) in;
+// Four rows per matrix. The matrix of the last frame follows each one.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Matrices { vec4 rows[]; };
+
+void main() {
+    const Note note = notes[gl_GlobalInvocationID.x];
+    if (note.epoch != frame.epoch) return;
+    const Mesh mesh = meshes[note.mesh & slotMask];
+    if (mesh.id != note.mesh) return;
+    Matrices matrices = Matrices(note.matrices);
+    const uint count = min(note.instances, 255u);
+    for (uint i = 0u; i < count; ++i) {
+        const uint at = 8u + 8u * i;
+        const mat4x3 now = mat4x3(matrices.rows[at].xyz, matrices.rows[at + 1u].xyz, matrices.rows[at + 2u].xyz, matrices.rows[at + 3u].xyz);
+        const mat4x3 before = mat4x3(matrices.rows[at + 4u].xyz, matrices.rows[at + 5u].xyz, matrices.rows[at + 6u].xyz, matrices.rows[at + 7u].xyz);
+        Place p;
+        const mat3x4 rows = transpose(now);
+        p.axes[0] = rows[0];
+        p.axes[1] = rows[1];
+        p.axes[2] = rows[2];
+        uint hash = 0u;
+        for (int row = 0; row < 3; ++row) for (int k = 0; k < 4; ++k) hash = scramble(hash ^ floatBitsToUint(p.axes[row][k])) + 0x9e3779b9u;
+        p.mesh = note.mesh;
+        p.world = hash;
+        p.seen = frame.epoch;
+        p.flags = (now != before ? moving : 0u) | (note.cutout != 0u ? cutout : 0u);
+        p.flags = remembered(p);
+        uint slot;
+        if (claim(p, slot)) enter(slot, p, mesh.structure);
+    }
+}

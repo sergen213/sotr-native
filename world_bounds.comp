@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "light.glsl"
+#include "world.glsl"
+
+// The box around a mesh that was just built. One group reads up to 4096 of its indices.
+layout(local_size_x = 64) in;
+struct Job { uvec2 indices, vertices; uint count, stride, slot, wide; };
+layout(set = 1, binding = 10, std430) readonly buffer Jobs { Job jobs[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Floats { float f[]; };
+
+void main() {
+    const Job job = jobs[gl_WorkGroupID.x];
+    Floats vertices = Floats(job.vertices);
+    // A 16-bit index buffer may start in the middle of a word.
+    const uint half_ = job.wide == 0u ? (job.indices.x & 2u) >> 1 : 0u;
+    Words indices = Words(uvec2(job.indices.x & ~3u, job.indices.y));
+    for (uint i = gl_LocalInvocationID.x; i < job.count; i += 64u) {
+        const uint at = i + half_;
+        const uint index = job.wide != 0u ? indices.w[i] : indices.w[at >> 1] >> (16u * (at & 1u)) & 0xffffu;
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            const int x = ordered(vertices.f[index * job.stride + axis]);
+            atomicMin(meshes[job.slot].low[axis], x);
+            atomicMax(meshes[job.slot].high[axis], x);
+        }
+    }
+}

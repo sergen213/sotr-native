@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+#include "light.glsl"
+#include "light_cache.glsl"
+#include "light_signal.glsl"
+#include "light_rays.glsl"
+
+// One reflected ray per pixel of the half image, on surfaces that are smooth enough to show it.
+// "Open" is the share of the game's own reflection, from its probes, that stays.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 11, std430) writeonly buffer Signals { uvec4 signals[]; };
+
+// A microfacet that is visible from the view direction, after Dupuy and Benyoub (2023).
+vec3 facet(vec3 toEye, float width, vec2 u) {
+    const vec3 eye = normalize(vec3(toEye.xy * width, toEye.z));
+    const float around = 2.0 * pi * u.x, height = (1.0 - u.y) * (1.0 + eye.z) - eye.z;
+    const vec3 h = vec3(sqrt(clamp(1.0 - height * height, 0.0, 1.0)) * vec2(cos(around), sin(around)), height) + eye;
+    return normalize(vec3(h.xy * width, h.z));
+}
+
+void main() {
+    ivec2 waits;
+    const ivec2 q = tracedPixel(ivec2(gl_GlobalInvocationID.xy), waits);
+    if (q.y >= frame.halfSize.y) return;
+    if (waits.x >= 0 && waits.x < frame.halfSize.x)
+        signals[q.y * frame.halfSize.x + waits.x] = uvec4(packSignal(Signal(vec3(0.0), 1.0, 0.0, 0.01 * frame.reach)), 0u);
+    if (q.x >= frame.halfSize.x) return;
+    const uint at = uint(q.y * frame.halfSize.x + q.x);
+    const float z = uintBitsToFloat(guide[at].x), rough = surfaceRoughness(guide[at].y);
+    Signal s = Signal(vec3(0.0), 1.0, 1.0, 0.01 * frame.reach);
+    if (z <= 0.0 || rough >= roughest) {
+        signals[at] = uvec4(packSignal(s), 0u);
+        return;
+    }
+    const ivec2 pixel = fullPixel(q);
+    const vec3 normal = normalAt(pixel), position = positionAt(vec2(pixel) + 0.5, z), plane = facing(pixel, position, z, normal);
+    // Any two axes across the normal.
+    const float side = normal.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (side + normal.z), b = normal.x * normal.y * a;
+    const mat3 axes = mat3(vec3(1.0 + side * normal.x * normal.x * a, side * b, -side * normal.x), vec3(b, side + normal.y * normal.y * a, -normal.y), normal);
+    const vec3 toEye = -normalize(position);
+    vec3 local = toEye * axes;
+    local.z = max(local.z, 0.02);
+    const vec3 h = axes * facet(normalize(local), max(rough * rough, 1e-3), sampleAt(q, 1u) * vec2(1.0, 0.9));
+    const vec3 direction = lifted(reflect(-toEye, h), plane);
+    const Found found = follow(liftedOrigin(position, plane, z), direction, scramble(at ^ frame.serial * 0x85ebca6bu));
+    s.reach = 0.01 * found.t;
+    if (found.hit) {
+        const float shown = (1.0 - smoothstep(0.7 * roughest, roughest, rough)) * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, found.t));
+        s.bounce = found.light * shown;
+        s.open = 1.0 - shown * (found.known ? 1.0 : 1.0 - mix(0.3, 0.8, smoothstep(30.0, 400.0, found.t)));
+    }
+    signals[at] = uvec4(packSignal(s), 0u);
+}

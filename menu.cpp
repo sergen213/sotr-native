@@ -26,7 +26,7 @@ constexpr unsigned presetId = 0x44, shadowQualityId = 0x47, aoId = 0x49;
 constexpr unsigned btao = 1, cortaoIndex = 2;
 // Each tab has its own cell map. Borrow IDs that only the other tab uses,
 // never overwriting a stock row: Graphics IDs on Display and the reverse.
-constexpr unsigned rowIds[] = {0x44, 0x45, 0x46, 0x47, 0x80, 0x7d, 0x7e};
+constexpr unsigned rowIds[] = {0x44, 0x45, 0x46, 0x47, 0x80, 0x36, 0x37, 0x7d, 0x7e};
 constexpr unsigned rowCount = sizeof(rowIds) / sizeof(*rowIds);
 constexpr unsigned displayCount = 4, shadowRow = displayCount;
 constexpr unsigned rowIndex(unsigned id) {
@@ -114,7 +114,7 @@ static_assert(sizeof(ChoiceList) == 16 && offsetof(ChoiceList, items) == 8);
 using SetChoices = void (*)(void*, const LiteralList*, bool, unsigned);
 constexpr Literal upscalerNames[] = {"Off", "FSR 3.1.4", "FSR 4.1.2 INT8", "FSR 4.1.2 Lite"};
 constexpr Literal qualityNames[] = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Custom"};
-constexpr Literal shadowNames[] = {"Off", "Medium", "High", "Ultra"};
+constexpr Literal gradeNames[] = {"Off", "Medium", "High", "Ultra"};
 // ResolutionModifier is an area fraction in thousandths, not a linear percentage.
 constexpr unsigned modifiers[] = {1000, 600, 450, 346, 250};
 constexpr unsigned presetCount = sizeof(modifiers) / sizeof(*modifiers);
@@ -137,6 +137,8 @@ struct MenuData {
         {Generation, "FRAME GENERATION", "Generates an intermediate frame between rendered frames. Requires TAA and AMD FSR. Enabling this also turns on AMD FSR."},
         {AntiLag, "AMD ANTI-LAG 2", "Reduces input latency by pacing the CPU before the game reads input. Works with Frame Generation."},
         {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
+        {IndirectLight, "RAY-TRACED GLOBAL ILLUMINATION", "Light bounces off nearby surfaces and takes on their color, and corners get darker. Higher quality traces more rays at a cost to frame rate."},
+        {Reflections, "RAY-TRACED REFLECTIONS", "Smooth and wet surfaces also reflect what is not on the screen. Lowers the frame rate a little."},
         {AdaptiveRays, "ADAPTIVE RAY TRACING", "Skips shadow rays and smoothing that rarely change the picture, for a higher frame rate. Requires Ray-Traced Shadows."},
         {Diagnostics, "PERFORMANCE DIAGNOSTICS", "Writes GPU and CPU timings to ~/.local/state/sotr-native while you play. Slightly lowers the frame rate."}
     };
@@ -215,6 +217,10 @@ void syncModifier(void* container) {
 bool available(Feature f) {
     return supported(f) && (f != Generation || supported(Upscaling));
 }
+
+// The two rows with Off, Medium, High and Ultra, and all others with Off and On.
+bool graded(Feature f) { return f == SunShadows || f == IndirectLight; }
+unsigned level(Feature f) { return f == SunShadows ? shadowQuality() : f == IndirectLight ? lightQuality() : selected(f); }
 
 void syncDisplay(void* container) {
     for (unsigned i = 0; i < displayCount; ++i) {
@@ -314,7 +320,7 @@ void syncGraphics(void* container) {
         setDisabled(cell, selected(SunShadows));
     for (unsigned i = shadowRow; i < rowCount; ++i) {
         const auto f = menu->options[i].feature;
-        setValue(container, rowIds[i], f == SunShadows ? shadowQuality() : selected(f));
+        setValue(container, rowIds[i], level(f));
         if (f != AdaptiveRays) continue;
         if (void* cell = findCell(container, rowIds[i])) setDisabled(cell, !selected(SunShadows));
     }
@@ -441,12 +447,12 @@ void init(void* container, const Panel* panel) {
             field<SetText>(field<void*>(label, 0), 0x80)(label, option.title, 0, 0, 1);
         }
         const bool usable = available(option.feature);
-        if (i == qualityRow || option.feature == SunShadows) {
+        if (i == qualityRow || graded(option.feature)) {
             const LiteralList names = i == qualityRow
                 ? LiteralList{presetCount + unsigned(menu->custom != 0), 0, qualityNames}
-                : LiteralList{4, 0, shadowNames};
+                : LiteralList{4, 0, gradeNames};
             field<SetChoices>(field<void*>(cell, 0), 0x200)(cell, &names, !usable,
-                                                           i == qualityRow ? qualityIndex(menu->scale.quality) : shadowQuality());
+                                                           i == qualityRow ? qualityIndex(menu->scale.quality) : level(option.feature));
         }
         setHint(cell, usable ? option.hint : menu->unavailable);
         setDisabled(cell, !usable);

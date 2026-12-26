@@ -19,9 +19,18 @@ struct Block {
 bool createBlock(const Device&, VkDeviceSize, VkBufferUsageFlags, VkMemoryPropertyFlags wanted, Block&);
 void destroyBlock(VkDevice, Block&); // The GPU no longer uses it.
 
+// One image that shaders write and read, with its view.
+struct Picture {
+    Image image;
+    VkDeviceMemory memory{};
+};
+bool createPicture(const Device&, VkExtent2D, VkFormat, Picture&);
+void destroyPicture(VkDevice, Picture&); // The GPU no longer uses it.
+
 // The one place for everything a recorded frame may still use. A background
 // thread destroys it once the GPU has finished that frame.
 void retire(const Device&, Block&);
+void retire(const Device&, Picture&);
 void retire(const Device&, VkAccelerationStructureKHR);
 void collectRetired(); // Once per frame.
 void finishMemory(); // The device is idle: destroy what is left and stop the thread.

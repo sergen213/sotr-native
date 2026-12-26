@@ -57,16 +57,51 @@ void destroyBlock(VkDevice device, Block& block) {
     block = {};
 }
 
+bool createPicture(const Device& d, VkExtent2D size, VkFormat format, Picture& out) {
+    out = {};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {size.width, size.height, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    auto& image = out.image;
+    image.size = size;
+    image.format = format;
+    if (vkCreateImage(d.device, &info, nullptr, &image.image) != VK_SUCCESS) return false;
+    VkMemoryRequirements needs;
+    vkGetImageMemoryRequirements(d.device, image.image, &needs);
+    out.memory = allocateMemory(d, needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = image.image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (out.memory && vkBindImageMemory(d.device, image.image, out.memory, 0) == VK_SUCCESS &&
+        vkCreateImageView(d.device, &view, nullptr, &image.view) == VK_SUCCESS) return true;
+    destroyPicture(d.device, out);
+    return false;
+}
+void destroyPicture(VkDevice device, Picture& picture) {
+    vkDestroyImageView(device, picture.image.view, nullptr);
+    vkDestroyImage(device, picture.image.image, nullptr);
+    vkFreeMemory(device, picture.memory, nullptr);
+    picture = {};
+}
+
 namespace {
 struct Retired {
     uint64_t frame;
     VkDevice device;
     VkAccelerationStructureKHR structure;
     Block block;
+    Picture picture;
 };
 void destroy(Retired& r) {
     if (r.structure) vkDestroyAccelerationStructureKHR(r.device, r.structure, nullptr);
     if (r.block.buffer) destroyBlock(r.device, r.block);
+    if (r.picture.image.image) destroyPicture(r.device, r.picture);
 }
 // Bytes the driver would still give this process. Negative when it uses too much already.
 bool freeMemory(const Device& d, int64_t& bytes) {
@@ -132,16 +167,19 @@ struct MemoryWorker {
 };
 static MemoryWorker worker;
 
-static void retire(const Device& d, VkAccelerationStructureKHR structure, const Block& block) {
+static void retire(const Device& d, VkAccelerationStructureKHR structure, const Block& block, const Picture& picture) {
     std::lock_guard lock(worker.mutex);
     worker.start(d);
-    worker.retired.push_back({frameValue(), d.device, structure, block});
+    worker.retired.push_back({frameValue(), d.device, structure, block, picture});
 }
 void retire(const Device& d, Block& block) {
-    if (block.buffer) retire(d, VK_NULL_HANDLE, std::exchange(block, {}));
+    if (block.buffer) retire(d, VK_NULL_HANDLE, std::exchange(block, {}), {});
+}
+void retire(const Device& d, Picture& picture) {
+    if (picture.image.image) retire(d, VK_NULL_HANDLE, {}, std::exchange(picture, {}));
 }
 void retire(const Device& d, VkAccelerationStructureKHR structure) {
-    if (structure) retire(d, structure, {});
+    if (structure) retire(d, structure, {}, {});
 }
 void collectRetired() {
     std::lock_guard lock(worker.mutex);

@@ -26,8 +26,8 @@ struct {
 std::mutex mutex;
 std::unordered_map<VkDeviceMemory, VkDeviceSize> sizes;
 std::atomic<VkDeviceSize> held{};
-// What the companion really held in a level, without and with ray-traced shadows. Zero until known.
-VkDeviceSize known[2]{}, last{};
+// What the companion really held in a level, without and with ray-traced shadows and light. Zero until known.
+VkDeviceSize known[2][2]{}, last{};
 unsigned unchanged{};
 
 VkDeviceSize localHeap(const VkPhysicalDeviceMemoryProperties& memory) {
@@ -41,6 +41,10 @@ constexpr VkDeviceSize expected(VkDeviceSize heap, uint64_t outputPixels, bool s
     if (!shadows) return images;
     // The most that the ray tracing scene and its lists take on this card.
     return images + heap / 104 + (heap <= 16384 * MiB ? heap / 12 : std::min(3072 * MiB, heap / 8));
+}
+// The same for traced light: its own copy of the level, and 53 bytes per rendered pixel.
+constexpr VkDeviceSize expectedLight(VkDeviceSize heap, uint64_t outputPixels) {
+    return 64 * MiB + std::clamp(heap / 32, 128 * MiB, 512 * MiB) + outputPixels * 53;
 }
 // Never hide more than a third: a tiny card must still load the level.
 constexpr VkDeviceSize hidden(VkDeviceSize budget, VkDeviceSize want, VkDeviceSize have) {
@@ -97,10 +101,11 @@ void memoryProperties2(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperti
     // System memory is all an integrated GPU has, so nothing can be parked there.
     if (!extra || !next.discrete || physical != next.device->physical) return;
     const auto have = held.load();
+    const bool shadows = selected(SunShadows), light = selected(IndirectLight) || selected(Reflections);
     VkDeviceSize want;
     {
         std::lock_guard lock(mutex);
-        auto& level = known[selected(SunShadows)];
+        auto& level = known[shadows][light];
         unchanged = have == last && have && inGameplay() ? unchanged + 1 : 0;
         last = have;
         if (unchanged >= settledQueries && level != have) {
@@ -111,8 +116,8 @@ void memoryProperties2(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperti
     }
     if (!want) {
         const auto size = next.device->outputExtent;
-        want = expected(localHeap(next.types), size.width ? uint64_t(size.width) * size.height : 3840 * 2160,
-                        selected(SunShadows), selected(Generation));
+        const auto heap = localHeap(next.types), pixels = size.width ? uint64_t(size.width) * size.height : 3840 * 2160;
+        want = expected(heap, pixels, shadows, selected(Generation)) + (light ? expectedLight(heap, pixels) : 0);
     }
     auto& budget = *reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(extra);
     for (uint32_t i = 0; i < memory->memoryProperties.memoryHeapCount; ++i)
