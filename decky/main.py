@@ -33,7 +33,7 @@ class Plugin:
         except OSError as exc:
             return f"Could not start the bundled installer: {exc.strerror}."
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
         except asyncio.TimeoutError:
             # Extraction can leave an installer child running in the same session.
             try:
