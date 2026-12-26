@@ -7,6 +7,21 @@
 #include <span>
 
 namespace sotr {
+// Images for a swapchain that shows `generated` ones in front of each rendered one: as many more as the game asks
+// for, and one that it can always hold beside them. `most`: of the surface, or zero.
+constexpr uint32_t swapchainImages(uint32_t game, uint32_t least, uint32_t most, uint32_t generated) {
+    const auto wanted = std::max(game + generated, least + generated + 1);
+    return most ? std::min(wanted, most) : wanted;
+}
+// Which generated image goes to flip number `flip` of `flips` even ones in front of the rendered image: the one whose
+// moment is closest. `times` are the moments between two rendered images, 0 to 1 and rising. All count from zero.
+constexpr uint32_t imageForFlip(uint32_t flip, uint32_t flips, std::span<const float> times) {
+    const float at = float(flip + 1) / float(flips + 1);
+    uint32_t best = 0;
+    while (best + 1 < times.size() && times[best + 1] - at < at - times[best]) ++best;
+    return best;
+}
+
 // Which upscaled frame a present shows. The game records a frame while the one before it is still on
 // its way to the screen, and records, submits and presents on different threads. Numbers start at 1.
 class FrameQueue {

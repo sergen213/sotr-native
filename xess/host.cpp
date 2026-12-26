@@ -439,7 +439,7 @@ uint32_t& lastError() {
     return self->lastError;
 }
 
-Module* load(const char* path) {
+Module* load(const char* path, uint32_t copy) {
     std::lock_guard lock(loading);
     auto refuse = [&](const char* reason, uint32_t error) {
         std::fprintf(stderr, "[SOTR] XeSS: %s %s\n", path, reason);
@@ -458,10 +458,11 @@ Module* load(const char* path) {
     char resolved[PATH_MAX];
     if (!realpath(path, resolved)) return refuse("does not exist", 126); // ERROR_MOD_NOT_FOUND
     for (auto module : modules())
-        if (module->path == resolved) return module->state == Module::failed ? nullptr : module;
+        if (module->path == resolved && module->copy == copy) return module->state == Module::failed ? nullptr : module;
     if (moduleCount == maxModules) return refuse("is one DLL too many", 1114);
     auto module = new Module;
     module->path = resolved;
+    module->copy = copy;
     module->name = module->path.substr(module->path.rfind('/') + 1);
     std::ranges::transform(module->name, module->name.begin(), [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; });
     if (auto reason = map(*module)) {

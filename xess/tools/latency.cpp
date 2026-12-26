@@ -529,6 +529,9 @@ int main(int argc, char** argv) {
     std::string why;
     auto d3d = D3d12::create(game.gpu, VKD3D_CORE, why); // Before the DLL, which imports from it.
     if (!d3d) return std::fprintf(stderr, "%s\n", why.c_str()), 1;
+    D3d12::Timeline shared{};
+    if (!d3d->share(shared)) return std::printf("skipped: this driver cannot share semaphores\n"), 77;
+    d3d->destroy(shared);
     if (!Xell::load(XESS_DLLS)) return 1;
     Xell xell;
     if (const int result = xell.create(d3d->device()); result < 0) return std::fprintf(stderr, "XeLL: %s\n", Xell::reason(result)), 1;

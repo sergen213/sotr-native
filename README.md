@@ -101,7 +101,7 @@ FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) nativ
 
 XeSS runs from the DLLs in [Intel’s XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2). The companion loads them itself, without Wine or Proton. They are not in this repository and stay as Intel made them. XeSS Frame Generation also needs D3D12, which `xess/build-vkd3d.sh` builds from vkd3d-proton as a Linux library.
 
-For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk`, `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll`, `-DVKD3D_PROTON=/path/to/vkd3d-proton` and `-DXESS_SDK=/path/to/XeSS_SDK_3.0.2` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
+For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk`, `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll`, `-DVKD3D_PROTON=/path/to/vkd3d-proton` and `-DXESS_SDK=/path/to/XeSS_SDK_3.0.2` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. The frame interpolation shaders are changed by `fsr3.patch` and always compiled. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
 ### Build the installer instead
 
@@ -148,7 +148,7 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | In-game menu | What to expect |
 | --- | --- |
 | **Display**, below AMD FidelityFX CAS | Select **TAA**, then choose **Off**, **FSR 3.1.4**, **FSR 4.1.2 INT8** or **FSR 4.1.2 Lite**. Lite is AMD’s smaller network: faster than INT8, with slightly less detail. All upscalers use **FSR Quality** instead of the resolution modifier. **Native AA** renders at full resolution. |
-| **Display → Frame Generation** | Enabling it turns on FSR. Turning off FSR turns off frame generation. Menus and loading screens don’t use generated frames. |
+| **Display → Frame Generation** | FSR 2x or 3x and XeSS 2x or 4x show one, two or three generated images between two rendered ones, with any upscaler. Enabling it turns on an upscaler, and turning that off turns off frame generation. The more generated images, the fewer rendered ones fit below the display’s refresh rate: 3x and 4x are for fast displays. XeSS 4x needs about 1.2 GB more video memory at 4K than 2x. Menus and loading screens don’t use generated frames. |
 | **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
 | **Graphics → Ray-Traced Global Illumination** | Off by default. Light bounces off sunlit ground, walls and lamps and takes on their color, and corners and covered places get darker. It learns a place as you look around, so close-ups in cutscenes change the least. **High** looks further than **Medium**, and **Ultra** traces twice as many rays. [What it costs](docs/performance.md#global-illumination-and-reflections). |

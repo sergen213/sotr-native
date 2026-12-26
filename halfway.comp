@@ -1,0 +1,58 @@
+#version 450
+// Depth and motion of a picture halfway between two rendered ones, from those of the later one: every pixel goes half
+// of its way back, the nearest wins, and what it uncovers belongs to the farthest thing around the hole.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D depthIn; // 0 is near.
+layout(binding = 1) uniform sampler2D motionIn;
+layout(binding = 2, r32ui) uniform uimage2D nearest; // ~0: none.
+layout(binding = 3, r32ui) uniform uimage2D origin;  // Of what is nearest: the pixel that it comes from.
+layout(binding = 4, r32f) writeonly uniform image2D depthOut;
+layout(binding = 5) writeonly uniform image2D motionOut;
+layout(push_constant) uniform Push {
+    vec2 back; // Half of the motion, to pixels of these images.
+    uint turn; // One dispatch for each of 0 to 3.
+};
+const uint hole = ~0u;
+
+void main() {
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = textureSize(depthIn, 0);
+    if (any(greaterThanEqual(at, size))) return;
+    const uint depth = floatBitsToUint(texelFetch(depthIn, at, 0).r);
+    if (turn == 0) {
+        imageStore(nearest, at, uvec4(hole));
+        return;
+    }
+    if (turn < 3) {
+        const ivec2 to = ivec2(floor(vec2(at) + 0.5 + texelFetch(motionIn, at, 0).rg * back));
+        if (any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, size))) return;
+        if (turn == 1) imageAtomicMin(nearest, to, depth);
+        else if (imageLoad(nearest, to).r == depth) imageStore(origin, to, uvec4(at.y << 16 | at.x));
+        return;
+    }
+    uint found = imageLoad(nearest, at).r;
+    ivec2 from = at;
+    if (found == hole) {
+        ivec2 best = ivec2(-1);
+        float farthest = -1;
+        for (int i = 0; i < 9; ++i) {
+            const ivec2 way = ivec2(i % 3, i / 3) - 1;
+            if (way == ivec2(0)) continue;
+            for (int far = 1; far <= 64; ++far) {
+                const ivec2 there = at + way * far;
+                if (any(lessThan(there, ivec2(0))) || any(greaterThanEqual(there, size))) break;
+                const uint its = imageLoad(nearest, there).r;
+                if (its == hole) continue;
+                if (uintBitsToFloat(its) > farthest) farthest = uintBitsToFloat(its), best = there;
+                break;
+            }
+        }
+        found = best.x < 0 ? depth : floatBitsToUint(farthest);
+        from = best;
+    }
+    if (from.x >= 0) {
+        const uint its = imageLoad(origin, from).r;
+        from = ivec2(its & 0xffffu, its >> 16);
+    } else from = at;
+    imageStore(depthOut, at, vec4(uintBitsToFloat(found)));
+    imageStore(motionOut, at, vec4(texelFetch(motionIn, from, 0).rg, 0, 0));
+}

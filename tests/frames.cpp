@@ -10,7 +10,21 @@ bool expect(bool ok, const char* what) {
 }
 } // namespace
 
+// How many images a swapchain needs, and which generated one goes to which flip.
+bool choices() {
+    using sotr::imageForFlip;
+    const float one[]{0.5f}, two[]{1 / 3.f, 2 / 3.f}, three[]{0.25f, 0.5f, 0.75f};
+    for (uint32_t i = 0; i < 3; ++i)
+        if (!expect(imageForFlip(i, 3, three) == i && imageForFlip(std::min(i, 1u), 2, two) == std::min(i, 1u), "all images, but not in order")) return false;
+    return expect(imageForFlip(0, 1, one) == 0 && imageForFlip(0, 1, three) == 1, "a single flip is halfway") &&
+           expect(imageForFlip(0, 2, three) == 0 && imageForFlip(1, 2, three) == 2, "two flips take the outer two of three images") &&
+           expect(sotr::swapchainImages(2, 3, 0, 1) == 5 && sotr::swapchainImages(5, 3, 0, 1) == 6 && sotr::swapchainImages(2, 3, 4, 1) == 4,
+                  "the swapchain for one generated image has changed") &&
+           expect(sotr::swapchainImages(3, 2, 0, 3) == 6 && sotr::swapchainImages(2, 4, 8, 3) == 8, "too few images for three generated ones");
+}
+
 int main() {
+    if (!choices()) return 1;
     sotr::FrameQueue queue;
     using List = std::vector<VkCommandBuffer>;
     // The usual order: record, submit, close, present.

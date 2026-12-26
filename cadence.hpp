@@ -9,48 +9,70 @@
 #include <vector>
 
 namespace sotr {
-// The next scene shares the queue with the two flips of a pair, and no flip can interrupt a command
-// buffer. So the scene is cut in front of both, by measured GPU time: with few draws one buffer
-// can take half of the frame, and equal numbers of buffers leave the GPU idle for the other half.
+// The next scene shares the queue with the flips of the generated images and of the rendered one, and no flip
+// can interrupt a command buffer. So the scene is cut in front of all, by measured GPU time: with few draws one
+// buffer can take half of the frame, and equal numbers of buffers leave the GPU idle for the other half.
 class SceneSplit {
 public:
     static constexpr unsigned limit = 128; // Command buffers. The game submits up to about 90.
     // One timestamp in front of every piece, because the GPU may wait there, and one behind each buffer.
-    static constexpr unsigned marks = limit + 3;
+    static constexpr unsigned mostImages = 3, marks = limit + mostImages + 2;
     struct Cuts {
-        unsigned generated, real; // Buffers in front of each flip.
+        unsigned generated, real; // Buffers in front of the first flip and of the last one.
+        std::array<unsigned, mostImages - 1> between{}; // The same for further generated images.
         bool operator==(const Cuts &) const = default;
+        // In the order of the flips, with `images` generated ones.
+        unsigned &flip(unsigned i, unsigned images) { return !i ? generated : i == images ? real : between[i - 1]; }
     };
 
-    // The scene arrived before the generated flip. Equal halves without an idle GPU, then the
-    // earliest pair. `shortest` is the least time per image, `rest` the work between two scenes,
-    // `beside` how long the generated image takes elsewhere: without a scene to work on, the queue idles.
-    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t now) {
+    // The scene arrived before the first flip. Equal parts without an idle GPU, then the
+    // earliest flips. `shortest` is the least time per image, `rest` the work between two scenes,
+    // `beside` how long the generated images take elsewhere: without a scene to work on, the queue idles.
+    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t now, unsigned images = 1) {
         const auto &sum = sums(count, now);
-        const auto half = [&](Cuts c) {
-            const auto between = sum[c.real] - sum[c.generated];
-            return std::max(between, sum.back() + rest + std::max(beside, sum[c.generated]) - sum[c.generated] - between);
+        struct Choice {
+            Cuts cuts;
+            uint64_t longest; // Time between two flips.
         };
-        Cuts best{0, count / 2};
+        const auto choice = [&](unsigned a, unsigned b) {
+            Choice c{{a, b}, sum.back() + rest + std::max(beside, sum[a]) - sum[b]};
+            auto last = sum[a];
+            for (unsigned i = 1; i <= images; ++i) {
+                if (i < images) { // The cut next to an equal share.
+                    const auto share = sum[a] + (sum[b] - sum[a]) * i / images;
+                    auto at = std::ranges::lower_bound(sum, share);
+                    if (at != sum.begin() && share - at[-1] < *at - share) --at;
+                    c.cuts.between[i - 1] = unsigned(at - sum.begin());
+                }
+                const auto next = sum[c.cuts.flip(i, images)];
+                c.longest = std::max(c.longest, next - last);
+                last = next;
+            }
+            return c;
+        };
+        auto best = choice(0, count / 2);
         for (unsigned a = 0; a <= count; ++a)
             for (unsigned b = a; b <= count; ++b)
-                if (half({a, b}) < half(best)) best = {a, b};
-        // Every buffer in front of the generated flip delays both images: take the
+                if (const auto c = choice(a, b); c.longest < best.longest) best = c;
+        // Every buffer in front of the first flip delays all images: take the
         // first cut that costs at most 3 % of the frame rate, or nothing below the display's limit.
-        const auto enough = std::max(shortest, half(best) + half(best) / 32);
-        for (unsigned a = 0; a < best.generated; ++a)
+        const auto enough = std::max(shortest, best.longest + best.longest / 32);
+        for (unsigned a = 0; a < best.cuts.generated; ++a)
             for (unsigned b = a; b <= count; ++b)
-                if (half({a, b}) <= enough && (best.generated != a || half({a, b}) < half(best))) best = {a, b};
-        return best;
+                if (const auto c = choice(a, b); c.longest <= enough && (best.cuts.generated != a || c.longest < best.longest)) best = c;
+        return best.cuts;
     }
 
-    // The generated image is out: as much as fits before the real one.
-    Cuts late(unsigned count, uint64_t remaining, uint64_t now) {
+    // `sent` flips are out: as much as fits before the next one, and before each one that follows `step` later.
+    Cuts late(unsigned count, uint64_t remaining, uint64_t now, uint64_t step = 0, unsigned images = 1, unsigned sent = 1) {
         if (!newest) return {};
         const auto &sum = sums(count, now);
-        unsigned b = 0;
-        while (b < count && sum[b + 1] <= remaining) ++b;
-        return {0, b};
+        Cuts cuts{};
+        for (unsigned i = sent, b = 0; i <= images; ++i, remaining += step) {
+            while (b < count && sum[b + 1] <= remaining) ++b;
+            cuts.flip(i, images) = b;
+        }
+        return cuts;
     }
 
     // Whether scenes with this many buffers were measured lately.
@@ -64,7 +86,7 @@ public:
         size_t t = 0;
         for (unsigned i = 0; i < count; ++i) {
             // A piece starts with a timestamp of its own, behind the wait for the flip.
-            if (i && (i == cuts.generated || i == cuts.real)) ++t;
+            if (i && (i == cuts.generated || i == cuts.real || std::ranges::find(cuts.between, i) != cuts.between.end())) ++t;
             if (t + 1 >= ticks.size()) return;
             sum[i + 1] = sum[i] + (ticks[t + 1] - ticks[t]);
             ++t;
@@ -104,13 +126,13 @@ private:
     }
 };
 
-// Only the thread presenting this pair advances the clock. The next game
+// Only the thread presenting these images advances the clock. The next game
 // present waits for that thread before either resetting or reusing it.
 struct Cadence {
     using Clock = std::chrono::steady_clock;
     Clock::time_point ready{}, real{};
     Clock::duration spacing{}, jitter{};
-    int refresh{};
+    int refresh{}, flips{2}; // Per rendered image, with its own.
     bool overlapped{};
 
     // The least time per image. Leave 2% headroom below the VRR ceiling.
@@ -119,44 +141,48 @@ struct Cadence {
         return refresh ? duration_cast<Clock::duration>(duration<double>(1.0 / (0.98 * refresh))) : Clock::duration::zero();
     }
 
-    Clock::time_point generatedDeadline(Clock::time_point now, int hz) {
+    // Of the first of these generated images.
+    Clock::time_point generatedDeadline(Clock::time_point now, int hz, unsigned images = 1) {
         using namespace std::chrono;
+        const int before = std::exchange(flips, int(images) + 1);
+        if (before != flips) spacing = spacing * before / flips;
         const auto elapsed = now - ready;
         ready = now;
         const bool changed = std::exchange(refresh, hz) != hz;
         const auto minimum = shortest();
-        if (changed || elapsed > std::max(4 * spacing, Clock::duration(milliseconds(80)))) {
+        if (changed || elapsed > std::max(2 * flips * spacing, Clock::duration(milliseconds(80)))) {
             real = {};
             spacing = jitter = {};
         }
         if (real == Clock::time_point{}) {
-            if (!spacing.count()) spacing = std::max(minimum, std::min(elapsed / 2, Clock::duration(milliseconds(8))));
+            if (!spacing.count()) spacing = std::max(minimum, std::min(elapsed, Clock::duration(milliseconds(16))) / flips);
             return now;
         }
 
-        // Follow the GPU's pair period, not our own paced output. Aim to have
-        // the copy ready a little early so small RT spikes don't move both presents.
+        // Follow the GPU's period, not our own paced output. Aim to have
+        // the copies ready a little early so small RT spikes don't move the presents.
         const auto lead = overlapped ? Clock::duration::zero() : std::min(spacing / 2, milliseconds(1) + jitter);
         const auto phase = now + lead - (real + spacing);
-        const auto periodError = elapsed - 2 * spacing;
-        spacing += std::clamp((periodError + phase) / 12, -spacing / 16, spacing / 16);
-        spacing = std::max(minimum, std::min(spacing, Clock::duration(milliseconds(25))));
+        const auto periodError = elapsed - flips * spacing;
+        spacing += std::clamp((periodError + phase) / (6 * flips), -spacing / 16, spacing / 16);
+        spacing = std::max(minimum, std::min(spacing, Clock::duration(milliseconds(50)) / flips));
         return std::max(now, real + spacing);
     }
 
     Clock::time_point handoff(Clock::time_point start, Clock::time_point end) {
-        // Budget downstream work for both images. Decay the peak rather than
+        // Budget downstream work for all images. Decay the peak rather than
         // adding latency for late GPU frames or a missed scheduler wake-up.
-        jitter = std::max(jitter * 127 / 128, std::min(2 * (end - start), Clock::duration(std::chrono::milliseconds(3))));
+        jitter = std::max(jitter * 127 / 128, std::min(flips * (end - start), Clock::duration(std::chrono::milliseconds(3))));
         // An overlay draws before the driver sees the image, but a blocking
         // present must not make us wait an entire extra refresh.
         return std::min(end, start + spacing / 4);
     }
 
-    Clock::time_point realDeadline(Clock::time_point generated) const {
+    // Of the flip after a generated one. `before`: when the flip in front of that one was.
+    Clock::time_point nextDeadline(Clock::time_point generated, Clock::time_point before) const {
         auto interval = spacing;
-        if (real != Clock::time_point{})
-            interval += std::clamp((generated - real - spacing) / 2, Clock::duration::zero(), spacing / 16);
+        if (before != Clock::time_point{})
+            interval += std::clamp((generated - before - spacing) / 2, Clock::duration::zero(), spacing / 16);
         return generated + interval;
     }
 };

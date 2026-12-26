@@ -162,6 +162,8 @@ uint64_t temporalResetAt{}; // The same for the upscaler alone, after another ve
 uint64_t generationResetAt{}; // The same for frame generation alone, after it was switched off or to another one.
 VkSwapchainCreateInfoKHR surface{};
 uint32_t surfaceMinImages{}, pushLimit{};
+// What the size of the swapchain depends on, besides the generator that it was made for.
+struct { uint32_t game{}, most{}, asked{}; } sizing;
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, xessAvailable{}, xessGenerationAvailable{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
 std::atomic<bool> rt{}, fg{}, tracedLight{};
 std::atomic<unsigned> fsr{};
@@ -207,7 +209,7 @@ void updateOptions() {
     }
     // The game may composite front-end UI after the HUD draw we intercept.
     // Never interpolate a menu, loading screen, or the transition into one.
-    const bool able=!resetAt && !generationResetAt && (wanted!=XessGenerator || intelFrames());
+    const bool able=!resetAt && !generationResetAt && (!madeByXess(wanted) || intelFrames());
     generation=!wanted?Generating::Off:inGameplay() && able?Generating::On:Generating::Paused;
     fg=generation==Generating::On;
     if(resetAt){
@@ -371,7 +373,7 @@ bool onTaa(VkCommandBuffer cb,Command& cmd,uint32_t x,uint32_t y) {
     }
     inputSize=f.color.size;
     inputUpscaler=mode;
-    if(madeGenerator==XessGenerator && !generationResetAt)startIntel(gpu,f.outputSize,f.color.size,displayRefresh());
+    if(madeByXess(madeGenerator) && !generationResetAt)startIntel(gpu,madeGenerator,f.outputSize,f.color.size,displayRefresh());
     f.serial=++serial; f.generator=fg?madeGenerator:NoGenerator;
     const auto output=temporal(gpu,cb,f);
     const bool ready=output.upscaled.image!=VK_NULL_HANDLE;
@@ -1401,14 +1403,16 @@ void getDeviceQueue(VkDevice d,uint32_t family,uint32_t index,VkQueue* out){
     std::lock_guard guard(resources.mutex);
     resources.queues[*out]=family;
 }
+uint32_t wantedImages(uint32_t game,uint32_t least,uint32_t most){
+    return swapchainImages(game,least,most,uint32_t(std::max<size_t>(generatedTimes(generator()).size(),1)));
+}
 VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAllocationCallbacks* a,VkSwapchainKHR* out){
     auto config=*i;
     VkSurfaceCapabilitiesKHR caps{};
     bool canGenerate=fgAvailable && canCopyGeneratedFrame(*i);
     canGenerate=canGenerate && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical,i->surface,&caps)==VK_SUCCESS;
     if(canGenerate){
-        auto wanted=std::max(i->minImageCount+1,caps.minImageCount+2);
-        config.minImageCount=caps.maxImageCount?std::min(wanted,caps.maxImageCount):wanted;
+        config.minImageCount=wantedImages(i->minImageCount,caps.minImageCount,caps.maxImageCount);
         canGenerate=config.minImageCount>caps.minImageCount;
     }
     if(drainPresentation()!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
@@ -1421,6 +1425,7 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         effectsKept=false;
         swapchain=*out;
         surfaceMinImages=caps.minImageCount;
+        sizing={canGenerate?i->minImageCount:0,caps.maxImageCount,0};
         surface=config;surface.pNext=nullptr;surface.pQueueFamilyIndices=nullptr;
         const bool hooked=installMenu();
         tuneEngine(true);
@@ -1476,6 +1481,17 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
     if(const auto status=finishFrame(q);status!=VK_SUCCESS){
         if(info->pResults)*info->pResults=status;
         result=status;
+    }
+    // Another number of generated images needs a swapchain of another size. The game makes a new one when this one is
+    // out of date. Told once per change, and until then fewer images are shown.
+    if(sizing.game && generation==Generating::On && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)){
+        const auto wanted=wantedImages(sizing.game,surfaceMinImages,sizing.most);
+        if(wanted!=surface.minImageCount && wanted!=sizing.asked){
+            sizing.asked=wanted;
+            result=VK_ERROR_OUT_OF_DATE_KHR;
+            if(info->pResults)*info->pResults=result;
+            std::fprintf(stderr,"[SOTR] Frame generation asks for a swapchain of %u instead of %u images\n",wanted,surface.minImageCount);
+        }else if(wanted==surface.minImageCount)sizing.asked=0;
     }
     const auto number=endFrame();
     const bool generated=shown && frame.displayed && frame.output.generating;

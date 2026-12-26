@@ -6,6 +6,9 @@
 // One centre sample per pixel gives the aliased input of an upscaler, many without jitter the reference.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) writeonly uniform image2D colorOut;
+#ifdef PICTURE
+#define REFERENCE
+#endif
 #ifndef REFERENCE
 layout(binding = 1) writeonly uniform image2D depthOut;
 layout(binding = 2) writeonly uniform image2D motionOut;
@@ -159,7 +162,11 @@ void main() {
         motion = project(sky ? eye(camera.x - camera.y) + d : hit.before, camera.x - camera.y) - uv;
         depth = sky ? 1.0 : far / (far - near) * (1.0 - near / hit.z);
     }
-    imageStore(colorOut, at, vec4(sum * brightness / float(side * side), 1.0));
+    sum *= brightness / float(side * side);
+#ifdef PICTURE // As a display gets it.
+    sum = pow(sum / (1.0 + sum), vec3(1.0 / 2.2));
+#endif
+    imageStore(colorOut, at, vec4(sum, 1.0));
 #ifndef REFERENCE
     imageStore(depthOut, at, vec4(depth));
     imageStore(motionOut, at, vec4(motion * motionScale, 0.0, 0.0));

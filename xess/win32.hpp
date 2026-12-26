@@ -20,6 +20,7 @@ struct Module {
     Image image;
     std::string path; // Linux, absolute.
     std::string name; // The file name in lower case.
+    uint32_t copy = 0;
     DllMain entry = nullptr;
     const DllMain* tlsCallbacks = nullptr; // Ends with null.
     std::span<const uint8_t> tlsTemplate;

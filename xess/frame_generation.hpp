@@ -12,7 +12,9 @@ class D3d12;
 
 // Intel XeSS Frame Generation as a plain interpolator: two rendered pictures in, the one between them out.
 // Showing them, and when, stays with the caller. Everything that can block runs on a thread of its own.
-// Intel's DLL supports one at a time.
+// Intel's DLL supports one at a time and on other GPUs only makes the picture in the middle. For three pictures a
+// second copy of the same file, with a Xell of its own, takes that one for a rendered one and makes those at 1/4 and
+// 3/4. Also on Intel's GPUs: the DLL could make them alone there, but nobody here has one to see how it hands them over.
 //
 // For each rendered frame: acquire() a slot, fill its pictures, signal its value on inputs(), submit(), result(),
 // and release() once nothing reads `generated` any more. Pictures and values are used in the order of acquire().
@@ -23,7 +25,8 @@ public:
     struct Slot {
         Image color;         // Without the HUD, as shown on the display. R8G8B8A8_UNORM, output size, also a storage image.
         Image depth, motion; // R32_SFLOAT and R16G16_SFLOAT, render size.
-        Image generated;     // R8G8B8A8_UNORM, output size. For copies and sampling.
+        Image halfDepth, halfMotion; // As depth and motion, from class Halfway. Only for three pictures.
+        Image generated[mostGenerated]; // R8G8B8A8_UNORM, output size, one for each of times(). For copies and sampling.
         uint64_t value;      // Signal this on inputs() once the first three are complete. A dropped frame need not.
     };
     struct Frame {
@@ -43,9 +46,10 @@ public:
 
     // Returns at once; state() tells how it went. Without D3D12, a DLL or support by the GPU that is Failed with a
     // reason(), and everything below stays harmless: acquire() gives nothing. `latency` belongs to a Xell on the same D3d12, which has to be
-    // switched on before the first submit() and to outlive this. `folder` holds libxess_fg.dll.
+    // switched on before the first submit() and to outlive this. `folder` holds libxess_fg.dll. With `second`, which
+    // belongs to another such Xell, there are three pictures instead of one.
     // The size, render size and depth direction are fixed: for others make a new one, which takes some 30 ms.
-    FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
+    FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz, _xell_context_handle_t* second = nullptr);
     // The game's GPU work on the slots has to be done, and no other call may still run. When the thread hangs in the
     // DLL or the driver, everything it uses stays allocated for good: call finish() first and then keep the D3d12
     // and the Xell alive as well.
@@ -57,9 +61,6 @@ public:
     State state() const;
     const char* reason() const; // After Failed.
     static std::span<const char* const> deviceExtensions(); // For the game's device, besides timeline semaphores.
-    // After Ready: how many pictures this GPU can generate for each rendered one. One, unless it is Intel's.
-    // shortcut: this class always asks for one, more needs several `generated` per slot and Intel's hardware to test.
-    uint32_t supported() const;
     // Timeline semaphores of the game's device.
     VkSemaphore inputs() const;
     VkSemaphore outputs() const;
@@ -75,8 +76,10 @@ public:
     // On from the start. Off, for menus and loading screens: frames only keep XeLL's count, and nothing is generated.
     // Holds from the next submit() or skip() on that the thread gets to.
     void enable(bool);
-    // Waits up to this long for more than Pending.
-    Result result(Slot*, uint64_t nanoseconds = 0);
+    // When its pictures are, between the rendered one before (0) and the slot's (1), rising. The same for every slot.
+    std::span<const float> times() const;
+    // Waits up to this long for more than Pending. `picture` counts as times() does.
+    Result result(Slot*, uint64_t nanoseconds = 0, uint32_t picture = 0);
 
 private:
     struct Impl;
