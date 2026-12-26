@@ -82,8 +82,8 @@ std::vector<PFN_vkGetInstanceProcAddr> loadedDrivers() {
         Dl_info owner;
         // dlsym also finds what a library merely links to.
         if (void* proc = dlsym(library, "vk_icdGetInstanceProcAddr"); proc && dladdr(proc, &owner) && !std::strcmp(owner.dli_fname, info->dlpi_name))
-            static_cast<decltype(found)*>(out)->push_back(reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc));
-        dlclose(library);
+            static_cast<decltype(found)*>(out)->push_back(reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc)); // Stays loaded, also once the game's instance is gone.
+        else dlclose(library);
         return 0;
     }, &found);
     return found;

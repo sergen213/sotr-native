@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     std::printf("corner %08x, rest %08x, layouts %d %d\n", pixel(5, 5), pixel(600, 300), there.image.layout, back.image.layout);
     const bool good = pixel(0, 0) == 0xff00ff00 && pixel(15, 15) == 0xff00ff00 && pixel(16, 16) == 0xff0000ff && pixel(639, 359) == 0xff0000ff;
 
-    queue.reset();
+    list.reset(), allocator.reset(), heap.reset(), queue.reset();
     dx->destroy(there), dx->destroy(back), dx->destroy(asked), dx->destroy(answered);
     game.destroy(read);
     dx.reset();
