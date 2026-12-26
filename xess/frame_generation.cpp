@@ -61,7 +61,7 @@ struct FrameGeneration::Impl final : Screen {
     std::string folder;
     VkExtent2D output, render;
     bool reversedDepth;
-    uint32_t hertz;
+    uint32_t hertz, copy;
 
     mutable std::mutex lock;
     std::condition_variable changed;
@@ -99,8 +99,8 @@ struct FrameGeneration::Impl final : Screen {
     uint64_t lastFence = 0, lastFinished = 0;
     std::thread thread;
 
-    Impl(D3d12* d3d, _xell_context_handle_t* xell, const char* from, VkExtent2D out, VkExtent2D in, bool reversed, uint32_t rate)
-        : dx(d3d), latency(xell), folder(from), output(out), render(in), reversedDepth(reversed), hertz(rate), 
+    Impl(D3d12* d3d, _xell_context_handle_t* xell, const char* from, VkExtent2D out, VkExtent2D in, bool reversed, uint32_t rate, uint32_t which)
+        : dx(d3d), latency(xell), folder(from), output(out), render(in), reversedDepth(reversed), hertz(rate), copy(which),
           // A lambda of this class would show in the names that the layer exports.
           thread(+[](void* self) { static_cast<Impl*>(self)->run(); }, static_cast<void*>(this)) {}
     ~Impl() {
@@ -138,7 +138,7 @@ struct FrameGeneration::Impl final : Screen {
 #define FG_TRY(name, ...) fine(#name, call(fg.name, __VA_ARGS__))
 
     bool start() {
-        auto module = host::load((folder + "/libxess_fg.dll").c_str());
+        auto module = host::load((folder + "/libxess_fg.dll").c_str(), copy);
         if (!module) return failed("libxess_fg.dll cannot be loaded from " + folder);
 #define X(name) if (!(fg.name = reinterpret_cast<decltype(fg.name)>(host::symbol(module, #name)))) return failed("libxess_fg.dll has no " #name);
         FG_CALLS(X)
@@ -163,8 +163,8 @@ struct FrameGeneration::Impl final : Screen {
         for (auto& e : entries) {
             if (FAILED(device->CreateCommandAllocator(direct.Type, IID_OUT(e.allocator))) ||
                 !dx->share(e.colorPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_STORAGE_BIT) ||
-                !dx->share(e.depthPicture, VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, render) ||
-                !dx->share(e.motionPicture, VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, render) ||
+                !dx->share(e.depthPicture, VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, render, VK_IMAGE_USAGE_STORAGE_BIT) ||
+                !dx->share(e.motionPicture, VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, render, VK_IMAGE_USAGE_STORAGE_BIT) ||
                 !dx->share(e.generatedPicture, VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, output, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
                 return failed("The two Vulkan devices cannot share pictures");
             e.color = e.colorPicture.image;
@@ -311,8 +311,8 @@ struct FrameGeneration::Impl final : Screen {
     }
 };
 
-FrameGeneration::FrameGeneration(D3d12* dx, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz)
-    : impl(std::make_unique<Impl>(dx, latency, folder, output, render, reversedDepth, hertz)) {}
+FrameGeneration::FrameGeneration(D3d12* dx, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz, uint32_t copy)
+    : impl(std::make_unique<Impl>(dx, latency, folder, output, render, reversedDepth, hertz, copy)) {}
 FrameGeneration::~FrameGeneration() {
     if (!finish()) static_cast<void>(impl.release()); // The thread may still come back to it.
 }

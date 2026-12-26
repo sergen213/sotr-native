@@ -82,6 +82,32 @@ struct Headless {
         VK_TRY(vkMapMemory(gpu.device, out.memory, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&out.data)));
         return out;
     }
+    Image image(VkExtent2D size, VkFormat format, VkDeviceMemory& where) const { // For everything but drawing.
+        Image out{{}, {}, size, format, VK_IMAGE_LAYOUT_GENERAL};
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = format;
+        info.extent = {size.width, size.height, 1};
+        info.mipLevels = info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VK_TRY(vkCreateImage(gpu.device, &info, nullptr, &out.image));
+        VkMemoryRequirements need;
+        vkGetImageMemoryRequirements(gpu.device, out.image, &need);
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, need.size, 0};
+        while (!(need.memoryTypeBits >> allocation.memoryTypeIndex & 1 && memory.memoryTypes[allocation.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) allocation.memoryTypeIndex++;
+        VK_TRY(vkAllocateMemory(gpu.device, &allocation, nullptr, &where));
+        VK_TRY(vkBindImageMemory(gpu.device, out.image, where, 0));
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, out.image, VK_IMAGE_VIEW_TYPE_2D, format, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VK_TRY(vkCreateImageView(gpu.device, &view, nullptr, &out.view));
+        return out;
+    }
+    void destroy(Image& i, VkDeviceMemory where) const {
+        vkDestroyImageView(gpu.device, i.view, nullptr);
+        vkDestroyImage(gpu.device, i.image, nullptr);
+        vkFreeMemory(gpu.device, where, nullptr);
+        i = {};
+    }
     void destroy(Buffer& b) const {
         vkDestroyBuffer(gpu.device, b.buffer, nullptr);
         vkFreeMemory(gpu.device, b.memory, nullptr);

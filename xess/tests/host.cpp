@@ -76,6 +76,8 @@ host::Module* loading(const char* path) {
     step.wait(0);
     auto module = host::load(path);
     CHECK(module && host::load(path) == module);
+    const auto second = host::load(path, 1);
+    CHECK(second && second != module && host::load(path, 1) == second && host::load(path) == module);
     thread = get<Int>(module, "thread");
     step = 2, step.notify_all();
     before.join();

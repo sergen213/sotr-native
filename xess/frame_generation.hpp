@@ -12,7 +12,7 @@ class D3d12;
 
 // Intel XeSS Frame Generation as a plain interpolator: two rendered pictures in, the one between them out.
 // Showing them, and when, stays with the caller. Everything that can block runs on a thread of its own.
-// Intel's DLL supports one at a time.
+// Intel's DLL supports one at a time. A second one needs a Xell and a `copy` of the DLL of its own.
 //
 // For each rendered frame: acquire() a slot, fill its pictures, signal its value on inputs(), submit(), result(),
 // and release() once nothing reads `generated` any more. Pictures and values are used in the order of acquire().
@@ -45,7 +45,7 @@ public:
     // reason(), and everything below stays harmless: acquire() gives nothing. `latency` belongs to a Xell on the same D3d12, which has to be
     // switched on before the first submit() and to outlive this. `folder` holds libxess_fg.dll.
     // The size, render size and depth direction are fixed: for others make a new one, which takes some 30 ms.
-    FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
+    FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz, uint32_t copy = 0);
     // The game's GPU work on the slots has to be done, and no other call may still run. When the thread hangs in the
     // DLL or the driver, everything it uses stays allocated for good: call finish() first and then keep the D3d12
     // and the Xell alive as well.

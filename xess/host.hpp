@@ -15,7 +15,9 @@ struct Export {
 };
 
 struct Module; // Lives until the process ends.
-Module* load(const char* path);          // A Linux path. Null after printing the reason. Loads a file once.
+// A Linux path. Null after printing the reason. Loads a file once, or once more for each other number: a DLL that
+// does its work only once per process has its own data in every copy.
+Module* load(const char* path, uint32_t copy = 0);
 void* symbol(Module*, const char* name); // Null when the DLL does not export it.
 // Answers imports and GetProcAddress by function name, whichever DLL is asked. Call it before load().
 void provide(std::span<const Export>);
