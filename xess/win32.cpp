@@ -11,8 +11,10 @@
 #include <mutex>
 #include <poll.h>
 #include <pthread.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -72,22 +74,6 @@ std::string linuxPath(std::string_view path) {
 }
 
 namespace {
-enum Error : uint32_t {
-    errorTooManyFiles = 4,
-    errorInvalidHandle = 6,
-    errorNotEnoughMemory = 8,
-    errorInvalidParameter = 87,
-    errorInsufficientBuffer = 122,
-    errorModuleNotFound = 126,
-    errorProcedureNotFound = 127,
-    errorInvalidAddress = 487,
-    errorNoUnicodeTranslation = 1113,
-};
-template <class T> T failed(Error error, T result) {
-    lastError() = error;
-    return result;
-}
-
 // ---- Modules. A handle is the image's address, or one of these for what we stand in for.
 struct SystemModule {
     const char* name;
@@ -153,7 +139,7 @@ void* loadLibrary(const std::string& path, uint32_t flags) {
         if (file.empty() || access(file.c_str(), R_OK)) lastError() = errorModuleNotFound;
         else if (auto module = load(file.c_str())) found = module->image.base;
     }
-    if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: LoadLibrary(%s, %x) = %p\n", path.c_str(), flags, found);
+    trace("LoadLibrary(%s, %x) = %p", path.c_str(), flags, found);
     return found;
 }
 
@@ -191,7 +177,7 @@ MSABI int32_t DisableThreadLibraryCalls(void* handle) {
 MSABI void* GetModuleHandleA(const char* name) {
     if (!name) return const_cast<uint8_t*>(program);
     auto found = moduleNamed(name);
-    return found ? found : failed(errorModuleNotFound, nullptr);
+    return found ? found : failed(errorModuleNotFound, nullptr, name);
 }
 MSABI void* GetModuleHandleW(const char16_t* name) { return GetModuleHandleA(name ? narrow(name).c_str() : nullptr); }
 MSABI int32_t GetModuleHandleExA(uint32_t flags, const char* name, void** out) {
@@ -222,8 +208,10 @@ MSABI void* GetProcAddress(void* handle, const char* name) {
     if (ordinal) {
     } else if (systemModule(handle)) found = standIn(name);
     else if (auto module = moduleAt(uintptr_t(handle))) found = symbol(module, name);
-    if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: GetProcAddress(%s, %s) = %p\n", modulePath(handle).c_str(), ordinal ? "(an ordinal)" : name, found);
-    return found ? found : failed(errorProcedureNotFound, nullptr);
+    if (found) return found;
+    if (tracing()) trace("%s has no %s", modulePath(handle).c_str(), ordinal ? "(ordinal)" : name);
+    lastError() = errorProcedureNotFound;
+    return nullptr;
 }
 
 // ---- Process, thread and errors
@@ -233,7 +221,9 @@ MSABI void* GetCurrentProcess() { return reinterpret_cast<void*>(intptr_t(-1)); 
 MSABI uint32_t GetCurrentProcessId() { return getpid(); }
 MSABI uint32_t GetCurrentThreadId() { return gettid(); }
 MSABI int32_t TerminateProcess(void*, uint32_t code) {
-    escape(("a DLL wanted to end the process with code " + std::to_string(code)).c_str()); // It ends its own call instead.
+    char reason[80];
+    std::snprintf(reason, sizeof reason, "a DLL wanted to end the process with code %u", code);
+    escape(reason); // It ends its own call instead.
 }
 MSABI int32_t IsDebuggerPresent() { return 0; }
 MSABI void* SetUnhandledExceptionFilter(void*) { return nullptr; }
@@ -251,7 +241,7 @@ MSABI int32_t IsProcessorFeaturePresent(uint32_t feature) {
     }
 }
 MSABI void OutputDebugStringA(const char* text) {
-    if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: %s\n", text ? text : "");
+    trace("%s", text ? text : "");
 }
 MSABI void OutputDebugStringW(const char16_t* text) { OutputDebugStringA(narrow(text).c_str()); }
 MSABI uint32_t FormatMessageA(uint32_t flags, const void*, uint32_t id, uint32_t, char* out, uint32_t size, void*) {
@@ -385,55 +375,74 @@ MSABI int32_t WideCharToMultiByte(uint32_t, uint32_t flags, const char16_t* text
     return convert(bytes, flags & 0x80 && bad, 0, out, size);
 }
 
-// ---- Events. The handle is the number of an eventfd: whoever writes to it, such as a D3D12 fence, sets the event.
-struct Events {
+// ---- Handles. An event is an eventfd: whoever writes to it, such as a D3D12 fence, sets it.
+struct Handles {
     std::mutex lock;
-    std::unordered_map<int, bool> manual; // Which ones stay set after a wait.
+    std::unordered_map<int, Handle> table;
 };
-Events& events() {
-    static auto& all = *new Events;
+Handles& handles() {
+    static auto& all = *new Handles;
     return all;
 }
-int eventOf(void* handle, bool* manual = nullptr) { // -1 when it is none.
-    auto& all = events();
+} // namespace
+
+void* addHandle(int descriptor, Handle handle) {
+    if (!descriptor) descriptor = fcntl(0, F_DUPFD_CLOEXEC, 3), close(0); // Zero means failure to Windows.
+    if (descriptor < 0) return failed(errorTooManyFiles, nullptr);
+    auto& all = handles();
     std::lock_guard hold(all.lock);
-    auto found = uintptr_t(handle) > INT_MAX ? all.manual.end() : all.manual.find(int(uintptr_t(handle)));
-    if (found == all.manual.end()) return failed(errorInvalidHandle, -1);
-    if (manual) *manual = found->second;
+    all.table[descriptor] = std::move(handle);
+    return reinterpret_cast<void*>(uintptr_t(descriptor));
+}
+int descriptorOf(void* handle, Handle* out) {
+    auto& all = handles();
+    std::lock_guard hold(all.lock);
+    auto found = uintptr_t(handle) > INT_MAX ? all.table.end() : all.table.find(int(uintptr_t(handle)));
+    if (found == all.table.end()) return failed(errorInvalidHandle, -1);
+    if (out) *out = found->second;
     return found->first;
 }
+
+namespace {
 MSABI void* CreateEventA(void*, int32_t manual, int32_t set, const char*) {
-    int event = eventfd(!!set, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (!event) event = fcntl(0, F_DUPFD_CLOEXEC, 3), close(0); // Zero means failure to Windows.
-    if (event < 0) return failed(errorTooManyFiles, nullptr);
-    auto& all = events();
-    std::lock_guard hold(all.lock);
-    all.manual[event] = manual;
-    return reinterpret_cast<void*>(uintptr_t(event));
+    return addHandle(eventfd(!!set, EFD_CLOEXEC | EFD_NONBLOCK), {Handle::event, !!manual});
 }
 MSABI void* CreateEventW(void* security, int32_t manual, int32_t set, const char16_t*) { return CreateEventA(security, manual, set, nullptr); }
 MSABI int32_t CloseHandle(void* handle) {
-    if (intptr_t(handle) < 0) return 1; // The process and thread themselves.
-    const int event = eventOf(handle);
-    if (event < 0) return 0;
-    auto& all = events();
+    if (handle == GetCurrentProcess()) return 1;
+    Handle gone;
+    const int descriptor = descriptorOf(handle, &gone);
+    if (descriptor < 0) return 0;
+    auto& all = handles();
     std::lock_guard hold(all.lock);
-    all.manual.erase(event);
-    return !close(event);
+    all.table.erase(descriptor);
+    if (gone.temporary) std::remove(gone.path.c_str());
+    return !close(descriptor);
+}
+MSABI int32_t DuplicateHandle(void*, void* handle, void*, void** out, uint32_t, int32_t, uint32_t flags) {
+    if (!out) return failed(errorInvalidParameter, 0);
+    if (handle == GetCurrentProcess()) return *out = handle, 1;
+    Handle copy;
+    const int descriptor = descriptorOf(handle, &copy);
+    if (descriptor < 0) return 0;
+    copy.temporary = false;
+    *out = addHandle(fcntl(descriptor, F_DUPFD_CLOEXEC, 3), std::move(copy)); // Shares the counter, so it is the same event.
+    if (flags & 1) CloseHandle(handle); // DUPLICATE_CLOSE_SOURCE
+    return *out != nullptr;
 }
 MSABI int32_t SetEvent(void* handle) {
-    const int event = eventOf(handle);
+    const int event = descriptorOf(handle);
     return event >= 0 && !eventfd_write(event, 1);
 }
 MSABI int32_t ResetEvent(void* handle) {
-    const int event = eventOf(handle);
+    const int event = descriptorOf(handle);
     eventfd_t count;
     if (event >= 0) eventfd_read(event, &count); // Fails when it is not set, which is fine.
     return event >= 0;
 }
 MSABI uint32_t WaitForSingleObject(void* handle, uint32_t milliseconds) {
-    bool manual;
-    pollfd event{eventOf(handle, &manual), POLLIN, 0};
+    Handle waited;
+    pollfd event{descriptorOf(handle, &waited), POLLIN, 0};
     if (event.fd < 0) return ~0u;
     const auto end = now(CLOCK_MONOTONIC) + milliseconds * 1'000'000ll;
     for (;;) {
@@ -442,12 +451,107 @@ MSABI uint32_t WaitForSingleObject(void* handle, uint32_t milliseconds) {
         const int ready = ppoll(&event, 1, milliseconds == ~0u ? nullptr : &limit, nullptr);
         eventfd_t count;
         // Of several waiters only one gets to read. The others go on waiting.
-        if (ready > 0 && (manual || !eventfd_read(event.fd, &count))) return 0;
+        if (ready > 0 && (waited.manual || !eventfd_read(event.fd, &count))) return 0;
         if (!ready) return 258; // WAIT_TIMEOUT
         if (ready < 0 && errno != EINTR) return failed(errorInvalidHandle, ~0u);
     }
 }
 MSABI uint32_t WaitForSingleObjectEx(void* handle, uint32_t milliseconds, int32_t) { return WaitForSingleObject(handle, milliseconds); }
+
+// ---- Threads
+struct Start {
+    uint32_t MSABI (*function)(void*);
+    void* argument;
+    std::shared_ptr<Handle::Thread> thread;
+    int finished; // An eventfd of its own, as the handle may be closed first.
+};
+MSABI void* _beginthreadex(void*, uint32_t stack, uint32_t MSABI (*function)(void*), void* argument, uint32_t flags, uint32_t* id) {
+    auto refuse = [](int error) {
+        trace("_beginthreadex failed with %d", error);
+        crtErrno() = error;
+        return nullptr;
+    };
+    if (!function || flags & 4) return refuse(EINVAL); // Nobody imports ResumeThread, so nobody starts suspended.
+    const int event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    const int finished = event < 0 ? -1 : fcntl(event, F_DUPFD_CLOEXEC, 3);
+    if (finished < 0) return event < 0 ? 0 : close(event), refuse(EAGAIN);
+    auto thread = std::make_shared<Handle::Thread>();
+    auto start = new Start{function, argument, thread, finished};
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    size_t usual;
+    pthread_attr_getstacksize(&attributes, &usual);
+    if (stack > usual) pthread_attr_setstacksize(&attributes, (stack + 65535ull) & ~65535ull);
+    pthread_t created;
+    const int error = pthread_create(&created, &attributes, [](void* p) -> void* {
+        std::unique_ptr<Start> start(static_cast<Start*>(p));
+        start->thread->id = gettid();
+        start->thread->id.notify_all();
+        // An exception nobody catches ends this thread, not the game.
+        struct End { // After the DLLs' own thread clean-up, as on Windows. Destroyed in reverse order of first use.
+            std::shared_ptr<Handle::Thread> thread;
+            int finished = -1;
+            uint32_t result = ~0u;
+            ~End() {
+                if (finished < 0) return;
+                thread->result = result;
+                eventfd_write(finished, 1);
+                close(finished);
+            }
+        };
+        thread_local End end;
+        end.thread = start->thread, end.finished = start->finished;
+        enterThread();
+        struct Run {
+            Start& start;
+            uint32_t result;
+        } run{*start, ~0u};
+        guarded([](void* p) { auto& run = *static_cast<Run*>(p); run.result = run.start.function(run.start.argument); }, &run);
+        end.result = run.result;
+        return nullptr;
+    }, start);
+    pthread_attr_destroy(&attributes);
+    if (error) {
+        delete start;
+        close(event), close(finished);
+        return refuse(EAGAIN);
+    }
+    thread->id.wait(0);
+    if (id) *id = thread->id;
+    return addHandle(event, {Handle::thread, true, thread});
+}
+const Handle::Thread* threadOf(void* handle, Handle& held) {
+    if (descriptorOf(handle, &held) < 0) return nullptr;
+    return held.running ? held.running.get() : failed(errorInvalidHandle, nullptr);
+}
+MSABI int32_t GetExitCodeThread(void* handle, uint32_t* out) {
+    Handle held;
+    auto thread = threadOf(handle, held);
+    if (thread) *out = thread->result;
+    return thread != nullptr;
+}
+MSABI int32_t SetThreadPriority(void* handle, int32_t priority) {
+    Handle held;
+    auto thread = threadOf(handle, held);
+    if (!thread) return 0;
+    // Windows' -2 to 2, and 15 for "time critical", as nice values. Raising it takes a permission most users lack.
+    // It is a hint, and a DLL cannot do anything about a refusal, so that is only traced.
+    const int nice = priority >= 15 ? -15 : priority <= -15 ? 19 : -5 * priority;
+    if (thread->result == 259 && setpriority(PRIO_PROCESS, thread->id, nice)) trace("thread priority %d is not permitted", priority);
+    return 1;
+}
+MSABI int32_t SetThreadDescription(void* handle, const char16_t* name) {
+    Handle held;
+    auto thread = threadOf(handle, held);
+    if (!thread) return int32_t(0x80070006); // The HRESULT for an invalid handle.
+    const int file = open(("/proc/self/task/" + std::to_string(thread->id) + "/comm").c_str(), O_WRONLY | O_CLOEXEC);
+    if (file < 0) return 0; // Already over.
+    const auto text = narrow(name).substr(0, 15);
+    if (write(file, text.data(), text.size()) < 0) trace("a thread cannot be named %s", text.c_str());
+    close(file);
+    return 0;
+}
 
 // ---- Locks. They live in the DLL's own memory.
 static_assert(sizeof(pthread_mutex_t) == 40); // As large as a CRITICAL_SECTION.
@@ -493,7 +597,7 @@ using Condition = std::atomic<uint32_t>;
 int32_t sleep(Condition* condition, uint32_t seen, uint32_t milliseconds) {
     timespec limit{milliseconds / 1000, milliseconds % 1000 * 1'000'000l};
     if (!syscall(SYS_futex, condition, FUTEX_WAIT_PRIVATE, seen, milliseconds == ~0u ? nullptr : &limit, nullptr, 0) || errno != ETIMEDOUT) return 1;
-    lastError() = 1460; // ERROR_TIMEOUT
+    lastError() = errorTimeout;
     return 0;
 }
 MSABI int32_t SleepConditionVariableCS(Condition* condition, pthread_mutex_t* section, uint32_t milliseconds) {
@@ -543,34 +647,210 @@ MSABI int32_t InitOnceComplete(Once* once, uint32_t flags, void* context) {
 }
 MSABI void InitializeSListHead(void* list) { std::memset(list, 0, 16); }
 
+// ---- Resources: a tree of three levels, by type, name and language.
+struct ResourceEntry {
+    uint32_t name, offset; // The top bit marks a text name and a further level.
+};
+struct ResourceData {
+    uint32_t address, size, codePage, reserved;
+};
+const ResourceEntry* resourceEntry(const uint8_t* root, uint32_t level, const char* wanted) { // Null for `wanted` takes the first.
+    const auto counts = reinterpret_cast<const uint16_t*>(root + level + 12);
+    const auto entries = reinterpret_cast<const ResourceEntry*>(root + level + 16);
+    uint32_t number = uintptr_t(wanted) < 0x10000 ? uint32_t(uintptr_t(wanted)) : wanted[0] == '#' ? uint32_t(std::atoi(wanted + 1)) : 0;
+    for (int i = 0; i < counts[0] + counts[1]; ++i) {
+        if (!wanted) return &entries[i];
+        if (!(entries[i].name >> 31)) {
+            if (number && entries[i].name == number) return &entries[i];
+        } else if (!number) {
+            auto name = reinterpret_cast<const char16_t*>(root + (entries[i].name & 0x7fffffff)); // Its length, then the text.
+            if (!strcasecmp(narrow(std::u16string_view(name + 1, name[0])).c_str(), wanted)) return &entries[i];
+        }
+    }
+    return nullptr;
+}
+MSABI const ResourceData* FindResourceA(void* handle, const char* name, const char* type) {
+    auto module = moduleAt(uintptr_t(handle));
+    auto root = module && name && type ? resources(*module) : nullptr;
+    uint32_t level = 0;
+    for (auto wanted : {type, name, static_cast<const char*>(nullptr)}) {
+        auto entry = root ? resourceEntry(root, level, wanted) : nullptr;
+        if (!entry || !(entry->offset >> 31) != !wanted) return failed(errorResourceNotFound, nullptr);
+        level = entry->offset & 0x7fffffff;
+    }
+    return reinterpret_cast<const ResourceData*>(root + level);
+}
+MSABI uint32_t SizeofResource(void*, const ResourceData* resource) { return resource ? resource->size : failed(errorInvalidParameter, 0u); }
+MSABI const void* LoadResource(void* handle, const ResourceData* resource) {
+    auto module = moduleAt(uintptr_t(handle));
+    return module && resource ? module->image.base + resource->address : failed(errorInvalidParameter, nullptr);
+}
+MSABI const void* LockResource(const void* data) { return data; }
+
+// ---- GUIDs as text
+struct Guid {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t d[8];
+};
+MSABI int32_t StringFromGUID2(const Guid& id, char16_t* out, int32_t space) {
+    if (space < 39) return 0;
+    char text[40];
+    std::snprintf(text, sizeof text, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", id.a, id.b, id.c, id.d[0], id.d[1], id.d[2], id.d[3],
+                  id.d[4], id.d[5], id.d[6], id.d[7]);
+    std::copy_n(text, 39, out);
+    return 39;
+}
+MSABI int32_t IIDFromString(const char16_t* text, Guid* out) {
+    *out = {};
+    if (!text) return 0; // The null GUID, by its documentation.
+    const auto plain = narrow(text);
+    Guid id;
+    int end = 0;
+    auto& d = id.d;
+    if (plain.size() != 38 || plain.find_first_of(" +xX") != plain.npos ||
+        std::sscanf(plain.c_str(), "{%8x-%4hx-%4hx-%2hhx%2hhx-%2hhx%2hhx%2hhx%2hhx%2hhx%2hhx}%n", &id.a, &id.b, &id.c, &d[0], &d[1], &d[2], &d[3],
+                    &d[4], &d[5], &d[6], &d[7], &end) != 11 || end != 38)
+        return failed(errorInvalidParameter, int32_t(0x80070057), plain); // E_INVALIDARG
+    *out = id;
+    return 0;
+}
+
+// ---- The registry: empty.
+MSABI uint32_t RegOpenKeyExA(void*, const char* key, uint32_t, uint32_t, void** out) {
+    if (out) *out = nullptr;
+    trace("RegOpenKeyExA(%s): there is no registry", key ? key : "");
+    return errorFileNotFound;
+}
+MSABI uint32_t RegCloseKey(void*) { return 0; }
+MSABI uint32_t RegEnumKeyExA(void*, uint32_t, char*, uint32_t*, uint32_t*, char*, uint32_t*, void*) { return errorInvalidHandle; }
+MSABI uint32_t RegGetValueA(void*, const char* key, const char* value, uint32_t, uint32_t*, void*, uint32_t*) {
+    trace("RegGetValueA(%s, %s): there is no registry", key ? key : "", value ? value : "");
+    return errorFileNotFound;
+}
+MSABI uint32_t RegQueryInfoKeyA(void*, char*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, void*) {
+    return errorInvalidHandle;
+}
+
+// ---- Windows' device tree and driver store. The DLLs look for Intel's driver there.
+enum { configNoSuchDevice = 0x0d, configNotImplemented = 0x20 };
+MSABI uint32_t CM_Get_Device_ID_List_SizeW(uint32_t* size, const char16_t* filter, uint32_t) {
+    if (size) *size = 0;
+    if (tracing()) trace("CM_Get_Device_ID_List_SizeW(%s): there is no device tree", narrow(filter).c_str());
+    return configNotImplemented;
+}
+MSABI uint32_t CM_Get_Device_ID_ListW(const char16_t*, char16_t* out, uint32_t space, uint32_t) {
+    if (out && space) *out = 0;
+    return configNotImplemented;
+}
+MSABI uint32_t CM_Locate_DevNodeW(uint32_t* node, const char16_t* id, uint32_t) {
+    if (node) *node = 0;
+    if (tracing()) trace("CM_Locate_DevNodeW(%s): there is no device tree", narrow(id).c_str());
+    return configNoSuchDevice;
+}
+MSABI uint32_t CM_Get_DevNode_PropertyW(uint32_t, const void*, uint32_t*, uint8_t*, uint32_t* size, uint32_t) {
+    if (size) *size = 0;
+    return configNoSuchDevice;
+}
+MSABI uint32_t CM_MapCrToWin32Err(uint32_t result, uint32_t otherwise) {
+    return !result ? 0 : result == configNoSuchDevice ? uint32_t(errorNotFound) : result == configNotImplemented ? uint32_t(errorCallNotImplemented) : otherwise;
+}
+MSABI int32_t SetupGetInfDriverStoreLocationW(const char16_t* file, const void*, const char16_t*, char16_t*, uint32_t, uint32_t* needed) {
+    if (needed) *needed = 0;
+    return failed(errorFileNotFound, 0, narrow(file));
+}
+
+// ---- The window and its monitor. There is one of each.
+std::mutex windowLock;
+Window window;
+Window currentWindow() {
+    std::lock_guard hold(windowLock);
+    return window;
+}
+struct Rectangle {
+    int32_t left, top, right, bottom;
+};
+struct MonitorInformation {
+    uint32_t size;
+    Rectangle monitor, work;
+    uint32_t flags;
+    char device[32]; // Only when `size` says so.
+};
+static_assert(sizeof(MonitorInformation) == 72);
+struct DisplayMode { // DEVMODEA
+    char device[32];
+    uint16_t version, driverVersion, size, extraSize;
+    uint32_t fields;
+    uint8_t position[16];
+    int16_t printer[5];
+    char form[32];
+    uint16_t pixelsPerInch;
+    uint32_t bitsPerPixel, width, height, flags, hertz;
+    uint32_t rest[8];
+};
+static_assert(sizeof(DisplayMode) == 156 && offsetof(DisplayMode, hertz) == 120);
+constexpr char display[] = "\\\\.\\DISPLAY1";
+MSABI void* MonitorFromWindow(void*, uint32_t) { return currentWindow().width ? reinterpret_cast<void*>(1) : failed(errorNotSupported, nullptr); }
+MSABI int32_t GetClientRect(void*, Rectangle* out) {
+    const auto now = currentWindow();
+    if (!now.width) return failed(errorNotSupported, 0);
+    *out = {0, 0, int32_t(now.width), int32_t(now.height)};
+    return 1;
+}
+MSABI int32_t GetMonitorInfoA(void*, MonitorInformation* out) {
+    const auto now = currentWindow();
+    if (!now.width) return failed(errorNotSupported, 0);
+    if (out->size != 72 && out->size != 40) return failed(errorInvalidParameter, 0);
+    out->monitor = out->work = {0, 0, int32_t(now.width), int32_t(now.height)};
+    out->flags = 1; // The primary one.
+    if (out->size == 72) std::memcpy(out->device, display, sizeof display);
+    return 1;
+}
+MSABI int32_t EnumDisplaySettingsA(const char*, uint32_t mode, DisplayMode* out) {
+    const auto now = currentWindow();
+    // Below the "current" and "stored" modes come numbered ones, of which there is one.
+    if (!now.width || (mode && mode < ~1u)) return failed(errorNotSupported, 0);
+    std::memcpy(out->device, display, sizeof display);
+    out->fields = 0x7c0000; // The five below.
+    out->bitsPerPixel = 32, out->width = now.width, out->height = now.height, out->flags = 0, out->hertz = now.hertz;
+    return 1;
+}
+
 // ---- Event tracing: accepted, and nobody listens.
+MSABI uint32_t EventActivityIdControl(uint32_t, void*) { return 0; }
 MSABI uint32_t EventRegister(const void*, void*, void*, uint64_t* handle) { return *handle = 0, 0; }
 MSABI uint32_t EventUnregister(uint64_t) { return 0; }
 MSABI uint32_t EventSetInformation(uint64_t, uint32_t, void*, uint32_t) { return 0; }
 MSABI uint32_t EventWriteTransfer(uint64_t, const void*, const void*, const void*, uint32_t, void*) { return 0; }
 
-#define ENTRY(function) {#function, reinterpret_cast<void*>(&function)}
 const Export table[] = {
-    ENTRY(AcquireSRWLockExclusive), ENTRY(AcquireSRWLockShared), ENTRY(CloseHandle), ENTRY(CreateEventA),
-    ENTRY(CreateEventW), ENTRY(DeleteCriticalSection), ENTRY(DisableThreadLibraryCalls), ENTRY(EnterCriticalSection),
-    ENTRY(EventRegister), ENTRY(EventSetInformation), ENTRY(EventUnregister), ENTRY(EventWriteTransfer),
-    ENTRY(FormatMessageA), ENTRY(FreeLibrary), ENTRY(GetCurrentProcess), ENTRY(GetCurrentProcessId),
-    ENTRY(GetCurrentThreadId), ENTRY(GetLastError), ENTRY(GetModuleFileNameA), ENTRY(GetModuleFileNameW),
-    ENTRY(GetModuleHandleA), ENTRY(GetModuleHandleExA), ENTRY(GetModuleHandleExW), ENTRY(GetModuleHandleW),
-    ENTRY(GetProcAddress), ENTRY(GetProcessHeap), ENTRY(GetStartupInfoW), ENTRY(GetSystemInfo),
-    ENTRY(GetSystemTimeAsFileTime), ENTRY(HeapAlloc), ENTRY(HeapFree), ENTRY(InitOnceBeginInitialize),
-    ENTRY(InitOnceComplete), ENTRY(InitializeCriticalSectionAndSpinCount), ENTRY(InitializeSListHead), ENTRY(IsDebuggerPresent),
-    ENTRY(IsProcessorFeaturePresent), ENTRY(K32EnumProcessModules), ENTRY(K32GetModuleFileNameExW), ENTRY(LeaveCriticalSection),
-    ENTRY(LoadLibraryA), ENTRY(LoadLibraryExA), ENTRY(LoadLibraryExW), ENTRY(LoadLibraryW),
-    ENTRY(LocalFree), ENTRY(MultiByteToWideChar), ENTRY(OutputDebugStringA), ENTRY(OutputDebugStringW),
-    ENTRY(QueryPerformanceCounter), ENTRY(QueryPerformanceFrequency), ENTRY(ReleaseSRWLockExclusive), ENTRY(ReleaseSRWLockShared),
-    ENTRY(ResetEvent), ENTRY(SetEvent), ENTRY(SetLastError), ENTRY(SetUnhandledExceptionFilter),
-    ENTRY(SleepConditionVariableCS), ENTRY(SleepConditionVariableSRW), ENTRY(TerminateProcess), ENTRY(TryAcquireSRWLockExclusive),
-    ENTRY(TryAcquireSRWLockShared), ENTRY(UnhandledExceptionFilter), ENTRY(VirtualProtect), ENTRY(VirtualQuery),
-    ENTRY(WaitForSingleObject), ENTRY(WaitForSingleObjectEx), ENTRY(WakeAllConditionVariable), ENTRY(WakeConditionVariable),
-    ENTRY(WideCharToMultiByte),
+    ENTRY(AcquireSRWLockExclusive), ENTRY(AcquireSRWLockShared), ENTRY(CM_Get_DevNode_PropertyW), ENTRY(CM_Get_Device_ID_ListW),
+    ENTRY(CM_Get_Device_ID_List_SizeW), ENTRY(CM_Locate_DevNodeW), ENTRY(CM_MapCrToWin32Err), ENTRY(CloseHandle), ENTRY(CreateEventA),
+    ENTRY(CreateEventW), ENTRY(DeleteCriticalSection), ENTRY(DisableThreadLibraryCalls), ENTRY(DuplicateHandle),
+    ENTRY(EnterCriticalSection), ENTRY(EnumDisplaySettingsA), ENTRY(EventActivityIdControl), ENTRY(EventRegister),
+    ENTRY(EventSetInformation), ENTRY(EventUnregister), ENTRY(EventWriteTransfer), ENTRY(FindResourceA), ENTRY(FormatMessageA),
+    ENTRY(FreeLibrary), ENTRY(GetClientRect), ENTRY(GetCurrentProcess), ENTRY(GetCurrentProcessId), ENTRY(GetCurrentThreadId),
+    ENTRY(GetExitCodeThread), ENTRY(GetLastError), ENTRY(GetModuleFileNameA), ENTRY(GetModuleFileNameW), ENTRY(GetModuleHandleA),
+    ENTRY(GetModuleHandleExA), ENTRY(GetModuleHandleExW), ENTRY(GetModuleHandleW), ENTRY(GetMonitorInfoA), ENTRY(GetProcAddress),
+    ENTRY(GetProcessHeap), ENTRY(GetStartupInfoW), ENTRY(GetSystemInfo), ENTRY(GetSystemTimeAsFileTime), ENTRY(HeapAlloc), ENTRY(HeapFree),
+    ENTRY(IIDFromString), ENTRY(InitOnceBeginInitialize), ENTRY(InitOnceComplete), ENTRY(InitializeCriticalSectionAndSpinCount),
+    ENTRY(InitializeSListHead), ENTRY(IsDebuggerPresent), ENTRY(IsProcessorFeaturePresent), ENTRY(K32EnumProcessModules),
+    ENTRY(K32GetModuleFileNameExW), ENTRY(LeaveCriticalSection), ENTRY(LoadLibraryA), ENTRY(LoadLibraryExA), ENTRY(LoadLibraryExW),
+    ENTRY(LoadLibraryW), ENTRY(LoadResource), ENTRY(LocalFree), ENTRY(LockResource), ENTRY(MonitorFromWindow), ENTRY(MultiByteToWideChar),
+    ENTRY(OutputDebugStringA), ENTRY(OutputDebugStringW), ENTRY(QueryPerformanceCounter), ENTRY(QueryPerformanceFrequency),
+    ENTRY(RegCloseKey), ENTRY(RegEnumKeyExA), ENTRY(RegGetValueA), ENTRY(RegOpenKeyExA), ENTRY(RegQueryInfoKeyA),
+    ENTRY(ReleaseSRWLockExclusive), ENTRY(ReleaseSRWLockShared), ENTRY(ResetEvent), ENTRY(SetEvent), ENTRY(SetLastError),
+    ENTRY(SetThreadDescription), ENTRY(SetThreadPriority), ENTRY(SetUnhandledExceptionFilter), ENTRY(SetupGetInfDriverStoreLocationW),
+    ENTRY(SizeofResource), ENTRY(SleepConditionVariableCS), ENTRY(SleepConditionVariableSRW), ENTRY(StringFromGUID2),
+    ENTRY(TerminateProcess), ENTRY(TryAcquireSRWLockExclusive), ENTRY(TryAcquireSRWLockShared), ENTRY(UnhandledExceptionFilter),
+    ENTRY(VirtualProtect), ENTRY(VirtualQuery), ENTRY(WaitForSingleObject), ENTRY(WaitForSingleObjectEx), ENTRY(WakeAllConditionVariable),
+    ENTRY(WakeConditionVariable), ENTRY(WideCharToMultiByte), ENTRY(_beginthreadex),
 };
 } // namespace
 
+void setWindow(Window now) {
+    std::lock_guard hold(windowLock);
+    window = now;
+}
 std::span<const Export> win32Exports() { return table; }
 } // namespace sotr::host

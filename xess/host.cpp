@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <asm/prctl.h>
 #include <climits>
-#include <csetjmp>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,12 +16,11 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/lsan_interface.h>
+#endif
 
 namespace sotr::host {
-// Replaced by exceptions.cpp and streams.cpp where they are part of the build.
-[[gnu::weak]] std::span<const Export> exceptionExports() { return {}; }
-[[gnu::weak]] std::span<const Export> streamExports() { return {}; }
-
 namespace {
 constexpr size_t page = 4096, maxModules = 64;
 
@@ -29,7 +28,7 @@ constexpr size_t page = 4096, maxModules = 64;
 struct Directory {
     uint32_t address, size;
 };
-enum { exportTable = 0, importTable = 1, exceptionTable = 3, relocationTable = 5, tlsTable = 9, delayTable = 13 };
+enum { exportTable = 0, importTable = 1, resourceTable = 2, exceptionTable = 3, relocationTable = 5, tlsTable = 9, delayTable = 13 };
 struct Headers {
     uint32_t signature;
     uint16_t machine, sections;
@@ -91,15 +90,20 @@ auto& threads = *new std::vector<Thread*>; // Threads outlive the destructors of
 
 thread_local Thread* self;
 
-struct Guard {
-    jmp_buf target;
-    Guard* outer;
-};
-thread_local Guard* innermost;
-
 void notify(Module& module, uint32_t reason) {
     for (auto callback = module.tlsCallbacks; callback && *callback; ++callback) (*callback)(module.image.base, reason, nullptr);
     if (module.entry && module.threadCalls) module.entry(module.image.base, reason, nullptr);
+}
+
+// A thread begins (2) or ends (3). Windows never runs two of these at once, nor while a DLL starts.
+void tellModules(std::span<Module* const> present, uint32_t reason) {
+    if (present.empty()) return;
+    std::lock_guard lock(loading);
+    for (auto module : present)
+        if (module->state == Module::ready) {
+            auto run = [&] { notify(*module, reason); };
+            guarded([](void* p) { (*static_cast<decltype(run)*>(p))(); }, &run);
+        }
 }
 
 void* threadData(const Module& module) {
@@ -115,9 +119,7 @@ struct ThreadEnd {
     ~ThreadEnd() {
         // Windows does not detach the thread that ends the process either.
         if (!armed || getpid() == gettid()) return;
-        for (auto module : modules())
-            if (module->state == Module::ready)
-                guarded([](void* m) { notify(*static_cast<Module*>(m), 3); }, module);
+        tellModules(modules(), 3);
         {
             std::lock_guard lock(registry);
             std::erase(threads, self);
@@ -132,7 +134,9 @@ thread_local ThreadEnd threadEnd;
 
 // ---- Imports
 [[noreturn]] MSABI void missing(const char* dll, const char* name) {
-    escape((std::string("no stand-in for ") + dll + "!" + name).c_str());
+    char reason[256]; // No std::string: escape() does not come back to free it.
+    std::snprintf(reason, sizeof reason, "no stand-in for %s!%s", dll, name);
+    escape(reason);
 }
 
 struct Traps {
@@ -168,7 +172,7 @@ struct Exports {
     std::mutex lock;
     std::unordered_map<std::string_view, void*> table;
     Exports() {
-        for (auto part : {win32Exports(), crtExports(), exceptionExports(), streamExports()})
+        for (auto part : {win32Exports(), fileExports(), crtExports(), stdioExports(), exceptionExports(), streamExports()})
             for (auto& entry : part) table.emplace(entry.name, entry.address);
     }
 };
@@ -179,19 +183,24 @@ Exports& exports() {
 
 template <class T> T* at(const Module& module, uint64_t address) { return reinterpret_cast<T*>(module.image.base + address); }
 
-void bind(const Module& module, const Headers& headers) {
+void bind(Module& module, const Headers& headers) {
     Traps traps;
     auto directory = [&](int index) { return headers.directories[index].address; };
     auto each = [&](uint32_t dll, uint32_t names, uint32_t addresses, bool trap) {
         auto from = at<uint64_t>(module, names);
         auto to = at<void*>(module, addresses);
         for (; *from; ++from, ++to) {
-            auto ordinal = *from >> 63;
-            auto name = ordinal ? "(an ordinal)" : at<char>(module, *from + 2);
-            if (auto found = ordinal ? nullptr : standIn(name)) *to = found;
+            const char *library = at<char>(module, dll), *name;
+            void* found;
+            if (*from >> 63) { // By number, which we call "some.dll#7".
+                auto& numbered = module.numbered.emplace_front(library + ("#" + std::to_string(*from & 0xffff)));
+                name = numbered.c_str() + std::strlen(library);
+                found = standIn(numbered.c_str());
+            } else found = standIn(name = at<char>(module, *from + 2));
+            if (found) *to = found;
             else if (trap) {
-                *to = traps.add(at<char>(module, dll), name);
-                if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: %s wants %s!%s\n", module.name.c_str(), at<char>(module, dll), name);
+                *to = traps.add(library, name);
+                trace("%s wants %s!%s", module.name.c_str(), library, name);
             }
         }
     };
@@ -285,6 +294,9 @@ const char* map(Module& module) {
     if (memory == MAP_FAILED) return "does not fit in memory";
     auto pages = static_cast<uint8_t*>(memory);
     auto fail = [&](const char* reason) {
+#ifdef __SANITIZE_ADDRESS__
+        if (module.image.base) __lsan_unregister_root_region(memory, span);
+#endif
         munmap(memory, span);
         return reason;
     };
@@ -317,6 +329,9 @@ const char* map(Module& module) {
     }
     module.image.base = base;
     module.image.size = size;
+#ifdef __SANITIZE_ADDRESS__
+    __lsan_register_root_region(pages, span); // Else what only the DLL's data points to counts as leaked.
+#endif
     if (!relocate(module, headers)) return fail("cannot be moved to a free address");
     if (auto [where, length] = headers.directories[exceptionTable]; where)
         module.image.functions = {at<RuntimeFunction>(module, where), length / sizeof(RuntimeFunction)};
@@ -345,14 +360,29 @@ Module* moduleAt(uintptr_t address) {
     return nullptr;
 }
 
+const uint8_t* resources(const Module& module) {
+    auto address = at<Headers>(module, *at<uint32_t>(module, 60))->directories[resourceTable].address;
+    return address ? module.image.base + address : nullptr;
+}
+
 const Image* imageAt(uintptr_t address) {
     auto module = moduleAt(address);
     return module ? &module->image : nullptr;
 }
 
 bool tracing() {
-    static const bool on = [] { auto v = std::getenv("SOTR_TRACE"); return v && !std::strcmp(v, "1"); }();
+    static const bool on = [] { auto v = std::getenv("SOTR_XESS_TRACE"); return v && !std::strcmp(v, "1"); }();
     return on;
+}
+
+void trace(const char* format, ...) {
+    if (!tracing()) return;
+    char line[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(line, sizeof line, format, arguments);
+    va_end(arguments);
+    std::fprintf(stderr, "[SOTR] XeSS: %s\n", line);
 }
 
 void provide(std::span<const Export> more) {
@@ -401,32 +431,12 @@ void enterThread() {
     syscall(SYS_arch_prctl, ARCH_SET_GS, thread);
     self = thread;
     threadEnd.armed = true;
-    for (auto module : present)
-        if (module->state == Module::ready) guarded([](void* m) { notify(*static_cast<Module*>(m), 2); }, module);
+    tellModules(present, 2);
 }
 
 uint32_t& lastError() {
     enterThread();
     return self->lastError;
-}
-
-// Weak like the tables above: exceptions.cpp also cleans up after the exceptions it ends.
-[[gnu::weak]] bool guarded(void (*body)(void*), void* context) {
-    enterThread();
-    struct Scope : Guard {
-        ~Scope() { innermost = outer; }
-    } scope;
-    scope.outer = innermost;
-    if (_setjmp(scope.target)) return false;
-    innermost = &scope;
-    body(context);
-    return true;
-}
-
-[[gnu::weak]] void escape(const char* reason) {
-    std::fprintf(stderr, "[SOTR] XeSS: %s\n", reason);
-    if (!innermost) std::abort();
-    _longjmp(innermost->target, 1);
 }
 
 Module* load(const char* path) {
@@ -476,7 +486,7 @@ Module* load(const char* path) {
         &start);
     module->state = start.accepted ? Module::ready : Module::failed;
     if (!start.accepted) return refuse("refused to start", 1114); // ERROR_DLL_INIT_FAILED
-    if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: %s is at %p\n", resolved, static_cast<void*>(module->image.base));
+    trace("%s is at %p", resolved, static_cast<void*>(module->image.base));
     return module;
 }
 
@@ -484,12 +494,21 @@ void* symbol(Module* module, const char* name) {
     auto headers = at<Headers>(*module, *at<uint32_t>(*module, 60));
     auto [start, size] = headers->directories[exportTable];
     if (!start) return nullptr;
-    auto directory = at<ExportDirectory>(*module, start);
-    auto names = at<uint32_t>(*module, directory->names);
-    auto end = names + directory->nameCount; // Sorted, by the format's rules.
-    auto found = std::lower_bound(names, end, name, [&](uint32_t entry, const char* wanted) { return std::strcmp(at<char>(*module, entry), wanted) < 0; });
-    if (found == end || std::strcmp(at<char>(*module, *found), name)) return nullptr;
-    auto address = at<uint32_t>(*module, directory->functions)[at<uint16_t>(*module, directory->ordinals)[found - names]];
+    // Linkers put the table anywhere, also at odd addresses.
+    auto read = [&]<class T>(T, uint64_t where) {
+        T value;
+        std::memcpy(&value, module->image.base + where, sizeof value);
+        return value;
+    };
+    const auto directory = read(ExportDirectory{}, start);
+    uint32_t first = 0, last = directory.nameCount; // The names are sorted, by the format's rules.
+    while (first < last) {
+        const uint32_t middle = (first + last) / 2;
+        if (std::strcmp(at<char>(*module, read(0u, directory.names + 4ull * middle)), name) < 0) first = middle + 1;
+        else last = middle;
+    }
+    if (first == directory.nameCount || std::strcmp(at<char>(*module, read(0u, directory.names + 4ull * first)), name)) return nullptr;
+    const auto address = read(0u, directory.functions + 4ull * read(uint16_t(0), directory.ordinals + 2ull * first));
     // An address inside the directory names another DLL's function. XeSS has none.
     return !address || address - start < size ? nullptr : at<void>(*module, address);
 }
