@@ -1,5 +1,5 @@
 #include "../exceptions.hpp"
-#include "../win32.hpp"
+#include "check.hpp"
 #include "exceptions_test.hpp"
 
 #include <chrono>
@@ -17,10 +17,6 @@
 #include <utility>
 #include <vector>
 
-#define CHECK(condition) \
-    if (!(condition)) std::printf("line %d: %s\n", __LINE__, #condition), std::exit(1)
-
-using namespace sotr;
 thread_local std::string trace;
 thread_local int live = 0;
 std::atomic<int> allocations = 0;
@@ -376,7 +372,7 @@ int main(int count, char** arguments) {
             for (int i = 0; i < 20; i++) scenarios(module, expected);
             CHECK(mallinfo2().uordblks <= used + 4096 && !allocations);
             std::vector<std::thread> threads;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 8; i++)
                 threads.emplace_back([&] {
                     inDll = true;
                     for (int r = 0; r < 20; r++) scenarios(module, expected);

@@ -165,6 +165,61 @@ API void givesUp() { // Not an exception: the stream must not swallow it.
     out << 1;
     testNote("wrong", 0);
 }
+IMPORT size_t fwrite(const void*, size_t, size_t, FILE*);
+IMPORT size_t fread(void*, size_t, size_t, FILE*);
+IMPORT int fclose(FILE*);
+struct File : std::streambuf { // As std::filebuf, with a buffer of its own.
+    FILE* file;
+    char buffer[16];
+    File(const char* path, int mode) : file(std::_Fiopen(path, mode, 64)) {}
+    ~File() override {
+        sync();
+        if (file) fclose(file);
+    }
+    int overflow(int c) override {
+        if (sync()) return -1;
+        setp(buffer, buffer, buffer + sizeof(buffer));
+        *_Pninc() = char(c);
+        return c;
+    }
+    int sync() override {
+        const size_t size = size_t(pptr() - pbase());
+        const bool whole = !size || fwrite(pbase(), 1, size, file) == size;
+        setp(buffer, buffer, buffer);
+        return whole ? 0 : -1;
+    }
+    int underflow() override {
+        const size_t size = fread(buffer, 1, sizeof(buffer), file);
+        setg(buffer, buffer, buffer + size);
+        return size ? static_cast<unsigned char>(buffer[0]) : -1;
+    }
+};
+API void roundTrip(int) { // Numbers into a text, into a file, and back.
+    Output text;
+    for (int i = 0; i < 100; i++) text << i * i - 50 << " " << i * 0.25f << (i % 10 == 9 ? "\n" : "; ");
+    const char* const expected = text.memory.text();
+    long long size = 0;
+    while (expected[size]) size++;
+    {
+        File file("streams_round_trip.txt", std::ios_base::out | std::ios_base::binary);
+        Plain out(&file);
+        out.write(expected, size).flush();
+        testNote("written", out.good() && size > 1000);
+    }
+    File file("streams_round_trip.txt", std::ios_base::in | std::ios_base::binary);
+    struct In : std::iostream {
+        explicit In(std::streambuf* buffer) : std::iostream(buffer) {}
+    } in(&file);
+    char* const copy = static_cast<char*>(operator new(4096));
+    in.read(copy, 4096);
+    bool same = in.gcount() == size;
+    for (long long i = 0; same && i < size; i++) same = copy[i] == expected[i];
+    testNote("read", same);
+    testNote("end", in.rdstate());
+    copy[24] = 0;
+    testNote(copy, 0);
+    operator delete(copy);
+}
 API void benchmark(int count) {
     for (int i = 0; i < count; i++) {
         char room[64];
