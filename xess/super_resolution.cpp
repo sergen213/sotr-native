@@ -21,8 +21,8 @@ template <class R, class... A> struct Entry<R(A...)> {
 };
 #define FUNCTIONS(X) \
     X(xessGetVersion) X(xessVKGetRequiredInstanceExtensions) X(xessVKGetRequiredDeviceExtensions) X(xessVKGetRequiredDeviceFeatures) \
-    X(xessVKCreateContext) X(xessDestroyContext) X(xessSetLoggingCallback) X(xessGetOptimalInputResolution) X(xessVKBuildPipelines) \
-    X(xessGetPipelineBuildStatus) X(xessVKInit) X(xessSetVelocityScale) X(xessVKExecute)
+    X(xessVKCreateContext) X(xessDestroyContext) X(xessSetLoggingCallback) X(xessGetOptimalInputResolution) \
+    X(xessVKInit) X(xessSetVelocityScale) X(xessVKExecute)
 struct {
 #define X(name) Entry<decltype(::name)> name;
     FUNCTIONS(X)
@@ -88,7 +88,6 @@ int Xess::needs(const Device& device, Needs& needs) {
 }
 
 Xess::~Xess() {
-    if (uploader.joinable()) uploader.join();
     if (context) dll.xessDestroyContext(context);
 }
 
@@ -113,40 +112,10 @@ int Xess::sizes(VkExtent2D output, Quality quality, Sizes& sizes) const {
 }
 
 int Xess::create(const Device& device, VkExtent2D from, VkExtent2D to) {
-    if (state != Closed) return XESS_RESULT_ERROR_WRONG_CALL_ORDER;
+    if (render.width) return XESS_RESULT_ERROR_WRONG_CALL_ORDER;
     int result = open(device);
     if (result < 0) return result;
     render = from, output = to;
-    result = dll.xessVKBuildPipelines(context, VK_NULL_HANDLE, false, flags);
-    state = result < 0 ? Failed : Building;
-    return result;
-}
-
-int Xess::ready() {
-    if (state == Uploading) {
-        if (!uploaded.load(std::memory_order_acquire)) return 0;
-        uploader.join();
-        state = uploadResult < 0 ? Failed : Ready;
-        return uploadResult < 0 ? uploadResult : 1;
-    }
-    if (state != Building) return state == Ready ? 1 : XESS_RESULT_ERROR_UNINITIALIZED;
-    const int result = dll.xessGetPipelineBuildStatus(context);
-    if (result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS) return 0;
-    if (result < 0) {
-        state = Failed;
-        return result;
-    }
-    // Never on the caller's thread: it waits for all the work that is already on the queue, and some of
-    // that may itself wait for the caller to go on.
-    state = Uploading;
-    uploader = std::thread([this] {
-        uploadResult = upload();
-        uploaded.store(true, std::memory_order_release);
-    });
-    return 0;
-}
-
-int Xess::upload() {
     xess_vk_init_params_t init{};
     init.outputResolution = {output.width, output.height};
     init.initFlags = flags;
@@ -158,13 +127,15 @@ int Xess::upload() {
             init.qualitySetting = xess_quality_settings_t(setting);
     }
     if (!init.qualitySetting) return XESS_RESULT_ERROR_INVALID_ARGUMENT;
-    const int result = dll.xessVKInit(context, &init);
-    return result < 0 ? result : dll.xessSetVelocityScale(context, float(render.width), float(render.height));
+    result = dll.xessVKInit(context, &init);
+    if (result >= 0) result = dll.xessSetVelocityScale(context, float(render.width), float(render.height));
+    ready = result >= 0;
+    return result;
 }
 
 int Xess::dispatch(VkCommandBuffer cmd, const TemporalFrame& frame, const Image& color, const Image& depth, const Image& motion,
                    const Image& target, bool reset) {
-    if (state != Ready) return XESS_RESULT_ERROR_UNINITIALIZED;
+    if (!ready) return XESS_RESULT_ERROR_UNINITIALIZED;
     // The DLL looks at the handles only.
     const auto fits = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
     if (!fits(color.size, render) || !fits(depth.size, render) || !fits(motion.size, render) || !fits(target.size, output))

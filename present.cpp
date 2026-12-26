@@ -361,7 +361,8 @@ VkResult prepareCopies(const Device &d, VkSwapchainKHR chain, uint32_t family, b
 
 // Keep all Vulkan calls downstream, including both presentations through MangoHud.
 // The worker never holds a queue or swapchain lock while waiting for the GPU or the midpoint.
-std::mutex queueAccess, wsi;
+std::recursive_mutex queueAccess; // The thread with a QuietQueue goes on submitting.
+std::mutex wsi;
 struct Pending {
     VkDevice device{};
     VkQueue queue{};
@@ -813,6 +814,16 @@ PFN_vkVoidFunction presentationProc(const char *n) {
 
 VkResult presentAlone(VkQueue queue, const VkPresentInfoKHR *info) { return queueCall<vkQueuePresentKHR>(queue, info); }
 VkResult waitForDevice(VkDevice device) { return waitIdle<vkDeviceWaitIdle>(device); }
+
+QuietQueue::QuietQueue(VkDevice device) {
+    std::unique_lock lock(wsi);
+    changed.wait(lock, [] { return !pending.busy; });
+    // No new pair can start without the queue.
+    queueAccess.lock();
+    lock.unlock();
+    vkDeviceWaitIdle(device);
+}
+QuietQueue::~QuietQueue() { queueAccess.unlock(); }
 
 PFN_vkVoidFunction VKAPI_PTR sharedDeviceProc(VkDevice device, const char *name) {
     // Not a submission of the game.

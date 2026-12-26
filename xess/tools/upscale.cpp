@@ -485,17 +485,13 @@ Score run(Gpu& gpu, const Options& options) {
     if (xess) {
         const auto start = std::chrono::steady_clock::now();
         const auto passed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
-        // Create on one thread, ask on another, record on a third: the game's layer promises no particular one.
+        // Create on one thread and record on another: the game's layer promises no particular one.
         int result = 0;
         phase = "create()";
         std::thread([&] { caller = std::this_thread::get_id(), result = scaler.create(gpu.layer, render, output); }).join();
-        phase = "ready()";
         caller = std::this_thread::get_id();
-        const auto created = passed();
-        double asked = 0;
-        while (result >= 0 && (asked = passed(), !(result = scaler.ready())) && passed() < 10000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        std::printf("XeSS %ux%u -> %ux%u: %d, created in %.1f ms, ready after %.1f ms, the last %.1f of them in ready()\n", render.width, render.height, output.width, output.height, result, created, passed(), passed() - asked);
-        if (result <= 0) return gpu.release(), Score{};
+        std::printf("XeSS %ux%u -> %ux%u: %d, ready after %.1f ms\n", render.width, render.height, output.width, output.height, result, passed());
+        if (result < 0) return gpu.release(), Score{};
     }
     gpu.milliseconds.clear();
     std::vector<int16_t> error(options.judge ? bytes : 0); // Of the last judged frame.

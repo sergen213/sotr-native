@@ -240,6 +240,7 @@ struct Temporal {
             Device shared = device;
             shared.deviceProc = sharedDeviceProc;
             xess = std::make_unique<Xess>();
+            const QuietQueue quiet(device.device);
             checkXess(xess->create(shared, render, display), "create XeSS upscaler");
             return;
         }
@@ -436,12 +437,6 @@ struct Temporal {
     Output dispatch(VkCommandBuffer cmd, const TemporalFrame& frame) {
         const auto render = frame.color.size;
         const auto display = frame.outputSize;
-        // Its pipelines are built in the background. The game's own TAA shows until then.
-        if (xess) {
-            const int ready = xess->ready();
-            checkXess(ready, "prepare XeSS upscaler");
-            if (!ready) return {};
-        }
         if (frame.generator == FsrGenerator && !interpolation) createGeneration(render, display);
         FfxFsr3UpscalerDispatchDescription up{};
         up.commandList = ffxGetCommandListVK(cmd);

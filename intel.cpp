@@ -3,7 +3,6 @@
 #include "xess/d3d12.hpp"
 #include "xess/latency.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <dlfcn.h>
@@ -13,6 +12,7 @@
 
 namespace sotr {
 namespace {
+using Clock = std::chrono::steady_clock;
 std::string find(const char* file) {
     Dl_info self{};
     if (!dladdr(reinterpret_cast<void*>(&stopIntel), &self)) return {};
@@ -35,10 +35,11 @@ struct Session { // Released from the bottom up.
     Xell xell;
     std::unique_ptr<FrameGeneration> frames;
     VkExtent2D output{}, render{};
-    std::atomic<bool> ready{};
-    std::jthread starter; // Making a D3D12 device takes too long for a frame.
+    bool ready{};
 
-    std::string start(const Device& device, uint32_t hertz, std::stop_token stop) {
+    // Empty when it runs, otherwise the reason.
+    std::string start(const Device& device, uint32_t hertz) {
+        using State = FrameGeneration::State;
         const auto& folder = intelFolder();
         std::string why;
         d3d12 = D3d12::create(device, library().c_str(), why);
@@ -46,9 +47,9 @@ struct Session { // Released from the bottom up.
         if (!Xell::load(folder.c_str())) return "libxell.dll cannot be loaded";
         if (const int r = xell.create(d3d12->device()); r < 0) return Xell::reason(r);
         frames = std::make_unique<FrameGeneration>(d3d12.get(), xell.context(), folder.c_str(), output, render, false, hertz);
-        while (frames->state() == FrameGeneration::State::Starting && !stop.stop_requested())
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        if (frames->state() == FrameGeneration::State::Failed) return frames->reason();
+        const auto limit = Clock::now() + std::chrono::seconds(10);
+        while (frames->state() == State::Starting && Clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (frames->state() != State::Ready) return frames->state() == State::Failed ? frames->reason() : "it did not start within 10 seconds";
         if (const int r = xell.setMode(true, 0); r < 0) return Xell::reason(r);
         return {};
     }
@@ -71,25 +72,25 @@ void startIntel(const Device& device, VkExtent2D output, VkExtent2D render, uint
     session = std::make_unique<Session>();
     session->output = output;
     session->render = render;
-    session->starter = std::jthread([device, hertz, s = session.get()](std::stop_token stop) {
-        const auto begin = std::chrono::steady_clock::now();
-        const auto why = s->start(device, hertz, stop);
-        if (stop.stop_requested()) return;
-        if (why.empty()) {
-            const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - begin;
-            std::fprintf(stderr, "[SOTR] XeSS frame generation with XeLL %s: ready after %.0f ms\n", Xell::version(), took.count());
-            useXell(&s->xell);
-            s->ready = true;
-        } else {
-            std::fprintf(stderr, "[SOTR] XeSS frame generation is not available: %s\n", why.c_str());
-            withdraw(Generation, XessGenerator);
-        }
-    });
+    const auto begin = Clock::now();
+    std::string why;
+    {
+        const QuietQueue quiet(device.device);
+        why = session->start(device, hertz);
+    }
+    if (why.empty()) {
+        const std::chrono::duration<double, std::milli> took = Clock::now() - begin;
+        std::fprintf(stderr, "[SOTR] XeSS frame generation with XeLL %s: ready after %.0f ms\n", Xell::version(), took.count());
+        useXell(&session->xell);
+        session->ready = true;
+    } else {
+        std::fprintf(stderr, "[SOTR] XeSS frame generation is not available: %s\n", why.c_str());
+        withdraw(Generation, XessGenerator);
+    }
 }
 FrameGeneration* intelFrames() { return session && session->ready ? session->frames.get() : nullptr; }
 void stopIntel() {
     if (!session) return;
-    session->starter = {};
     useXell(nullptr);
     // A thread that hangs in the DLL or the driver keeps what it uses.
     if (session->frames && !session->frames->finish()) (void)session.release();

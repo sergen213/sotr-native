@@ -105,6 +105,14 @@ PFN_vkVoidFunction presentationProc(const char*);
 // The worker, the game and libraries share one queue, so nobody may use it without going through here.
 VkResult presentAlone(VkQueue, const VkPresentInfoKHR*);
 VkResult waitForDevice(VkDevice);
+// While one exists the GPU has nothing to do, and only this thread gets to the queue. XeSS is built that way:
+// the GPU hung twice, for reasons unknown, in a frame during which it built its pipelines on 15 threads.
+struct QuietQueue {
+    explicit QuietQueue(VkDevice);
+    ~QuietQueue();
+    QuietQueue(const QuietQueue&) = delete;
+    QuietQueue& operator=(const QuietQueue&) = delete;
+};
 VkResult finishFrame(VkQueue); // Before endFrame().
 VkResult drainPresentation();
 // For anything released later than it was last used. Keep frameValue() while recording that use;
