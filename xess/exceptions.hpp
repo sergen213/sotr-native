@@ -33,11 +33,16 @@ enum Register { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9 };
         "sub $0x4D8,%rsp\ncall sotr_save_context\nmov %rsp,%rdi\ncall " #target "\nmov %rsp,%rdi\n"                    \
         "jmp sotr_load_context\n.size " #name ",.-" #name "\n.popsection")
 
-// std::exception as the DLLs lay it out, and its classes that the stand-ins throw themselves.
+// std::exception as the DLLs lay it out, and the classes that the stand-ins throw themselves.
 struct StdException {
     void* const* vtable;
     const char* text;
     bool owned;
+};
+// The larger ones: std::system_error, future_error and, without the category, regex_error.
+struct StdError : StdException {
+    int32_t value;
+    const void* category;
 };
 struct StdClass {
     // `name` is Microsoft's decorated name. Every class has one parent at offset 0, down to std::exception.
@@ -77,17 +82,25 @@ struct StdClass {
     void* table[3]{}; // The locator, the destructor and what().
     const StdClass* parent;
 };
-// The copy constructor of one class: a copy made for a handler of a base class becomes that base class.
-void copyText(const StdException* from, StdException* to);
-template <StdClass& Class>
-MSABI void* copyStd(StdException* to, const StdException* from) {
-    copyText(from, to);
-    to->vtable = Class.vtable();
-    return to;
-}
+extern StdClass badAlloc, badFunctionCall, lengthError, outOfRange, invalidArgument, systemError, iosFailure, futureError, regexError;
 
-// Throws from the stand-in whose caller has these registers. The text is not copied.
-[[noreturn]] void throwStd(const Context* caller, const StdClass&, const char* text);
-[[noreturn]] void throwCxx(const Context* caller, void* object, const void* throwInfo);
+// Throws from the stand-in whose caller has these registers. The text is copied.
+[[noreturn]] void throwStd(const Context* caller, const StdClass&, const char* text, int32_t value = 0, const void* category = nullptr);
+[[noreturn]] void throwAgain(const Context* caller); // throw;
 bool uncaughtException(); // A C++ exception of this thread is on its way to its handler.
+
+struct ExceptionPointers { // std::exception_ptr: 16 bytes, of which only we know the meaning.
+    struct Stored* stored = nullptr;
+    void* unused = nullptr;
+};
+void forget(ExceptionPointers&);
+[[noreturn]] void rethrow(const Context* caller, ExceptionPointers& taken); // Empties the pointer.
+
+// Runs body(context), which calls into a DLL. An exception that the DLL does not catch lands in `caught`: false.
+// escape() does not stop here, it still ends the guarded() call around this.
+bool attempt(void (*body)(void*), void* context, ExceptionPointers& caught);
+template <class F>
+bool attempt(F&& body, ExceptionPointers& caught) {
+    return attempt([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &body, caught);
+}
 } // namespace sotr::host
