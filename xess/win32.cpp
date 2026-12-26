@@ -279,9 +279,10 @@ int64_t now(clockid_t clock) {
     clock_gettime(clock, &time);
     return time.tv_sec * 1'000'000'000ll + time.tv_nsec;
 }
-// In nanoseconds, like the clock calibration of our D3D12, which XeLL compares it with.
-MSABI int32_t QueryPerformanceCounter(int64_t* out) { return *out = now(CLOCK_MONOTONIC), 1; }
-MSABI int32_t QueryPerformanceFrequency(int64_t* out) { return *out = 1'000'000'000, 1; }
+// Windows' 10 MHz: with a faster counter xellSleep never returns. The C++ library's _Query_perf_* and the clock
+// calibration of our D3D12, which XeLL compares it with, must keep the same unit.
+MSABI int32_t QueryPerformanceCounter(int64_t* out) { return *out = now(CLOCK_MONOTONIC) / 100, 1; }
+MSABI int32_t QueryPerformanceFrequency(int64_t* out) { return *out = 10'000'000, 1; }
 MSABI void GetSystemTimeAsFileTime(uint32_t* out) {
     const auto time = now(CLOCK_REALTIME) / 100 + 116444736000000000ll; // In 100 ns since 1601.
     std::memcpy(out, &time, 8);
