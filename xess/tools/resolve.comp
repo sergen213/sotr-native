@@ -1,0 +1,79 @@
+#version 450
+// What the tool does to images besides rendering the scene. One of BILINEAR, TEMPORAL and DISPLAY.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D colorIn;
+layout(binding = 1) uniform sampler2D depthIn;
+layout(binding = 2) uniform sampler2D motionIn;
+layout(binding = 3) uniform sampler2D historyIn;
+layout(binding = 4) writeonly uniform image2D colorOut;
+layout(binding = 5) writeonly uniform image2D historyOut;
+layout(binding = 6) writeonly buffer Pixels { uint pixels[]; };
+layout(push_constant) uniform Push {
+    vec2 size;        // Of the result.
+    vec2 jitter;      // As the scene got it.
+    vec2 motionScale; // 1 for the right signs.
+    uint mode;        // TEMPORAL: 0 usual, 1 forgets the past, 2 nothing ever moves. DISPLAY: 0 colour, 1 depth, 2 motion.
+};
+
+vec3 compress(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+// Catmull-Rom in nine linear taps: plain linear would blur the past a little more in every frame.
+vec4 sharp(sampler2D image, vec2 uv) {
+    vec2 size = vec2(textureSize(image, 0)), at = uv * size, middle = floor(at - 0.5) + 0.5, f = at - middle;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), both = w1 + w2;
+    vec2 where[3] = vec2[]((middle - 1.0) / size, (middle + w2 / both) / size, (middle + 2.0) / size), much[3] = vec2[](w0, both, w3);
+    vec4 sum = vec4(0);
+    for (int y = 0; y < 3; ++y) for (int x = 0; x < 3; ++x)
+        sum += textureLod(image, vec2(where[x].x, where[y].y), 0.0) * much[x].x * much[y].y;
+    return sum;
+}
+vec3 expand(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4); }
+
+void main() {
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    const vec2 uv = (vec2(at) + 0.5) / size;
+#ifdef DISPLAY
+    vec4 v = texelFetch(colorIn, at, 0);
+    vec3 c = mode == 0u ? v.rgb / (1.0 + v.rgb) : mode == 1u ? vec3(1.0 - v.r) * 8.0 : 0.5 + vec3(v.rg, 0.0) * 20.0;
+    c = clamp(c, 0.0, 1.0);
+    if (mode == 0u) c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+    pixels[at.y * int(size.x) + at.x] = packUnorm4x8(vec4(c, 1.0));
+#else
+    // The jitter moved the picture, so look for this pixel where it went.
+    const vec2 render = vec2(textureSize(colorIn, 0)), moved = uv * render + jitter;
+#ifdef BILINEAR
+    imageStore(colorOut, at, vec4(textureLod(colorIn, moved / render, 0.0).rgb, 1.0));
+#else
+    // The simplest accumulation that uses every input. It is there to prove their conventions, not to look good.
+    const vec2 scale = size / render;
+    vec3 sum = vec3(0), mean = vec3(0), square = vec3(0);
+    float weights = 0.0, trust = 0.0, nearest = 2.0;
+    vec2 motion = vec2(0);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec2 from = clamp(ivec2(moved) + ivec2(x, y), ivec2(0), ivec2(render) - 1);
+        vec3 c = compress(texelFetch(colorIn, from, 0).rgb);
+        vec2 away = (vec2(from) + 0.5 - moved) * scale;
+        float w = exp(-1.5 * dot(away, away)) + 1e-6;
+        sum += c * w; weights += w; trust = max(trust, w);
+        mean += c / 9.0; square += c * c / 9.0;
+        float depth = texelFetch(depthIn, from, 0).r;
+        if (depth < nearest) nearest = depth, motion = texelFetch(motionIn, from, 0).rg;
+    }
+    vec3 now = sum / weights, spread = sqrt(max(square - mean * mean, 0.0));
+    vec2 past = uv + motion * motionScale;
+    vec4 history = sharp(historyIn, past);
+    bool lost = mode == 1u || any(lessThan(past, vec2(0))) || any(greaterThan(past, vec2(1)));
+    float known = lost ? 0.0 : history.a;
+    if (mode == 0u) { // The past may show something else: keep what the neighbours allow, and believe it less.
+        vec3 allowed = clamp(history.rgb, mean - spread, mean + spread);
+        known = min(known, 12.0) * exp(-20.0 * distance(allowed, history.rgb));
+        history.rgb = allowed;
+    }
+    // Without samples near this pixel the past counts more than a blur of its neighbours.
+    vec3 c = mix(history.rgb, now, trust / (known + trust));
+    imageStore(historyOut, at, vec4(c, known + trust));
+    imageStore(colorOut, at, vec4(expand(c), 1.0));
+#endif
+#endif
+}
