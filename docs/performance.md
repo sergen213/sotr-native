@@ -43,16 +43,16 @@ The raw numbers are in [performance.json](performance.json).
 
 ## Global illumination and reflections
 
-Both are off by default and then cost nothing: four runs with and without this code differ by less than the runs themselves. This is what they add to a frame, on and off alternating in one session, FSR 4.1.2 INT8 Quality, Ray-Traced Shadows on Ultra, RADV Mesa 26.3.3:
+Both are off by default and then cost nothing: with and without this code, the benchmark runs at the same speed within 1%. This is what they add to a frame, on and off alternating in one session, FSR 4.1.2 INT8 Quality, Ray-Traced Shadows on Ultra, RADV Mesa 26.3.3:
 
 | Global Illumination | Reflections | Cozumel | Jungle | Overlook | Village | Market |
 |---|---|---|---|---|---|---|
-| Medium | On | 2.3 ms | 2.9 ms | 1.4 ms | 2.3 ms | 2.3 ms |
-| High | Off | 1.7 ms | 2.5 ms | 1.2 ms | 2.3 ms | 2.2 ms |
-| High | On | 2.4 ms | 3.1 ms | 1.4 ms | 2.6 ms | 2.4 ms |
-| Ultra | On | 3.1 ms | 4.7 ms | 1.6 ms | 3.0 ms | 3.2 ms |
+| Medium | On | 2.6 ms | 3.3 ms | 1.6 ms | 2.5 ms | 2.7 ms |
+| High | Off | 2.6 ms | 3.0 ms | 1.4 ms | 2.3 ms | 2.5 ms |
+| High | On | 3.1 ms | 3.6 ms | 1.7 ms | 2.7 ms | 2.9 ms |
+| Ultra | On | 3.5 ms | 5.7 ms | 1.9 ms | 3.2 ms | 3.7 ms |
 
-A game that ran at 100 FPS runs at 80 with High and reflections if they add 2.4 ms. About half of the time goes into rays, most of all between leaves. The rest is the same at every level: smoothing 0.8 ms, placing up to 8,000 objects in the level 0.3 ms.
+Medium is the mean of 8 runs, the other rows are one run each: ±0.6 ms in Cozumel, ±0.3 ms or less elsewhere. A game that ran at 100 FPS runs at 77 if they add 3 ms. A third to two thirds of the time goes into rays, most of all between leaves. The rest is about the same at every level: smoothing 0.8 to 1.0 ms, placing several thousand objects in the level 0.2 to 0.5 ms.
 
 ## Changes, one by one
 
