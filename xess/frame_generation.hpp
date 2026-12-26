@@ -41,10 +41,15 @@ public:
         const char* reason; // None: why.
     };
 
-    // Returns at once; state() tells how it went. `latency` belongs to a Xell on the same D3d12, which has to be
+    // Returns at once; state() tells how it went. Without D3D12, a DLL or support by the GPU that is Failed with a
+    // reason(), and everything below stays harmless: acquire() gives nothing. `latency` belongs to a Xell on the same D3d12, which has to be
     // switched on before the first submit() and to outlive this. `folder` holds libxess_fg.dll.
-    FrameGeneration(D3d12&, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
-    ~FrameGeneration(); // The game's GPU work on the slots has to be done.
+    FrameGeneration(D3d12*, _xell_context_handle_t* latency, const char* folder, VkExtent2D output, VkExtent2D render, bool reversedDepth, uint32_t hertz);
+    // The game's GPU work on the slots has to be done, and no other call may still run. When the thread hangs in the
+    // DLL or the driver, everything it uses stays allocated for good: call finish() first and then keep the D3d12
+    // and the Xell alive as well.
+    ~FrameGeneration();
+    bool finish(uint64_t nanoseconds = 2'000'000'000); // Ends the thread. False: it hangs. Nothing else works after it.
     FrameGeneration(const FrameGeneration&) = delete;
     FrameGeneration& operator=(const FrameGeneration&) = delete;
 
@@ -54,12 +59,13 @@ public:
     VkSemaphore inputs() const;
     VkSemaphore outputs() const;
 
-    // None of these block, any thread.
+    // None of these block. Any thread, at the same time, as long as submit() and skip() keep the order of the frames.
     Slot* acquire(); // Null: all in use.
     void submit(Slot*, const Frame&); // After the queue submission that signals `value`.
     void skip(uint32_t number); // For a frame without a slot, as XeLL needs every number. Costs the next one its result.
     // The GPU no longer reads `generated`. Also gives back a slot that was never submitted, whether its value was
-    // signalled or not. Its pictures may then still be written: let the next commands wait for those writes.
+    // signalled or not. Its pictures may then still be written: let the next commands wait for those writes. One that
+    // is still Pending comes back into use when the thread is through with it.
     void release(Slot*);
     // Waits up to this long for more than Pending.
     Result result(Slot*, uint64_t nanoseconds = 0);

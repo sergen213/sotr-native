@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <time.h>
@@ -84,6 +86,23 @@ double cpuTime() { // Of all threads, in ms.
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
     return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
 }
+double videoMemory() { // Of this process, in MB, as the kernel counts it.
+    double kilobytes = 0;
+    std::vector<std::string> seen;
+    for (auto& entry : std::filesystem::directory_iterator("/proc/self/fdinfo")) {
+        std::ifstream file(entry.path());
+        std::string line, client;
+        double here = 0;
+        while (std::getline(file, line)) {
+            if (line.starts_with("drm-client-id:")) client = line;
+            if (line.starts_with("drm-memory-vram:")) here = std::strtod(line.c_str() + 16, nullptr);
+        }
+        if (client.empty() || std::find(seen.begin(), seen.end(), client) != seen.end()) continue;
+        seen.push_back(client);
+        kilobytes += here;
+    }
+    return kilobytes / 1024;
+}
 double median(std::vector<double> v, double at = 0.5) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
@@ -98,8 +117,7 @@ FrameGeneration::Frame describe(uint32_t number, bool cut, float milliseconds) {
     frame.milliseconds = milliseconds;
     frame.cut = cut;
     return frame;
-}
-// `from` holds colour, depth and motion one after the other.
+}// `from` holds colour, depth and motion one after the other.
 void fill(const Headless& game, VkCommandBuffer cb, VkBuffer from, const FrameGeneration::Slot& slot) {
     const Image* pictures[]{&slot.color, &slot.depth, &slot.motion};
     VkImageMemoryBarrier2 before[3], after[3];
@@ -118,10 +136,61 @@ void fill(const Headless& game, VkCommandBuffer cb, VkBuffer from, const FrameGe
     }
     barrier(cb, {}, after);
 }
+
+// As a player who switches it on and off in the menu, each time with another render size.
+bool cycle(const Headless& game, const char* folder, const char* library, VkExtent2D output, int number) {
+    const VkExtent2D render{output.width * uint32_t(50 + number % 3 * 17) / 100, output.height * uint32_t(50 + number % 3 * 17) / 100};
+    auto blank = game.buffer((VkDeviceSize(output.width) * output.height + 2 * VkDeviceSize(render.width) * render.height) * 4);
+    const auto cb = game.commands();
+    const double before = videoMemory(), start = now();
+    std::string why;
+    auto dx = D3d12::create(game.gpu, library, why);
+    if (!dx) return std::printf("cycle %d: %s\n", number, why.c_str()), false;
+    const double device = now();
+    Xell xell;
+    if (!Xell::load(folder) || xell.create(dx->device())) return std::printf("cycle %d: no XeLL\n", number), false;
+    const double latency = now();
+    auto fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder, output, render, true, 120);
+    while (fg->state() == FrameGeneration::State::Starting) usleep(100);
+    const double ready = now();
+    if (fg->state() == FrameGeneration::State::Failed) return std::printf("cycle %d: %s\n", number, fg->reason()), false;
+    xell.setMode(true, 0);
+    int generated = 0;
+    for (uint32_t i = 1; i <= 10; i++) {
+        if (i == 5) { // A frame that the layer drops, and one whose slot it gives back unused.
+            fg->release(fg->acquire());
+            fg->skip(i);
+            continue;
+        }
+        const auto slot = fg->acquire();
+        if (!slot) return std::printf("cycle %d: no free slot\n", number), false;
+        game.submit(cb, [&](VkCommandBuffer cb) { fill(game, cb, blank.buffer, *slot); }, fg->inputs(), slot->value);
+        fg->submit(slot, describe(i, false, 8));
+        const auto result = fg->result(slot, 1'000'000'000);
+        if (result.state == FrameGeneration::Result::Pending || !game.wait(fg->inputs(), slot->value)) return std::printf("cycle %d: frame %u hangs\n", number, i), false;
+        if (result.state == FrameGeneration::Result::Ready) {
+            if (!game.wait(fg->outputs(), result.value)) return std::printf("cycle %d: picture %u never finishes\n", number, i), false;
+            generated++;
+        }
+        VK_TRY(vkQueueWaitIdle(game.queue));
+        fg->release(slot);
+        usleep(2000); // So that D3D12 has let go of the slot, too.
+    }
+    const double used = videoMemory(), stop = now();
+    fg.reset();
+    const double stopped = now();
+    xell.destroy();
+    dx.reset();
+    const double gone = now();
+    std::printf("cycle %d, render size %ux%u: D3D12 %.1f ms, XeLL %.1f ms, constructor to Ready %.1f ms; %d of 10 generated; destructor %.1f ms, XeLL and D3D12 %.1f ms; video memory %.0f MB, before %.0f, after %.0f\n",
+                number, render.width, render.height, device - start, latency - device, ready - latency, generated, stopped - stop, gone - stopped, used - before, before, videoMemory());
+    game.destroy(blank);
+    return generated == 7; // Not the first, not the fifth, not the one after it.
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) return std::printf("usage: %s <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [width= height= scale=%% frames= pace=ms save=1]\n", argv[0]), 1;
+    if (argc < 3) return std::printf("usage: %s <folder of Intel's DLLs> <libvkd3d-proton-d3d12core.so> [width= height= scale=%% frames= pace=ms save=1, or cycles=]\n", argv[0]), 1;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::string folder = argv[1];
     Headless game;
@@ -131,14 +200,20 @@ int main(int argc, char** argv) {
     const VkExtent2D render{output.width * scale / 100, output.height * scale / 100};
 
     std::string why;
+    if (const int cycles = option(argc, argv, "cycles", 0)) {
+        for (int i = 0; i < cycles; i++)
+            if (!cycle(game, folder.c_str(), argv[2], output, i)) return 1;
+        game.destroy();
+        return 0;
+    }
     auto dx = D3d12::create(game.gpu, argv[2], why);
     if (!dx) return std::printf("skipped: %s\n", why.c_str()), 77;
     Xell xell;
-    if (!Xell::load(folder.c_str())) return 1;
+    if (!Xell::load(folder.c_str())) return 1; // It imports from the DXGI that comes with D3D12.
     if (int r = xell.create(dx->device())) return std::printf("XeLL: %s\n", Xell::reason(r)), 1;
 
     double start = now();
-    auto fg = std::make_unique<FrameGeneration>(*dx, xell.context(), folder.c_str(), output, render, false, 120);
+    auto fg = std::make_unique<FrameGeneration>(dx.get(), xell.context(), folder.c_str(), output, render, false, 120);
     while (fg->state() == FrameGeneration::State::Starting) usleep(200);
     if (fg->state() == FrameGeneration::State::Failed) return std::printf("not available: %s\n", fg->reason()), 1;
     std::printf("ready after %.1f ms\n", now() - start);
