@@ -22,11 +22,18 @@
 #include <memory>
 #include <utility>
 
+// Our copy of the frame interpolation shaders, see fsr3.patch.
+extern "C" FfxErrorCode interpolationBlob(FfxEffect, FfxPass, FfxBindStage, uint32_t options, FfxShaderBlob*);
+extern "C" FfxErrorCode ffxGetPermutationBlobByIndex(FfxEffect, FfxPass, FfxBindStage, uint32_t options, FfxShaderBlob*);
+
 namespace sotr {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-// The upscalers and frame generation also clear and copy.
+// Both upscaled formats hold linear scene RGB, before the game's display LUT. With 0..80 nits
+// the SDK's scRGB conversion is identity; optical flow then encodes perceptual luma.
+constexpr auto sceneTransfer = FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB;
+constexpr float sceneNits = 80;
 
 struct Failure {
     const char* operation;
@@ -80,7 +87,7 @@ struct Temporal {
     uint64_t lastSerial{}, generatedSerial{};
     bool history{}, lastReversed{}, failed{};
     FfxFsr3UpscalerDispatchDescription toGenerate{}; // What generate() needs of the frame that was upscaled last.
-    bool generating{};
+    unsigned generating{}; // The generator, until it has made all images of the frame.
 
     ~Temporal() {
         destroyGeneration();
@@ -113,7 +120,7 @@ struct Temporal {
         interpolation.reset();
         flow.reset();
         generationScratch.reset();
-        generating = false;
+        generating = NoGenerator;
         destroyTexture(generated);
         // Only FSR 3 also upscales with these.
         if (!scaler)
@@ -213,6 +220,9 @@ struct Temporal {
         FfxInterface api{};
         check(ffxGetInterfaceVK(&api, ffxGetDeviceVK(&context), scratch.get(), bytes, contexts), "Vulkan backend");
         yami_ffx_clamp_capabilities(api);
+        api.fpGetPermutationBlobByIndex = [](FfxEffect effect, FfxPass pass, FfxBindStage stage, uint32_t options, FfxShaderBlob* out) {
+            return (effect == FFX_EFFECT_FRAMEINTERPOLATION ? interpolationBlob : ffxGetPermutationBlobByIndex)(effect, pass, stage, options, out);
+        };
         return api;
     }
 
@@ -353,7 +363,8 @@ struct Temporal {
         return ffxGetResourceVK(source.image, ffxGetImageResourceDescriptionVK(source.image, info), nullptr, state);
     }
 
-    void interpolate(const FfxFsr3UpscalerDispatchDescription& up, uint64_t serial, bool reset) {
+    // Once per rendered frame. Both images between it and the one before use the result.
+    void prepareGeneration(const FfxFsr3UpscalerDispatchDescription& up, uint64_t serial, bool reset) {
         // Only FSR 3 exports the dilated inputs and reconstructed depth.
         if (!scaler) {
             FfxFrameInterpolationPrepareDescription prep{};
@@ -382,19 +393,19 @@ struct Temporal {
         of.opticalFlowVector = generation.fpGetResource(&generation, flowVector);
         of.opticalFlowSCD = generation.fpGetResource(&generation, sceneChange);
         of.reset = reset;
-        // Both outputs are linear scene RGB, before the game's display LUT. With 0..80 nits
-        // the SDK's scRGB conversion is identity; optical flow then encodes perceptual luma.
-        constexpr auto sceneTransfer = FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB;
         of.backbufferTransferFunction = sceneTransfer;
-        of.minMaxLuminance = {0.f, 80.f};
+        of.minMaxLuminance = {0.f, sceneNits};
         check(ffxOpticalflowContextDispatch(flow.get(), &of), "dispatch optical flow");
         if (profileLevel()) profileEffect(static_cast<VkCommandBuffer>(up.commandList), "companion: optical flow");
+    }
 
+    void interpolate(const FfxFsr3UpscalerDispatchDescription& up, uint64_t serial, bool reset, float at, bool last) {
         FfxFrameInterpolationDispatchDescription fi{};
         fi.commandList = up.commandList;
         fi.displaySize = up.upscaleSize;
         fi.renderSize = up.renderSize;
-        fi.currentBackBuffer = of.color;
+        fi.currentBackBuffer = up.output;
+        fi.currentBackBuffer.description.usage = FFX_RESOURCE_USAGE_READ_ONLY;
         fi.output = generated.resource;
         fi.interpolationRect = {0, 0, int(fi.displaySize.width), int(fi.displaySize.height)};
         // Re-query after optical flow: the first import consumed the undefined-layout flags.
@@ -409,9 +420,10 @@ struct Temporal {
         fi.frameTimeDelta = up.frameTimeDelta;
         fi.reset = reset;
         fi.backBufferTransferFunction = sceneTransfer;
-        fi.minMaxLuminance[0] = of.minMaxLuminance.x;
-        fi.minMaxLuminance[1] = of.minMaxLuminance.y;
+        fi.minMaxLuminance[1] = sceneNits;
         fi.frameID = serial;
+        fi.interpolationTime = at;
+        fi.lastImage = last;
         fi.dilatedDepth = up.dilatedDepth;
         fi.dilatedMotionVectors = up.dilatedMotionVectors;
         fi.reconstructedPrevDepth = up.reconstructedPrevNearestDepth;
@@ -421,17 +433,22 @@ struct Temporal {
     }
 
     // Behind the scene, in a command buffer of its own. No image after a restart of the history.
-    Image generateFrame(VkCommandBuffer cmd) {
-        if (!std::exchange(generating, false)) return {};
+    Image generateFrame(VkCommandBuffer cmd, float at) {
+        if (!generating) return {};
         const auto inputs = memoryBarrier(effectWrite, effectUse);
         barrier(cmd, {&inputs, 1}, {});
         toGenerate.commandList = ffxGetCommandListVK(cmd);
-        // After a menu both histories need one frame before there is anything between two.
-        const bool reset = toGenerate.reset || generatedSerial + 1 != lastSerial;
-        interpolate(toGenerate, lastSerial, reset);
+        if (generatedSerial != lastSerial) {
+            // After a menu both histories need one frame before there is anything between two.
+            toGenerate.reset |= generatedSerial + 1 != lastSerial;
+            generatedSerial = lastSerial;
+            prepareGeneration(toGenerate, lastSerial, toGenerate.reset);
+        }
+        const bool last = at == generatedTimes(generating).back();
+        interpolate(toGenerate, lastSerial, toGenerate.reset, at, last);
+        if (last) generating = NoGenerator;
         if (profileLevel()) profileEffect(cmd, "companion: frame interpolation");
-        generatedSerial = lastSerial;
-        return reset ? Image{} : generated.image;
+        return toGenerate.reset ? Image{} : generated.image;
     }
 
     Output dispatch(VkCommandBuffer cmd, const TemporalFrame& frame) {
@@ -477,7 +494,7 @@ struct Temporal {
             if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
         }
         if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : xess ? "companion: XeSS" : "companion: FSR 3");
-        generating = madeByFsr(frame.generator);
+        generating = madeByFsr(frame.generator) ? frame.generator : unsigned(NoGenerator);
         if (generating) toGenerate = up;
 
         // onScale and generateFrame issue the transfer-read and compute-read barriers at first use.
@@ -530,10 +547,10 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
     return {};
 }
 
-Image generate(VkCommandBuffer cmd, float) {
+Image generate(VkCommandBuffer cmd, float at) {
     if (!active || active->failed) return {};
     try {
-        return active->generateFrame(cmd);
+        return active->generateFrame(cmd, at);
     } catch (const Failure& e) {
         std::fprintf(stderr, "[sotr-native] %s failed (%d); disabling temporal processing until teardown\n", e.operation, e.code);
     }
