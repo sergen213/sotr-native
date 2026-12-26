@@ -51,15 +51,16 @@
          return cbFI.interpolationRectBase;
 --- a/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_common.h
 +++ b/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_common.h
-@@ -343,6 +343,20 @@
+@@ -343,6 +343,21 @@
      FfxUInt32x2 packedGameFieldMv = LoadGameFieldMv(iPxSample);
      UnpackVectorFieldEntries(packedGameFieldMv, vfElement);
  
 +    // A secondary vector lies where its object is in the current frame but not at the interpolated time. What shows
-+    // there moves like the pixel as far beyond the object in the current frame. The middle stays as AMD made it.
++    // there moves like the pixel as far beyond the object in the current frame. One answer per entry, or the vector would
++    // not fit the disocclusion mask. The middle stays as AMD made it.
 +    if (vfElement.bSecondary && InterpolationTime() != 0.5f)
 +    {
-+        const FfxInt32x2 iPxBeyond = FfxInt32x2((fUv + ToCurrentFrame(vfElement.fMotionVector)) * RenderSize());
++        const FfxInt32x2 iPxBeyond = FfxInt32x2(FfxFloat32x2(iPxSample) + 0.5f + ToCurrentFrame(vfElement.fMotionVector) * RenderSize());
 +        if (IsOnScreen(iPxBeyond, RenderSize()))
 +        {
 +            VectorFieldEntry beyond;
@@ -72,7 +73,7 @@
      if (!vfElement.bValid)
      {
          //FfxFloat32x2 fUv = (FfxFloat32x2(iPxSample) + 0.5f) / RenderSize();
-@@ -362,8 +376,8 @@
+@@ -362,8 +377,8 @@
          vfElement.bInPainted            = true;
      }
  
@@ -83,7 +84,7 @@
      vfElement.fVelocity   = length(vfElement.fMotionVector);
  }
  #endif
-@@ -409,8 +423,8 @@
+@@ -409,8 +424,8 @@
          vfElement.uLowPriorityFactor /= fWeightSum;
      }
  
