@@ -42,9 +42,9 @@ constexpr VkDeviceSize expected(VkDeviceSize heap, uint64_t outputPixels, bool s
     // The most that the ray tracing scene and its lists take on this card.
     return images + heap / 104 + (heap <= 16384 * MiB ? heap / 12 : std::min(3072 * MiB, heap / 8));
 }
-// The same for traced light: its own copy of the level, and 53 bytes per rendered pixel.
+// The same for traced light: its own copy of the level, and 49 bytes per rendered pixel.
 constexpr VkDeviceSize expectedLight(VkDeviceSize heap, uint64_t outputPixels) {
-    return 64 * MiB + std::clamp(heap / 32, 128 * MiB, 512 * MiB) + outputPixels * 53;
+    return 64 * MiB + std::clamp(heap / 32, 128 * MiB, 512 * MiB) + outputPixels * 49;
 }
 // Never hide more than a third: a tiny card must still load the level.
 constexpr VkDeviceSize hidden(VkDeviceSize budget, VkDeviceSize want, VkDeviceSize have) {

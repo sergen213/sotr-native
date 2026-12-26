@@ -1,15 +1,23 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "light.glsl"
+#include "light_probes.glsl"
 #include "light_cache.glsl"
 #include "light_signal.glsl"
 
-// After the picture has its indirect light: remember what every surface sends out for the rays
-// of the next frame. Each further bounce comes one frame later.
+// Remember what every surface sends out for the rays of the next frame. Each further bounce comes
+// one frame later.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 11, std430) readonly buffer Signals { uvec4 signals[]; };
 layout(set = 1, binding = 20) uniform utexture2D gameMotion;
-layout(set = 1, binding = 23) uniform texture2D leaving; // Matt indirect light, before exposure.
+
+// The share of light that a matt surface sends on, as the game computes it.
+vec3 mattAt(ivec2 pixel) {
+    const uint mixed = uint(texelFetch(gameNormal, pixel, 0).z * 1023.0 + 0.5); // Metal, then occlusion.
+    const float metal = float(mixed >> 5) / 31.0, occlusion = float(mixed & 31u) / 31.0;
+    const vec3 root = texelFetch(gameSurface, pixel, 0).rgb, base = root * root;
+    return base * (1.0 - metal) * (1.0 - mix(vec3(0.04), base, metal)) * occlusion;
+}
 
 void main() {
     const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -21,24 +29,26 @@ void main() {
         lit[at] = 0u;
     } else {
         const ivec2 pixel = fullPixel(q);
-        const vec3 light = texelFetch(gameLight, pixel, 0).rgb / max(exposure[5], 1e-6) + texelFetch(leaving, pixel, 0).rgb;
+        const vec3 position = positionAt(vec2(pixel) + 0.5, z), normal = normalAt(pixel);
+        const Signal s = (frame.features & traceMatt) != 0u ? unpackSignal(signals[at].xyz) : Signal(vec3(0.0), 1.0, 1.0, 0.0);
+        const vec3 ambient = probeAmbient(probesAt(position + view[viewRow].xyz, normal, uvec2(pixel)), normal);
+        const vec3 light = texelFetch(gameLight, pixel, 0).rgb / max(exposure[5], 1e-6) +
+                           mattAt(pixel) * (ambient * clamp(s.open / max(s.sky, 1e-6), 0.0, 1.0) + s.bounce);
         lit[at] = packLight(light);
         if (((q.x | q.y) & 7) == 0 && (frame.features & traceMatt) != 0u) {
-            const Signal s = unpackSignal(signals[at].xyz);
             // One very bright spot must not dim everything else.
             const float most = 4.0 * s.sky;
             atomicAdd(wanted[frame.serial & 1u], uint(min(s.sky, 64.0) * 4096.0));
-            atomicAdd(arrived[frame.serial & 1u], uint(min(min(s.open + luminance(s.bounce), most), 64.0) * 4096.0));
+            atomicAdd(arrived[frame.serial & 1u], uint(min(min(s.open + luminance(shown(s.bounce)), most), 64.0) * 4096.0));
         }
         // A quarter of the picture per frame is plenty for the cache. Moving things stay out of it.
         const uint turn = (frame.serial >> 2) & 3u;
         if (uint(q.x & 1 | (q.y & 1) << 1) == turn) {
-            const vec3 position = positionAt(vec2(pixel) + 0.5, z);
             const uvec2 moved = texelFetch(gameMotion, pixel, 0).xy;
             const vec2 motion = unpackHalf2x16(moved.x & 0xffffu | moved.y << 16) * vec2(frame.size);
             const vec2 still = vec2(pixel) + 0.5 - 2.0 * lastPixel(position).xy;
             if (frame.history == 0u || distance(motion, still) < 1.5)
-                rememberLight(position, facing(pixel, position, z, normalAt(pixel)), light);
+                rememberLight(position, facing(pixel, position, z, normal), light);
         }
     }
 }

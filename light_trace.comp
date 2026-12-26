@@ -25,7 +25,7 @@ bool look(ivec2 q, out uint at, out ivec2 pixel, out float z, out vec3 normal) {
 void main() {
     if (gl_GlobalInvocationID.xy == uvec2(0u)) {
         const uint last = ~frame.serial & 1u;
-        const float next = clamp(float(wanted[last]) / max(float(arrived[last]), 1.0), 0.8, 1.8);
+        const float next = clamp(float(wanted[last]) / max(float(arrived[last]), 1.0), 1.0, 1.8);
         // An average over many views. Otherwise a wall would change with what else is in the picture.
         gain = arrived[last] == 0u || !(gain >= 0.5) ? max(gain, 1.0) : mix(gain, next, max(2.0 / float(frame.history + 2u), 0.0008));
         wanted[last ^ 1u] = arrived[last ^ 1u] = 0u;
@@ -50,14 +50,11 @@ void main() {
     const Found found = follow(liftedOrigin(position, plane, z), direction, scramble(at ^ frame.serial * 0x9e3779b9u));
     Signal s = Signal(vec3(0.0), sky, sky, 0.01 * found.t);
     if (found.hit) {
-        // The probes were rendered inside this level, so they have seen its far walls, but not what
-        // stands right next to a surface. The further away a wall is, the more of their light stays,
-        // unless the wall really sends more. The same goes for a wall that was never on the screen.
-        const float kept = found.known ? 0.3 * smoothstep(30.0, 1000.0, found.t) : mix(0.3, 0.9, smoothstep(30.0, 400.0, found.t));
+        // Nobody knows what a wall sends that was never on the screen. The probes were rendered inside
+        // this level, so they have seen its far walls, but not what stands right next to a surface.
+        const float kept = found.known ? 0.0 : mix(0.2, 0.7, smoothstep(30.0, 400.0, found.t));
         const float near = 1.0 - smoothstep(0.5 * frame.reach, frame.reach, found.t);
-        // More than nature, so that one can tell where light comes from. The gain takes it back on
-        // average. A strong lamp in the dark needs less of that.
-        s.bounce = mix(2.5, 1.9, smoothstep(8.0, 40.0, luminance(found.light) / sky)) * near * found.light;
+        s.bounce = near * found.light;
         s.open = max(sky * mix(1.0, kept, near) - luminance(s.bounce), 0.0);
     }
     signals[at] = uvec4(packSignal(s), 0u);

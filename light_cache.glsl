@@ -10,8 +10,8 @@ layout(set = 1, binding = 18, std430) buffer Cache { Cell cells[]; };
 layout(set = 1, binding = 19, std430) buffer Eyes {
     Eye eyes[2]; // Even and odd frames.
     // Sums over the picture, also for two frames: light of the probes, and what arrives of it
-    // together with the light of surfaces in the way. The gain brings their average back to what the
-    // game's artists chose. So the rays move light around, and do not make a level darker.
+    // together with the light of surfaces in the way. The gain raises their average to what the game's
+    // artists chose, so that the rays do not make a level darker.
     uint wanted[2], arrived[2];
     float gain;
 };

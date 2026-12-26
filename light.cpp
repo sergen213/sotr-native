@@ -41,7 +41,7 @@
 namespace sotr {
 namespace {
 enum Pass : unsigned { Bounds, Gather, Keep, Trace, Mirror, History, MirrorHistory, Blur, MirrorBlur, Resolve, Store, passCount };
-constexpr uint32_t bindingCount = 28, blurSteps = 5, mirrorSteps = 4;
+constexpr uint32_t bindingCount = 26, blurSteps = 5, mirrorSteps = 4;
 // Mirrored in light.glsl, world.glsl and light_cache.glsl.
 constexpr VkDescriptorType bindings[bindingCount] = {
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
@@ -50,9 +50,8 @@ constexpr VkDescriptorType bindings[bindingCount] = {
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE};
-static_assert(bounceBinding == 24 && leavingBinding == 25 && mirrorBinding == 27);
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE};
+static_assert(bounceBinding == 24 && mirrorBinding == 25);
 constexpr uint32_t traceMatt = 1, traceMirror = 2, traceTurns = 4;
 struct FrameData {
     int32_t size[2], half[2];
@@ -78,7 +77,7 @@ struct Light {
     VkDescriptorSetLayout set{};
     FrameArena arena;
     Block lasting, work; // The cache and the last camera; everything that follows the picture's size.
-    Picture bounce, leaving, mirror;
+    Picture bounce, mirror;
     VkExtent2D size{};
     uint32_t serial{}, history{}, lastEpoch{}, half{}, features{};
     bool fresh{}, broken{};
@@ -170,17 +169,15 @@ bool resize(const Device& d, VkExtent2D size) {
     if (light.size.width == size.width && light.size.height == size.height) return light.work.buffer != VK_NULL_HANDLE;
     retire(d, light.work);
     retire(d, light.bounce);
-    retire(d, light.leaving);
     retire(d, light.mirror);
     light.size = size;
     light.history = 0;
     const Parts parts(size);
     const bool made = createBlock(d, parts.total, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, light.work) &&
                       createPicture(d, size, VK_FORMAT_R16G16B16A16_SFLOAT, light.bounce) &&
-                      createPicture(d, size, VK_FORMAT_R16G16B16A16_SFLOAT, light.mirror) &&
-                      createPicture(d, size, VK_FORMAT_B10G11R11_UFLOAT_PACK32, light.leaving);
+                      createPicture(d, size, VK_FORMAT_R16G16B16A16_SFLOAT, light.mirror);
     std::fprintf(stderr, "[SOTR] Traced light: %ux%u, %.0f MiB%s\n", size.width, size.height,
-                 double(parts.total + VkDeviceSize(size.width) * size.height * 20) / (1 << 20), made ? "" : " not available");
+                 double(parts.total + VkDeviceSize(size.width) * size.height * 16) / (1 << 20), made ? "" : " not available");
     if (!made) retire(d, light.work);
     light.fresh = true;
     return made;
@@ -252,7 +249,6 @@ bool applyTracedLight(const Device& d, VkCommandBuffer cb, const ApplyFrame& fra
     if (light.fresh) {
         const VkImageMemoryBarrier2 images[]{
             imageBarrier(light.bounce.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, untouched, computeRead | computeWrite),
-            imageBarrier(light.leaving.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, untouched, computeRead | computeWrite),
             imageBarrier(light.mirror.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, untouched, computeRead | computeWrite)};
         barrier(cb, {}, images);
         barrier(cb, computeWrite, transferWrite);
@@ -295,8 +291,7 @@ bool applyTracedLight(const Device& d, VkCommandBuffer cb, const ApplyFrame& fra
     VkDescriptorImageInfo images[bindingCount]{};
     images[20] = {VK_NULL_HANDLE, frame.motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     images[22] = images[24] = {VK_NULL_HANDLE, light.bounce.image.view, VK_IMAGE_LAYOUT_GENERAL};
-    images[23] = images[25] = {VK_NULL_HANDLE, light.leaving.image.view, VK_IMAGE_LAYOUT_GENERAL};
-    images[26] = images[27] = {VK_NULL_HANDLE, light.mirror.image.view, VK_IMAGE_LAYOUT_GENERAL};
+    images[23] = images[25] = {VK_NULL_HANDLE, light.mirror.image.view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSetAccelerationStructureKHR scene{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
     scene.accelerationStructureCount = 1;
     scene.pAccelerationStructures = &world.scene;
@@ -382,7 +377,6 @@ void destroyLight() {
     if (light.lasting.buffer) destroyBlock(light.device, light.lasting);
     if (light.work.buffer) destroyBlock(light.device, light.work);
     destroyPicture(light.device, light.bounce);
-    destroyPicture(light.device, light.leaving);
     destroyPicture(light.device, light.mirror);
     light = {};
 }

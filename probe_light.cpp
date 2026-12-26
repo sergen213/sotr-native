@@ -11,16 +11,15 @@ constexpr uint32_t word(uint32_t count, uint32_t op) { return count << SpvWordCo
 // Ids that both modules share. The registers of the translated shader are global ivec4 variables.
 constexpr uint32_t glsl = 1, voidType = 2, boolType = 59, uvec3 = 7, uvec2 = 15, intType = 30, floatType = 38, ivec3 = 48, vec3 = 104, ivec4 = 113,
                    pixelInput = 117, ivec2 = 122, vec4 = 139, sampledImage = 169, sampledPointer = 170;
-constexpr uint32_t r0 = 115, r1 = 135, r5 = 374, r6 = 404, r7 = 412, r8 = 422, r9 = 443;
+constexpr uint32_t r0 = 115, r1 = 135, r5 = 374, r7 = 412, r8 = 422, r9 = 443;
 struct Module {
     uint64_t hash;
     size_t reflection; // Word after the store that finishes the radiance of the probes, before that of the screen.
     size_t light;      // The load of r8 that starts "environment times radiance".
     size_t function;   // The first function.
-    uint32_t storageImage;
 };
-constexpr Module modules[] = {{applyPass, 0x11a1c / 4, 0x16098 / 4, 0x1f24 / 4, 5220},
-                              {flaggedApplyPass, 0x1280c / 4, 0x16e88 / 4, 0x2074 / 4, 5382}};
+constexpr Module modules[] = {{applyPass, 0x11a1c / 4, 0x16098 / 4, 0x1f24 / 4},
+                              {flaggedApplyPass, 0x1280c / 4, 0x16e88 / 4, 0x2074 / 4}};
 // How much of the screen-space occlusion stays. The rays see large things, but not every leaf or finger.
 constexpr float keptOcclusion = 0.5f;
 } // namespace
@@ -72,20 +71,15 @@ std::vector<uint32_t> traceIndirectLight(std::span<const uint32_t> code, uint64_
     };
     const auto zero = constant(intType, 0), none = constant(floatType, 0), one = constant(floatType, std::bit_cast<uint32_t>(1.f));
     const auto kept = constant(floatType, std::bit_cast<uint32_t>(keptOcclusion));
-    const auto ones = bound++;
-    emit(globals, SpvOpConstantComposite, {vec3, ones, one, one, one});
     const auto bounce = resource(sampledPointer, bounceBinding), mirror = resource(sampledPointer, mirrorBinding);
-    // The module has the same type and pointer for the image that the game writes.
-    const auto leaving = resource(m->storageImage + 1, leavingBinding);
-    emit(marks, SpvOpDecorate, {leaving, SpvDecorationNonReadable});
 
     const auto rgb = [&](uint32_t loaded) {
         return value(SpvOpBitcast, vec3, {value(SpvOpVectorShuffle, ivec3, {loaded, loaded, 0, 1, 2})});
     };
-    uint32_t pixel, traced, share;
+    uint32_t traced, share;
     const auto fetch = [&](uint32_t image) {
         const auto id = value(SpvOpLoad, uvec3, {pixelInput});
-        pixel = value(SpvOpBitcast, ivec2, {value(SpvOpVectorShuffle, uvec2, {id, id, 0, 1})});
+        const auto pixel = value(SpvOpBitcast, ivec2, {value(SpvOpVectorShuffle, uvec2, {id, id, 0, 1})});
         traced = value(SpvOpImageFetch, vec4, {value(SpvOpLoad, sampledImage, {image}), pixel, SpvImageOperandsLodMask, zero});
         share = value(SpvOpCompositeExtract, floatType, {traced, 3});
     };
@@ -96,13 +90,12 @@ std::vector<uint32_t> traceIndirectLight(std::span<const uint32_t> code, uint64_
         const auto light = value(SpvOpFAdd, vec3, {value(SpvOpVectorTimesScalar, vec3, {rgb(before), stays}),
                                                   value(SpvOpVectorShuffle, vec3, {traced, traced, 0, 1, 2})});
         emit(body, SpvOpStore, {target, value(SpvOpVectorShuffle, ivec4, {before, value(SpvOpBitcast, ivec3, {light}), 4, 5, 6, 3})});
-        return light;
     };
     fetch(mirror);
     replace(r9);
     const auto reflected = std::exchange(body, {});
     fetch(bounce);
-    const auto light = replace(r5);
+    replace(r5);
     // r0.y: occlusion from the screen times that of the material, which r1.w still holds alone.
     const auto weight = value(SpvOpSelect, floatType, {value(SpvOpFOrdLessThan, boolType, {share, none}), one, kept});
     const auto rest = value(SpvOpFSub, floatType, {one, weight});
@@ -111,11 +104,6 @@ std::vector<uint32_t> traceIndirectLight(std::span<const uint32_t> code, uint64_
     const auto own = value(SpvOpBitcast, floatType, {value(SpvOpCompositeExtract, intType, {value(SpvOpLoad, ivec4, {r1}), 3})});
     const auto occlusion = value(SpvOpFAdd, floatType, {value(SpvOpFMul, floatType, {both, weight}), value(SpvOpFMul, floatType, {own, rest})});
     emit(body, SpvOpStore, {r0, value(SpvOpCompositeInsert, ivec4, {value(SpvOpBitcast, intType, {occlusion}), shade, 1})});
-    // The matt part, as the game is about to compute it: light * r6 * (1 - r7) * occlusion.
-    const auto matt = value(SpvOpFMul, vec3, {value(SpvOpFMul, vec3, {light, rgb(value(SpvOpLoad, ivec4, {r6}))}),
-                                              value(SpvOpFSub, vec3, {ones, rgb(value(SpvOpLoad, ivec4, {r7}))})});
-    const auto sent = value(SpvOpCompositeConstruct, vec4, {value(SpvOpVectorTimesScalar, vec3, {matt, occlusion}), one});
-    emit(body, SpvOpImageWrite, {value(SpvOpLoad, m->storageImage, {leaving}), pixel, sent});
 
     std::vector<uint32_t> result;
     result.reserve(code.size() + marks.size() + globals.size() + reflected.size() + body.size());

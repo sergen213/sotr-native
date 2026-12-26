@@ -13,3 +13,10 @@ Signal unpackSignal(uvec3 p) {
 }
 Signal scaled(Signal s, float k) { return Signal(s.bounce * k, s.open * k, s.sky * k, s.reach * k); }
 Signal sum(Signal a, Signal b) { return Signal(a.bounce + b.bounce, a.open + b.open, a.sky + b.sky, a.reach + b.reach); }
+
+// For the picture only, never for what the rays find: more than nature, so that one can tell where light
+// comes from. Most of all in the dark, where the game's contrast would swallow it.
+vec3 shown(vec3 bounce) {
+    const float seen = luminance(bounce) * exposure[5];
+    return bounce * min(3.0 * pow(max(seen, 1e-6) / 0.25, -0.55), 14.0);
+}
