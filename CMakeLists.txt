@@ -228,6 +228,23 @@ if(BUILD_TESTING)
     target_link_libraries(test_culling PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
     add_test(NAME caster_culling COMMAND test_culling)
     set_tests_properties(caster_culling PROPERTIES SKIP_RETURN_CODE 77)
+    # FSR's generated images against the true ones.
+    set(spirv "${CMAKE_CURRENT_BINARY_DIR}/generate")
+    set(scene "${CMAKE_CURRENT_SOURCE_DIR}/xess/tools/scene.comp")
+    file(MAKE_DIRECTORY "${spirv}")
+    foreach(pass picture scene)
+        string(TOUPPER ${pass} define)
+        add_custom_command(OUTPUT "${spirv}/${pass}.h"
+            COMMAND "${GLSLANG}" -V --quiet --target-env vulkan1.3 -D${define} --vn ${pass}_spv -o "${spirv}/${pass}.h" "${scene}"
+            DEPENDS "${scene}" VERBATIM)
+    endforeach()
+    add_executable(test_generate tools/generate.cpp temporal.cpp ${VOLK_DIR}/volk.c "${spirv}/picture.h" "${spirv}/scene.h"
+        ${CMAKE_CURRENT_BINARY_DIR}/prepare.comp.h ${CMAKE_CURRENT_BINARY_DIR}/prepare_direct.comp.h)
+    target_include_directories(test_generate PRIVATE "${spirv}" ${CMAKE_CURRENT_BINARY_DIR} ${VOLK_DIR})
+    target_compile_options(test_generate PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-missing-field-initializers>)
+    target_link_libraries(test_generate PRIVATE ffx fsr4 xess_sr sotr_xess ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME fsr_generation COMMAND test_generate width=640 height=360)
+    set_tests_properties(fsr_generation PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(SOTR_BUILD_INSTALLER)
