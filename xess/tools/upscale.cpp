@@ -10,18 +10,22 @@
 //   motion  R16G16 float, from where a point is now to where it was in the previous frame, in units of the
 //           image: x to the right, y down, 1 for the whole width or height. Without the jitter, for the
 //           sample that the pixel shows, not dilated. Times the input size it is in pixels, which XeSS wants.
-#include <volk.h>
+#include "../super_resolution.hpp"
+#include "../../sync.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
+using namespace sotr;
 namespace {
 #include "scene.h"
 #include "reference.h"
@@ -37,39 +41,67 @@ void check(VkResult result, const char* what) {
 }
 
 struct Options {
-    VkExtent2D output{1920, 1080};
-    float scale = 2, speed = 1;
+    VkExtent2D output{1920, 1080}, input{};
+    float scale = 2, speed = 1, brightness = 1;
     int frames = 96;
-    std::string upscaler = "temporal", save;
+    bool sizes = false; // Only show what the settings want.
+    bool queues = false;
+    std::string upscaler = "temporal", save, dll;
     float flip[4]{1, 1, 1, 1}; // Jitter x and y, motion x and y.
 };
 
-struct Image {
-    VkImage image{};
-    VkDeviceMemory memory{};
-    VkImageView view{};
-    VkExtent2D size{};
-    VkFormat format{};
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-};
 struct Buffer {
     VkBuffer buffer{};
-    VkDeviceMemory memory{};
     uint32_t* data{};
 };
 
+// With --queues: which calls the DLL makes that the layer has to share with the game and its presenter.
+const char* phase = "creation";
+const auto firstThread = std::this_thread::get_id();
+template <auto* function> struct Watched;
+template <class R, class... A, R (VKAPI_PTR** function)(A...)> struct Watched<function> {
+    static inline const char* name;
+    static R VKAPI_PTR call(A... args) {
+        std::printf("%s during %s, on %s\n", name, phase, std::this_thread::get_id() == firstThread ? "the caller's thread" : "a thread of its own");
+        return (*function)(args...);
+    }
+};
+PFN_vkVoidFunction VKAPI_PTR watchQueues(VkDevice device, const char* name) {
+#define WATCH(function) if (!std::strcmp(name, #function)) return Watched<&function>::name = #function, reinterpret_cast<PFN_vkVoidFunction>(&Watched<&function>::call);
+    WATCH(vkGetDeviceQueue) WATCH(vkGetDeviceQueue2) WATCH(vkQueueSubmit) WATCH(vkQueueSubmit2) WATCH(vkQueueSubmit2KHR)
+    WATCH(vkQueueWaitIdle) WATCH(vkDeviceWaitIdle) WATCH(vkQueueBindSparse) WATCH(vkWaitForFences) WATCH(vkWaitSemaphores)
+#undef WATCH
+    return vkGetDeviceProcAddr(device, name);
+}
+
+void feature(const VkBaseInStructure* f) {
+    const bool core = f->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    size_t count = 1;
+    if (core) count = sizeof(VkPhysicalDeviceFeatures) / 4;
+    if (f->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) count = 12;
+    if (f->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) count = 47;
+    if (f->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) count = 15;
+    std::printf(", features %d:", f->sType);
+    const auto* bits = reinterpret_cast<const VkBool32*>(f + 1);
+    for (size_t i = 0; i < count; ++i) if (bits[i]) std::printf(" #%zu", i);
+}
+
 // Everything lives until the process ends.
 struct Gpu {
-    VkInstance instance{};
-    VkPhysicalDevice physical{};
-    VkDevice device{};
+    Device layer{}; // As the layer would hand it over.
+    VkInstance& instance = layer.instance;
+    VkPhysicalDevice& physical = layer.physical;
+    VkDevice& device = layer.device;
     VkQueue queue{};
+    VkQueryPool queries{};
+    float tick{};
+    Xess::Needs needs{};
     VkCommandPool pool{};
     VkCommandBuffer cmd{};
     VkSampler sampler{};
     VkPhysicalDeviceMemoryProperties memory{};
 
-    Gpu() {
+    explicit Gpu(const Options& options) {
         NEED(volkInitialize() == VK_SUCCESS);
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.apiVersion = VK_API_VERSION_1_3;
@@ -94,15 +126,41 @@ struct Gpu {
             NEED(support.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
         }
         const float priority = 1;
-        const char* push = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-        VkPhysicalDeviceVulkan13Features sync{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-        sync.synchronization2 = true;
-        VkPhysicalDeviceFeatures2 wanted{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &sync};
-        wanted.features.shaderStorageImageWriteWithoutFormat = true;
+        layer.instanceProc = vkGetInstanceProcAddr;
+        layer.deviceProc = options.queues ? watchQueues : vkGetDeviceProcAddr;
+        std::vector<const char*> extensions{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+        if (!options.dll.empty()) {
+            NEED(Xess::load(options.dll.c_str()));
+            const int result = Xess::needs(layer, needs);
+            std::printf("XeSS %s: %d, needs Vulkan %u.%u", Xess::version(), result, VK_API_VERSION_MAJOR(needs.apiVersion), VK_API_VERSION_MINOR(needs.apiVersion));
+            for (auto* name : needs.instanceExtensions) std::printf(", instance %s", name);
+            for (auto* name : needs.deviceExtensions) std::printf(", device %s", name), extensions.push_back(name);
+            for (auto* f = static_cast<const VkBaseInStructure*>(needs.features); f; f = f->pNext) feature(f);
+            std::puts("");
+            NEED(result >= 0);
+        }
+        // Ours go into the DLL's structures where it has them: each may be there only once.
+        VkPhysicalDeviceVulkan13Features own13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 own2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        auto* chain = static_cast<VkBaseOutStructure*>(const_cast<void*>(needs.features));
+        const auto merged = [&](auto& own) {
+            auto* f = chain;
+            while (f && f->sType != own.sType) f = f->pNext;
+            if (f) return reinterpret_cast<decltype(&own)>(f);
+            own.pNext = chain;
+            chain = reinterpret_cast<VkBaseOutStructure*>(&own);
+            return &own;
+        };
+        merged(own13)->synchronization2 = true;
+        merged(own2)->features.shaderStorageImageWriteWithoutFormat = true;
         VkDeviceQueueCreateInfo queues{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &priority};
-        VkDeviceCreateInfo config{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &wanted, 0, 1, &queues, 0, nullptr, 1, &push};
+        VkDeviceCreateInfo config{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, chain, 0, 1, &queues, 0, nullptr, uint32_t(extensions.size()), extensions.data()};
         NEED(vkCreateDevice(physical, &config, nullptr, &device) == VK_SUCCESS);
         volkLoadDevice(device);
+        pipelineBarrier2 = vkCmdPipelineBarrier2;
+        tick = properties.limits.timestampPeriod / 1e6f;
+        VkQueryPoolCreateInfo times{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2};
+        check(vkCreateQueryPool(device, &times, nullptr, &queries), "vkCreateQueryPool");
         vkGetDeviceQueue(device, 0, 0, &queue);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
         VkCommandPoolCreateInfo pools{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
@@ -138,8 +196,7 @@ struct Gpu {
         check(vkCreateImage(device, &info, nullptr, &out.image), "vkCreateImage");
         VkMemoryRequirements needs;
         vkGetImageMemoryRequirements(device, out.image, &needs);
-        out.memory = allocate(needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        check(vkBindImageMemory(device, out.image, out.memory, 0), "vkBindImageMemory");
+        check(vkBindImageMemory(device, out.image, allocate(needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), 0), "vkBindImageMemory");
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, out.image, VK_IMAGE_VIEW_TYPE_2D, format, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         check(vkCreateImageView(device, &view, nullptr, &out.view), "vkCreateImageView");
         return out;
@@ -150,9 +207,9 @@ struct Gpu {
         check(vkCreateBuffer(device, &info, nullptr, &out.buffer), "vkCreateBuffer");
         VkMemoryRequirements needs;
         vkGetBufferMemoryRequirements(device, out.buffer, &needs);
-        out.memory = allocate(needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
-        check(vkMapMemory(device, out.memory, 0, size, 0, reinterpret_cast<void**>(&out.data)), "vkMapMemory");
+        const auto mapped = allocate(needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        check(vkBindBufferMemory(device, out.buffer, mapped, 0), "vkBindBufferMemory");
+        check(vkMapMemory(device, mapped, 0, size, 0, reinterpret_cast<void**>(&out.data)), "vkMapMemory");
         return out;
     }
 
@@ -241,11 +298,11 @@ struct Pass {
 
 // As in the shaders.
 struct ScenePush {
-    float size[2], jitter[2], time, elapsed, detail;
+    float size[2], jitter[2], time, elapsed, detail, brightness, motionScale[2];
     int32_t samples;
 };
 struct ResolvePush {
-    float size[2], jitter[2], motionScale[2];
+    float size[2], jitter[2], brightness;
     uint32_t mode;
 };
 
@@ -256,7 +313,7 @@ float halton(int index, int base) {
 }
 
 struct Score {
-    double psnr{}, ssim{};
+    double psnr{}, ssim{}, milliseconds{};
 };
 // Both on the picture as a screen would show it, 8 bits per channel. SSIM on luma, in windows of 8x8.
 Score compare(const uint32_t* a, const uint32_t* b, VkExtent2D size) {
@@ -300,9 +357,10 @@ Score run(Gpu& gpu, const Options& options) {
         display{gpu, display_spv, resolve, sizeof(ResolvePush)};
 
     const auto output = options.output;
-    const VkExtent2D render{uint32_t(std::lround(float(output.width) / options.scale)), uint32_t(std::lround(float(output.height) / options.scale))};
+    const VkExtent2D render = options.input.width ? options.input : VkExtent2D{uint32_t(std::lround(float(output.width) / options.scale)), uint32_t(std::lround(float(output.height) / options.scale))};
     auto color = gpu.image(render, VK_FORMAT_B10G11R11_UFLOAT_PACK32), depth = gpu.image(render, VK_FORMAT_R32_SFLOAT),
-               motion = gpu.image(render, VK_FORMAT_R16G16_SFLOAT), upscaled = gpu.image(output, VK_FORMAT_B10G11R11_UFLOAT_PACK32),
+               motion = gpu.image(render, VK_FORMAT_R16G16_SFLOAT),
+         upscaled = gpu.image(output, std::getenv("RGBA8") ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B10G11R11_UFLOAT_PACK32),
                truth = gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT);
     Image history[2]{gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT), gpu.image(output, VK_FORMAT_R16G16B16A16_SFLOAT)};
     const VkDeviceSize bytes = VkDeviceSize(output.width) * output.height * 4;
@@ -310,39 +368,86 @@ Score run(Gpu& gpu, const Options& options) {
     constexpr auto readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, general = VK_IMAGE_LAYOUT_GENERAL;
     Image* const inputs[]{&color, &depth, &motion};
 
+    const bool xess = options.upscaler == "xess";
+    Xess scaler;
+    if (xess) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto passed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+        if (options.sizes) {
+            const char* names[]{"Ultra Performance", "Performance", "Balanced", "Quality", "Ultra Quality", "Ultra Quality Plus", "Native AA"};
+            scaler.open(gpu.layer);
+            for (int i = 0; i < 7; ++i) {
+                Xess::Sizes s;
+                const int result = scaler.sizes(output, Xess::Quality(100 + i), s);
+                std::printf("%-20s %ux%u, from %ux%u to %ux%u (%d)\n", names[i], s.best.width, s.best.height, s.smallest.width, s.smallest.height,
+                            s.largest.width, s.largest.height, result);
+            }
+            return {};
+        }
+        phase = "create()";
+        int result = scaler.create(gpu.layer, render, output);
+        phase = "ready()";
+        const auto created = passed();
+        while (result >= 0 && !(result = scaler.ready())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::printf("XeSS %ux%u -> %ux%u: %d, created in %.1f ms, ready after %.1f ms\n", render.width, render.height, output.width, output.height, result, created, passed());
+        if (result < 0) return {};
+    }
+    double milliseconds = 0;
+    int timed = 0;
+
     // Intel asks for at least this many different offsets.
-    const int sequence = std::max(8, int(std::ceil(8 * options.scale * options.scale)));
+    const int sequence = std::max(8, int(std::ceil(8.0f * output.height / render.height * output.height / render.height)));
     Score total;
     int scored = 0;
     for (int frame = 0; frame < options.frames; ++frame) {
         const float jitter[2]{halton(frame % sequence + 1, 2) - 0.5f, halton(frame % sequence + 1, 3) - 0.5f};
         const float elapsed = options.speed / 60, time = float(frame) * elapsed;
-        const ScenePush view{{float(render.width), float(render.height)}, {jitter[0], jitter[1]}, time, elapsed, float(output.height), 1};
-        const ResolvePush up{{float(output.width), float(output.height)}, {jitter[0] * options.flip[0], jitter[1] * options.flip[1]},
-                             {options.flip[2], options.flip[3]}, frame == 0 ? 1u : elapsed == 0 ? 2u : 0u};
+        const ScenePush view{{float(render.width), float(render.height)}, {jitter[0], jitter[1]}, time, elapsed, float(output.height), options.brightness,
+                             {options.flip[2], options.flip[3]}, 1};
+        const ResolvePush up{{float(output.width), float(output.height)}, {jitter[0] * options.flip[0], jitter[1] * options.flip[1]}, options.brightness,
+                             frame == 0 ? 1u : elapsed == 0 ? 2u : 0u};
         gpu.begin();
         if (!frame) for (auto* image : {&upscaled, &truth, &history[0], &history[1]}) gpu.transition(*image, general);
         for (auto* image : inputs) gpu.transition(*image, general);
         scene.run(view, render, {&color, &depth, &motion});
         for (auto* image : inputs) gpu.transition(*image, readable);
 
-        if (options.upscaler == "bilinear") {
+        vkCmdResetQueryPool(gpu.cmd, gpu.queries, 0, 2);
+        vkCmdWriteTimestamp2(gpu.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu.queries, 0);
+        if (xess) {
+            TemporalFrame info{};
+            info.camera.jitterX = up.jitter[0];
+            info.camera.jitterY = up.jitter[1];
+            // The game records on whichever thread is free.
+            int result = 0;
+            phase = "dispatch()";
+            const auto record = [&] { result = scaler.dispatch(gpu.cmd, info, color, depth, motion, upscaled, frame == 0); };
+            if (frame & 1) std::thread(record).join();
+            else record();
+            if (result) std::printf("frame %d: %d\n", frame, result);
+            gpu.barrier();
+        } else if (options.upscaler == "bilinear") {
             bilinear.run(up, output, {&color, nullptr, nullptr, nullptr, &upscaled});
         } else {
             temporal.run(up, output, {&color, &depth, &motion, &history[~frame & 1], &upscaled, &history[frame & 1]});
         }
 
+        vkCmdWriteTimestamp2(gpu.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu.queries, 1);
+
         // Late frames only, when the past is complete.
         const bool last = frame == options.frames - 1;
         const bool judge = last || (frame >= options.frames / 2 && (frame - options.frames / 2) % 8 == 0);
-        const ResolvePush show{{float(output.width), float(output.height)}, {}, {}, 0};
+        const ResolvePush show{{float(output.width), float(output.height)}, {}, options.brightness, 0};
         if (judge) {
-            const ScenePush large{{float(output.width), float(output.height)}, {}, time, elapsed, float(output.height), 8};
+            const ScenePush large{{float(output.width), float(output.height)}, {}, time, elapsed, float(output.height), options.brightness, {}, 8};
             reference.run(large, output, {&truth});
             display.run(show, output, {&upscaled, nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
             display.run(show, output, {&truth, nullptr, nullptr, nullptr, nullptr, nullptr}, &expected);
         }
         gpu.finish();
+        uint64_t times[2]{};
+        vkGetQueryPoolResults(gpu.device, gpu.queries, 0, 2, sizeof(times), times, 8, VK_QUERY_RESULT_64_BIT);
+        if (frame >= options.frames / 2) milliseconds += double(times[1] - times[0]) * gpu.tick, ++timed;
         if (!judge) continue;
         const auto score = compare(result.data, expected.data, output);
         total.psnr += score.psnr, total.ssim += score.ssim, ++scored;
@@ -352,18 +457,20 @@ Score run(Gpu& gpu, const Options& options) {
         const char* names[]{"input", "depth", "motion"};
         for (uint32_t i = 0; i < 3; ++i) {
             gpu.begin();
-            const ResolvePush small{{float(render.width), float(render.height)}, {}, {}, i};
+            const ResolvePush small{{float(render.width), float(render.height)}, {}, options.brightness, i};
             display.run(small, render, {inputs[i], nullptr, nullptr, nullptr, nullptr, nullptr}, &result);
             gpu.finish();
             write(options.save + "/" + names[i] + ".ppm", result.data, render);
         }
     }
-    return {total.psnr / scored, total.ssim / scored};
+    return {total.psnr / scored, total.ssim / scored, milliseconds / timed};
 }
 
 int usage() {
     std::puts("xess_upscale [--output 1920x1080] [--scale 2] [--frames 96] [--speed 1, 0 stands still]\n"
-              "             [--upscaler bilinear|temporal] [--flip jx|jy|mx|my]... [--save folder for .ppm pictures]\n"
+              "             [--upscaler bilinear|temporal|xess] [--dll folder of libxess.dll] [--input 1130x636 instead of --scale]\n"
+              "             [--brightness 1] [--flip jx|jy|mx|my]... [--save folder for .ppm pictures] [--queues shows XeSS's queue calls]\n"
+              "xess_upscale --sizes [--output 1920x1080]   the input size of every XeSS setting\n"
               "xess_upscale --check   proves on a small picture that colour, jitter, depth and motion fit together");
     return 2;
 }
@@ -375,10 +482,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string name = argv[i];
         if (name == "--check") { checking = true; continue; }
+        if (name == "--queues") { options.queues = true; continue; }
+        if (name == "--sizes") { options.sizes = true; options.upscaler = "xess"; continue; }
         if (++i == argc) return usage();
         const char* value = argv[i];
         if (name == "--output") { if (std::sscanf(value, "%ux%u", &options.output.width, &options.output.height) != 2) return usage(); }
+        else if (name == "--input") { if (std::sscanf(value, "%ux%u", &options.input.width, &options.input.height) != 2) return usage(); }
         else if (name == "--scale") options.scale = float(std::atof(value));
+        else if (name == "--brightness") options.brightness = float(std::atof(value));
         else if (name == "--frames") options.frames = std::atoi(value);
         else if (name == "--speed") options.speed = float(std::atof(value));
         else if (name == "--upscaler") options.upscaler = value;
@@ -391,13 +502,14 @@ int main(int argc, char** argv) {
         } else return usage();
     }
     if (options.scale < 1 || options.frames < 1 || !options.output.width || !options.output.height ||
-        (options.upscaler != "bilinear" && options.upscaler != "temporal")) return usage();
+        (options.upscaler != "bilinear" && options.upscaler != "temporal" && options.upscaler != "xess")) return usage();
+    if (options.upscaler == "xess" && options.dll.empty()) options.dll = XESS_DLLS;
     if (!options.save.empty()) std::filesystem::create_directories(options.save);
 
-    Gpu gpu;
+    Gpu gpu(options);
     const auto show = [&](const char* name, const Options& o) {
         const auto score = run(gpu, o);
-        std::printf("%-24s PSNR %6.2f dB  SSIM %.4f\n", name, score.psnr, score.ssim);
+        std::printf("%-24s PSNR %6.2f dB  SSIM %.4f  GPU %.2f ms\n", name, score.psnr, score.ssim, score.milliseconds);
         return score.psnr;
     };
     if (!checking) return show(options.upscaler.c_str(), options), 0;

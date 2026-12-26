@@ -1,8 +1,6 @@
 #include "vulkan_abi.hpp"
 
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 
 namespace sotr {
 namespace {
@@ -160,8 +158,7 @@ const Command commands[]{
 };
 
 void trace(const char* name, const char* problem) {
-    static const bool wanted = [] { const auto v = std::getenv("SOTR_XESS_TRACE"); return v && !std::strcmp(v, "1"); }();
-    if (wanted) std::fprintf(stderr, "[sotr-native] XeSS asked Vulkan for %s: %s\n", name, problem);
+    if (tracingXess()) std::fprintf(stderr, "[SOTR] XeSS asked Vulkan for %s: %s\n", name, problem);
 }
 
 MSABI void* instanceProc(VkInstance, const char*);
