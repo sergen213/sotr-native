@@ -1118,8 +1118,9 @@ void Xout_of_range(const Context* caller, const char* text) { throwStd(caller, o
 void Xregex_error(const Context* caller, int code) {
     static const char* const names[]{"collate", "ctype", "escape", "backref", "brack", "paren", "brace", "badbrace", "range", "space",
                                      "badrepeat", "complexity", "stack", "parse", "syntax"};
-    const bool known = code >= 0 && code < int(std::size(names));
-    throwStd(caller, regexError, known ? ("regex_error(error_" + std::string(names[code]) + ")").c_str() : "regex_error", code);
+    char text[48] = "regex_error"; // No std::string: a throw does not come back to destroy it.
+    if (code >= 0 && code < int(std::size(names))) std::snprintf(text, sizeof(text), "regex_error(error_%s)", names[code]);
+    throwStd(caller, regexError, text, code);
 }
 SOTR_THROWS(Xbad_alloc)
 SOTR_THROWS(Xbad_function_call)
