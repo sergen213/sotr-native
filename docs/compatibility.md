@@ -26,12 +26,13 @@ Every feature is detected on its own when the game creates its Vulkan device. A 
 - Ray-traced shadows, CORTAO, Anti-Lag 2 and either upscaler can be combined freely.
 - Adaptive ray tracing only has an effect while ray-traced shadows are on.
 - Global illumination and reflections work on their own, with or without each other and ray-traced shadows. Once on, they keep their video memory until the game closes: 570 MB for the level on a 24 GB card, 190 MB on one with 4 GB, and 49 bytes per rendered pixel.
+- Leave global illumination and reflections off on an integrated GPU that shares 8 GB or less. The game has already filled that memory, and nothing can make room: Cozumel fell from 75 to 20 FPS in a simulation at 4K. A graphics card with 6 or 8 GB of its own is fine.
 - While FSR runs, the game's TAA is skipped. The first frame without an upscaled image runs it again.
 - Integrated GPUs get a smaller ray tracing scene. When it does not fit, the affected shadow cascade uses the game's shadow map.
 
 ## Tested hardware
 
-All measurements and pictures come from a Radeon RX 7900 XTX with RADV (Mesa 26.3.2) on Linux 7.3. No other GPU, driver or Steam Deck was measured for this version.
+All measurements and pictures come from a Radeon RX 7900 XTX with RADV (Mesa 26.3.2 and 26.3.3) on Linux 7.3 and 7.4. No other GPU, driver or Steam Deck was measured.
 
 Missing features were simulated on that card with a small Vulkan layer that hides them. The game started and the picture was correct in all 17 cases. Real FPS, standing in the village, Ultra, frame generation on where it was available:
 
@@ -49,6 +50,8 @@ Missing features were simulated on that card with a small Vulkan layer that hide
 | More than 12 or 8 push descriptors | Rays are traced in place | 76, 72 |
 | Card with its own memory, 8 or 4 GB shared | Smaller ray tracing scene | 84, 55 |
 | Anti-Lag | Off | 77 |
+
+Global illumination and reflections were on Ultra in eleven such cases. They went away without position fetch, with fewer than 26 push descriptors or 25 storage buffers, and wherever ray-traced shadows went away. Everything else stayed on, and the picture was correct.
 
 The 6 and 8 GB cards in the measurements were simulated as well: the Linux kernel enforced the limit on the same card.
 
