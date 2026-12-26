@@ -182,7 +182,7 @@ public:
     }
     // Null, or why there is no frame generation.
     const char* startGenerator(D3d12& d3d) {
-        generator = std::make_unique<FrameGeneration>(d3d, xell.context(), XESS_DLLS, output, input, false, 120);
+        generator = std::make_unique<FrameGeneration>(&d3d, xell.context(), XESS_DLLS, output, input, false, 120);
         while (generator->state() == FrameGeneration::State::Starting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return generator->state() == FrameGeneration::State::Failed ? generator->reason() : nullptr;
     }
