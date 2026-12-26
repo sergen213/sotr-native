@@ -1,6 +1,74 @@
 #include "../cadence.hpp"
 #include <cstdio>
 
+namespace {
+using sotr::SceneSplit;
+// The timestamps of a scene cut like this, with a long wait of the GPU at both flips.
+std::vector<uint64_t> play(std::span<const uint64_t> costs, SceneSplit::Cuts cuts) {
+    std::vector<uint64_t> ticks{50000};
+    for (unsigned i = 0; i < costs.size(); ++i) {
+        if (i && (i == cuts.generated || i == cuts.real)) ticks.push_back(ticks.back() + 7000);
+        ticks.push_back(ticks.back() + costs[i]);
+    }
+    return ticks;
+}
+uint64_t sum(std::span<const uint64_t> costs, unsigned from, unsigned to) {
+    uint64_t total = 0;
+    for (unsigned i = from; i < to; ++i) total += costs[i];
+    return total;
+}
+bool splits() {
+    // Seven buffers of the game, the upscaler in the last but one, and frame generation behind them.
+    // Cutting by number put nearly all work on one side and halved the frame rate.
+    const uint64_t light[]{600, 700, 900, 800, 1000, 5500, 200, 3000};
+    SceneSplit split;
+    auto cuts = split.early(8, 0, 150, 0);
+    split.measure(8, play(light, cuts), cuts, 0);
+    cuts = split.early(8, 0, 150, 1);
+    const auto between = sum(light, cuts.generated, cuts.real), whole = sum(light, 0, 8) + 150;
+    if (std::max(between, whole - between) > whole * 53 / 100) {
+        std::fprintf(stderr, "Uneven halves: %llu of %llu\n", static_cast<unsigned long long>(between), static_cast<unsigned long long>(whole));
+        return false;
+    }
+    // With room below the display's limit nothing may delay the pair.
+    cuts = split.early(8, 9000, 150, 1);
+    if (cuts.generated || std::max(sum(light, 0, cuts.real), whole - sum(light, 0, cuts.real)) > 9000) {
+        std::fputs("Delayed the pair without need\n", stderr);
+        return false;
+    }
+    // More geometry buffers than ever measured: the upscaler stays in the last but two.
+    const auto more = split.early(12, 0, 150, 1);
+    if (more.real != 11 && more.real != 10) {
+        std::fprintf(stderr, "Lost the end of the scene: %u of 12\n", more.real);
+        return false;
+    }
+    // A scene that arrives late gets only what fits before the real image.
+    if (split.late(8, 2300, 1) != SceneSplit::Cuts{0, 3} || split.late(8, 500, 1).real) {
+        std::fputs("Late scene missed the remaining time\n", stderr);
+        return false;
+    }
+    // Clocks that run backwards say nothing.
+    auto broken = play(light, cuts);
+    broken[3] = 0;
+    split.measure(8, broken, cuts, 2);
+    if (split.late(8, 2300, 2) != SceneSplit::Cuts{0, 3} || !split.fresh(8, 2) || split.fresh(8, 5000) || split.fresh(12, 2)) {
+        std::fputs("Invalid timestamps or old costs replaced a valid measurement\n", stderr);
+        return false;
+    }
+    // Every cut must read back the same costs, also with empty pieces.
+    for (unsigned a = 0; a <= 8; ++a)
+        for (unsigned b = a; b <= 8; ++b) {
+            SceneSplit fresh;
+            fresh.measure(8, play(light, {a, b}), {a, b}, 0);
+            if (fresh.late(8, sum(light, 0, 5), 0).real != 5) {
+                std::fprintf(stderr, "Costs shifted with cuts %u and %u\n", a, b);
+                return false;
+            }
+        }
+    return true;
+}
+} // namespace
+
 int main() {
     using namespace std::chrono_literals;
     using Clock = sotr::Cadence::Clock;
@@ -68,31 +136,7 @@ int main() {
         loaded.real = real;
     }
 
-    // A nearly 10 ms lighting pass sits in a 22 ms render. Counting
-    // command buffers rather than GPU time puts both flips on the same side.
-    sotr::FrameBatch batch;
-    sotr::FrameBatch::Times ticks{};
-    for (unsigned i = 0, j = 0; i <= batch.samples; ++i) {
-        ticks[j++] = 50000 + i * 500 + (i > 14 ? 10000 : 0) + (i > 9 ? 3000 : 0) + (i > 20 ? 5000 : 0);
-        if (i == 9 || i == 20) {
-            ticks[j] = ticks[j - 1] + (i == 9 ? 3000 : 5000);
-            ++j;
-        }
-    }
-    batch.measure(ticks, {9, 20});
-    const auto middle = batch.cost[batch.early.real] - batch.cost[batch.early.generated];
-    if (batch.early.generated > 14 || batch.early.real <= 14 || batch.early.real >= batch.samples ||
-        middle < 10500 || middle > 11500 || batch.late(11000).real != 14 ||
-        batch.late(1000).real != 2 || batch.late(300).real) {
-        std::fputs("Scene or late submit missed the actual remaining GPU budget\n", stderr);
-        return 1;
-    }
-    ticks[9] = 0;
-    batch.measure(ticks, {9, 20});
-    if (batch.late(11000).real != 14) {
-        std::fputs("Invalid GPU timestamp replaced a valid schedule\n", stderr);
-        return 1;
-    }
+    if (!splits()) return 1;
 
     // A sustained 20 FPS render must settle at a 25 ms half-period,
     // not continually reset the timer as if coming out of a loading screen.

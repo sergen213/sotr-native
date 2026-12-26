@@ -4,55 +4,103 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace sotr {
-// The next game batch shares the presentation queue. Fit half of its GPU
-// work between the two flips; counting command buffers misses long RT passes.
-struct FrameBatch {
-    static constexpr unsigned samples = 24;
-    // One additional timestamp after each present isolates the work in
-    // the three pieces from time spent waiting for the presentation thread.
-    static constexpr unsigned marks = samples + 3;
-    using Times = std::array<uint64_t, marks>;
+// The next scene shares the queue with the two flips of a pair, and no flip can interrupt a command
+// buffer. So the scene is cut in front of both, by measured GPU time: with few draws one buffer
+// can take half of the frame, and equal numbers of buffers leave the GPU idle for the other half.
+class SceneSplit {
+public:
+    static constexpr unsigned limit = 128; // Command buffers. The game submits up to about 90.
+    // One timestamp in front of every piece, because the GPU may wait there, and one behind each buffer.
+    static constexpr unsigned marks = limit + 3;
     struct Cuts {
-        unsigned generated, real;
+        unsigned generated, real; // Buffers in front of each flip.
+        bool operator==(const Cuts &) const = default;
     };
-    // Cold start: straddle lighting, leaving the temporal resolve in the tail.
-    static constexpr Cuts initial{9, 20};
-    Cuts early = initial;
-    std::array<uint64_t, samples + 1> cost{};
 
-    Cuts late(uint64_t remaining) const {
-        if (!cost.back()) return {};
+    // The scene arrived before the generated flip. Equal halves without an idle GPU, then the
+    // earliest pair. `shortest` is the least time per image, `rest` the work between two scenes.
+    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t now) {
+        const auto &sum = sums(count, now);
+        const auto total = sum.back() + rest;
+        const auto half = [&](Cuts c) {
+            const auto between = sum[c.real] - sum[c.generated];
+            return std::max(between, total - between);
+        };
+        Cuts best{0, count / 2};
+        for (unsigned a = 0; a <= count; ++a)
+            for (unsigned b = a; b <= count; ++b)
+                if (half({a, b}) < half(best)) best = {a, b};
+        // Every buffer in front of the generated flip delays both images: take the
+        // first cut that costs at most 3 % of the frame rate, or nothing below the display's limit.
+        const auto enough = std::max(shortest, half(best) + half(best) / 32);
+        for (unsigned a = 0; a < best.generated; ++a)
+            for (unsigned b = a; b <= count; ++b)
+                if (half({a, b}) <= enough && (best.generated != a || half({a, b}) < half(best))) best = {a, b};
+        return best;
+    }
+
+    // The generated image is out: as much as fits before the real one.
+    Cuts late(unsigned count, uint64_t remaining, uint64_t now) {
+        if (!newest) return {};
+        const auto &sum = sums(count, now);
         unsigned b = 0;
-        while (b + 1 < samples && cost[b + 1] <= remaining) ++b;
+        while (b < count && sum[b + 1] <= remaining) ++b;
         return {0, b};
     }
 
-    void measure(const Times &t, Cuts cuts) {
-        if (!std::is_sorted(t.begin(), t.end())) return;
-        for (unsigned i = 0, j = 0; i < samples; ++i, ++j) {
-            j += (i == cuts.generated) + (i == cuts.real);
-            cost[i + 1] = cost[i] + (t[j + 1] - t[j]);
+    // Whether scenes with this many buffers were measured lately.
+    bool fresh(unsigned count, uint64_t now) const {
+        return !table[count].sum.empty() && now - table[count].time < 600;
+    }
+
+    void measure(unsigned count, std::span<const uint64_t> ticks, Cuts cuts, uint64_t now) {
+        if (!count || count > limit || !std::ranges::is_sorted(ticks)) return;
+        std::vector<uint64_t> sum(count + 1);
+        size_t t = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            // A piece starts with a timestamp of its own, behind the wait for the flip.
+            if (i && (i == cuts.generated || i == cuts.real)) ++t;
+            if (t + 1 >= ticks.size()) return;
+            sum[i + 1] = sum[i] + (ticks[t + 1] - ticks[t]);
+            ++t;
         }
-        const auto work = cost.back();
-        if (!work) return;
-        const auto distance = [](uint64_t a, uint64_t b) { return std::max(a, b) - std::min(a, b); };
-        uint64_t best = UINT64_MAX;
-        // Feral's large lighting pass moves as worker counts change. Prefer
-        // boundaries in cheap stretches over an exact fit next to a long pass.
-        for (unsigned a = 1; a < samples - 1 && cost[a] <= work / 2; ++a) {
-            for (unsigned b = a + 1; b < samples; ++b) {
-                const auto error = distance(cost[b] - cost[a], work / 2);
-                const auto edges = (cost[a + 1] - cost[a - 1]) + (cost[b + 1] - cost[b - 1]);
-                const auto drift = distance(a, initial.generated) + distance(b, initial.real);
-                const auto score = error + edges / 4 + drift * (work / 128);
-                if (score < best) {
-                    best = score;
-                    early = {a, b};
-                }
-            }
+        if (!sum.back()) return;
+        auto &entry = table[count];
+        if (fresh(count, now))
+            for (unsigned i = 0; i <= count; ++i) sum[i] = (sum[i] + entry.sum[i]) / 2;
+        entry = {std::move(sum), now};
+        newest = count;
+    }
+
+private:
+    struct Entry {
+        std::vector<uint64_t> sum; // GPU time of the first i buffers.
+        uint64_t time{};
+    };
+    std::array<Entry, limit + 1> table; // By number of buffers: the game alternates between layouts.
+    std::vector<uint64_t> guess;
+    unsigned newest{};
+
+    const std::vector<uint64_t> &sums(unsigned count, uint64_t now) {
+        if (fresh(count, now)) return table[count].sum;
+        auto &result = guess;
+        result.assign(count + 1, 0);
+        if (!newest) {
+            for (unsigned i = 0; i <= count; ++i) result[i] = i;
+            return result;
         }
+        // Geometry fills more or fewer buffers from frame to frame, the ones at the end always hold
+        // lighting, upscaler, interface and frame generation. Match those, stretch the others.
+        const auto &from = table[newest].sum;
+        const unsigned same = std::min({4u, count, newest}), front = count - same, source = newest - same;
+        for (unsigned i = 1; i <= front; ++i) result[i] = from[source * i / front];
+        for (unsigned i = 1; i <= same; ++i) result[front + i] = result[front] + from[source + i] - from[source];
+        return result;
     }
 };
 
@@ -65,14 +113,19 @@ struct Cadence {
     int refresh{};
     bool overlapped{};
 
+    // The least time per image. Leave 2% headroom below the VRR ceiling.
+    Clock::duration shortest() const {
+        using namespace std::chrono;
+        return refresh ? duration_cast<Clock::duration>(duration<double>(1.0 / (0.98 * refresh))) : Clock::duration::zero();
+    }
+
     Clock::time_point generatedDeadline(Clock::time_point now, int hz) {
         using namespace std::chrono;
-        // Leave 2% headroom below the VRR ceiling for both images.
-        const auto minimum = hz ? duration_cast<Clock::duration>(duration<double>(1.0 / (0.98 * hz))) : Clock::duration::zero();
         const auto elapsed = now - ready;
         ready = now;
-        if (refresh != hz || elapsed > std::max(4 * spacing, Clock::duration(milliseconds(80)))) {
-            refresh = hz;
+        const bool changed = std::exchange(refresh, hz) != hz;
+        const auto minimum = shortest();
+        if (changed || elapsed > std::max(4 * spacing, Clock::duration(milliseconds(80)))) {
             real = {};
             spacing = jitter = {};
         }

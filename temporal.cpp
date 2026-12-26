@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 namespace sotr {
 namespace {
@@ -71,8 +72,10 @@ struct Temporal {
     FfxResourceInternal flowVector{-1}, sceneChange{-1};
 
     Clock::time_point lastTime{};
-    uint64_t lastSerial{};
-    bool history{}, lastReversed{}, lastGenerated{}, failed{};
+    uint64_t lastSerial{}, generatedSerial{};
+    bool history{}, lastReversed{}, failed{};
+    FfxFsr3UpscalerDispatchDescription toGenerate{}; // What generate() needs of the frame that was upscaled last.
+    bool generating{};
 
     ~Temporal() {
         if (sharedCreated) {
@@ -389,6 +392,20 @@ struct Temporal {
         check(ffxFrameInterpolationDispatch(interpolation.get(), &fi), "dispatch frame interpolation");
     }
 
+    // Behind the scene, in a command buffer of its own. No image after a restart of the history.
+    Image generateFrame(VkCommandBuffer cmd) {
+        if (!std::exchange(generating, false)) return {};
+        const auto inputs = memoryBarrier(effectWrite, effectUse);
+        barrier(cmd, {&inputs, 1}, {});
+        toGenerate.commandList = ffxGetCommandListVK(cmd);
+        // After a menu both histories need one frame before there is anything between two.
+        const bool reset = toGenerate.reset || generatedSerial + 1 != lastSerial;
+        interpolate(toGenerate, lastSerial, reset);
+        if (profileLevel()) profileEffect(cmd, "companion: frame interpolation");
+        generatedSerial = lastSerial;
+        return reset ? Image{} : generated.image;
+    }
+
     Output dispatch(VkCommandBuffer cmd, const TemporalFrame& frame) {
         const auto render = frame.color.size;
         const auto display = frame.outputSize;
@@ -429,18 +446,15 @@ struct Temporal {
             if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
         }
         if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : "companion: FSR 3");
-        // Re-enabling FG after a menu must seed both histories without presenting that first midpoint.
-        const bool resetGeneration = reset || !lastGenerated;
-        if (frame.generate) interpolate(up, frame.serial, resetGeneration);
-        if (frame.generate && profileLevel()) profileEffect(cmd, "companion: frame interpolation");
+        generating = frame.generate;
+        if (generating) toGenerate = up;
 
-        // onScale and captureHud issue the transfer-read and compute-read barriers at first use.
+        // onScale and generateFrame issue the transfer-read and compute-read barriers at first use.
         history = true;
         lastTime = now;
         lastSerial = frame.serial;
         lastReversed = frame.camera.reversed;
-        lastGenerated = frame.generate;
-        return {upscaled.image, frame.generate && !resetGeneration ? generated.image : Image{}};
+        return {upscaled.image, generating};
     }
 };
 
@@ -482,6 +496,17 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
     // A failed SDK dispatch may already be recorded. Keep its resources alive until device idle.
     if (active) active->failed = true;
     if (frame.upscaler >= 2) disableFsr4();
+    return {};
+}
+
+Image generate(VkCommandBuffer cmd) {
+    if (!active || active->failed) return {};
+    try {
+        return active->generateFrame(cmd);
+    } catch (const Failure& e) {
+        std::fprintf(stderr, "[sotr-native] %s failed (%d); disabling temporal processing until teardown\n", e.operation, e.code);
+    }
+    active->failed = true;
     return {};
 }
 
