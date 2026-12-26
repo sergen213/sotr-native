@@ -9,7 +9,20 @@ target_include_directories(sotr_xess PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_compile_options(sotr_xess PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(sotr_xess PUBLIC Threads::Threads)
 
+# Prints the versions of Intel's DLLs.
+add_executable(xess_versions EXCLUDE_FROM_ALL ${CMAKE_CURRENT_LIST_DIR}/tools/versions.cpp)
+target_link_libraries(xess_versions PRIVATE sotr_xess)
+
 if(BUILD_TESTING)
+    set_target_properties(xess_versions PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME xess_versions COMMAND xess_versions ${XESS_SDK}/bin)
+    set_tests_properties(xess_versions PROPERTIES SKIP_RETURN_CODE 77)
+    # As the game gets it: inside a shared object.
+    add_library(xess_layer MODULE)
+    target_link_libraries(xess_layer PRIVATE sotr_xess)
+    set_target_properties(xess_layer PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_options(xess_layer PRIVATE -Wl,-z,defs)
+    add_test(NAME xess_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DLAYER=$<TARGET_FILE:xess_layer> -P ${CMAKE_CURRENT_LIST_DIR}/tests/exports.cmake)
     set(here ${CMAKE_CURRENT_LIST_DIR}/tests)
     add_executable(test_xess_host ${here}/host.cpp)
     target_link_libraries(test_xess_host PRIVATE sotr_xess)

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <asm/prctl.h>
 #include <climits>
-#include <csetjmp>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -19,8 +18,7 @@
 #include <vector>
 
 namespace sotr::host {
-// Replaced by exceptions.cpp and streams.cpp where they are part of the build.
-[[gnu::weak]] std::span<const Export> exceptionExports() { return {}; }
+// Replaced by streams.cpp where it is part of the build.
 [[gnu::weak]] std::span<const Export> streamExports() { return {}; }
 
 namespace {
@@ -91,12 +89,6 @@ std::mutex registry;          // Guards threads and additions to moduleList. Nev
 auto& threads = *new std::vector<Thread*>; // Threads outlive the destructors of globals.
 
 thread_local Thread* self;
-
-struct Guard {
-    jmp_buf target;
-    Guard* outer;
-};
-thread_local Guard* innermost;
 
 void notify(Module& module, uint32_t reason) {
     for (auto callback = module.tlsCallbacks; callback && *callback; ++callback) (*callback)(module.image.base, reason, nullptr);
@@ -438,26 +430,6 @@ void enterThread() {
 uint32_t& lastError() {
     enterThread();
     return self->lastError;
-}
-
-// Weak like the tables above: exceptions.cpp also cleans up after the exceptions it ends.
-[[gnu::weak]] bool guarded(void (*body)(void*), void* context) {
-    FloatState floats;
-    enterThread();
-    struct Scope : Guard {
-        ~Scope() { innermost = outer; }
-    } scope;
-    scope.outer = innermost;
-    if (_setjmp(scope.target)) return false;
-    innermost = &scope;
-    body(context);
-    return true;
-}
-
-[[gnu::weak]] void escape(const char* reason) {
-    std::fprintf(stderr, "[SOTR] XeSS: %s\n", reason);
-    if (!innermost) std::abort();
-    _longjmp(innermost->target, 1);
 }
 
 Module* load(const char* path) {

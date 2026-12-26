@@ -1,4 +1,5 @@
 #include "exceptions.hpp"
+#include "win32.hpp"
 
 #include <algorithm>
 #include <alloca.h>
@@ -1200,6 +1201,7 @@ bool uncaughtException() {
 }
 
 bool guarded(void (*body)(void*), void* context) {
+    FloatState floats;
     enterThread();
     Guard guard;
     guard.previous = thread.guard;

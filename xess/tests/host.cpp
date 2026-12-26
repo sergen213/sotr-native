@@ -57,7 +57,8 @@ struct Surroundings {
             if (handlers[i].sa_handler != other.handlers[i].sa_handler || handlers[i].sa_flags != other.handlers[i].sa_flags) return false;
         for (int i = 1; i < NSIG; ++i)
             if (sigismember(&blocked, i) != sigismember(&other.blocked, i)) return false;
-        return locale == other.locale && folder == other.folder && floats.vector == other.floats.vector && floats.x87 == other.floats.x87;
+        return locale == other.locale && folder == other.folder && (floats.vector & 0xffc0) == (other.floats.vector & 0xffc0) && // Not the marks of past operations.
+                floats.x87 == other.floats.x87;
     }
 };
 
