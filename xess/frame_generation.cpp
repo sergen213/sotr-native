@@ -22,7 +22,7 @@ template <class R, class... A> struct Microsofts<R(A...)> { using type = R(MSABI
 #define FG_CALLS(X) X(xefgSwapChainD3D12CreateContext) X(xefgSwapChainSetLoggingCallback) X(xefgSwapChainSetLatencyReduction) \
     X(xefgSwapChainD3D12InitFromSwapChainDesc) X(xefgSwapChainD3D12GetSwapChainPtr) X(xefgSwapChainSetEnabled) \
     X(xefgSwapChainD3D12TagFrameResource) X(xefgSwapChainTagFrameConstants) X(xefgSwapChainSetPresentId) \
-    X(xefgSwapChainGetLastPresentStatus) X(xefgSwapChainDestroy)
+    X(xefgSwapChainGetLastPresentStatus) X(xefgSwapChainGetProperties) X(xefgSwapChainDestroy)
 struct Library {
 #define X(name) Microsofts<decltype(::name)>::type name{};
     FG_CALLS(X)
@@ -93,6 +93,8 @@ struct FrameGeneration::Impl final : Screen {
     Entry* current = nullptr;
     std::thread::id own;
     bool enabled = false, lost = false;
+    std::atomic<bool> wanted = true;
+    uint32_t supported = 0; // Written before Ready.
     uint32_t lastPictures = 0; // The number of the last frame that had some.
     uint64_t lastFence = 0, lastFinished = 0;
     std::thread thread;
@@ -191,8 +193,12 @@ struct FrameGeneration::Impl final : Screen {
         xefg_swapchain_d3d12_init_params_t options{};
         options.initFlags = reversedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
         options.maxInterpolatedFrames = 1;
-        return FG_TRY(xefgSwapChainD3D12InitFromSwapChainDesc, context, window, &chain, nullptr, queue.get(), factory.get(), &options) &&
-               FG_TRY(xefgSwapChainD3D12GetSwapChainPtr, context, __uuidof(IDXGISwapChain3), swapchain.raw());
+        xefg_swapchain_properties_t properties{};
+        if (!FG_TRY(xefgSwapChainD3D12InitFromSwapChainDesc, context, window, &chain, nullptr, queue.get(), factory.get(), &options) ||
+            !FG_TRY(xefgSwapChainD3D12GetSwapChainPtr, context, __uuidof(IDXGISwapChain3), swapchain.raw()) ||
+            !FG_TRY(xefgSwapChainGetProperties, context, &properties)) return false;
+        supported = properties.maxSupportedInterpolations;
+        return true;
     }
 
     void barrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -238,7 +244,10 @@ struct FrameGeneration::Impl final : Screen {
         constants.motionVectorScaleX = frame.motionScaleX;
         constants.motionVectorScaleY = frame.motionScaleY;
         constants.resetHistory = frame.cut || frame.number != lastPictures + 1;
-        constants.frameRenderTime = frame.milliseconds;
+        // The DLL holds back its present of the rendered picture for up to half of the frame time it is told, and our
+        // next Present waits for that one: 20 ms with frames of 100 and 20 ms in turn. Showing pictures in time is not
+        // its job here, so it gets 1 ms. Far less, or zero, and it goes by its own measurements again.
+        constants.frameRenderTime = 1;
         if (!tag(frame.number, XEFG_SWAPCHAIN_RES_DEPTH, e.depthPicture) || !tag(frame.number, XEFG_SWAPCHAIN_RES_MOTION_VECTOR, e.motionPicture) ||
             !FG_TRY(xefgSwapChainTagFrameConstants, context, frame.number, &constants)) return false;
         lastPictures = frame.number;
@@ -276,8 +285,13 @@ struct FrameGeneration::Impl final : Screen {
             queued.pop_front();
             if (working) {
                 hold.unlock();
-                if (!enabled) enabled = working = FG_TRY(xefgSwapChainSetEnabled, context, 1);
-                working = working && (job.entry ? generate(*job.entry) : show(job.number));
+                if (const bool on = wanted; on != enabled) {
+                    working = FG_TRY(xefgSwapChainSetEnabled, context, on);
+                    enabled = on;
+                    lastPictures = 0;
+                }
+                if (job.entry && !enabled) job.entry->result = {Result::None, 0, "switched off"};
+                working = working && (job.entry && enabled ? generate(*job.entry) : show(job.number));
                 if (!working) state = State::Failed;
                 hold.lock();
             }
@@ -311,6 +325,12 @@ const char* FrameGeneration::reason() const {
     std::lock_guard hold(impl->lock);
     return impl->why.c_str();
 }
+std::span<const char* const> FrameGeneration::deviceExtensions() {
+    static const char* const names[]{VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
+    return names;
+}
+uint32_t FrameGeneration::supported() const { return impl->state == State::Ready ? impl->supported : 0; }
+void FrameGeneration::enable(bool on) { impl->wanted = on; }
 VkSemaphore FrameGeneration::inputs() const { return impl->input.game; }
 VkSemaphore FrameGeneration::outputs() const { return impl->finished.game; }
 
