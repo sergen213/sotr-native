@@ -1,11 +1,20 @@
 #pragma once
+#include <span>
 
 namespace sotr {
 enum Feature : unsigned { Upscaling, Generation, SunShadows, Latency, Cortao, AdaptiveRays, Diagnostics, IndirectLight, Reflections, FeatureCount };
 // The choices of the first rows, by technology. Their order is the order in the menu and in the settings file.
 enum Upscaler : unsigned { NoUpscaler, Fsr3, Fsr4Int8, Fsr4Lite, XessUpscaler };
-enum Generator : unsigned { NoGenerator, FsrGenerator, XessGenerator };
+enum Generator : unsigned { NoGenerator, FsrGenerator, XessGenerator, FsrThree, XessFour }; // Without a number: 2x.
 enum LowLatency : unsigned { NoLatency, AntiLag, XeLL };
+constexpr bool madeByFsr(unsigned generator) { return generator == FsrGenerator || generator == FsrThree; }
+constexpr bool madeByXess(unsigned generator) { return generator == XessGenerator || generator == XessFour; }
+// When its images are, between the rendered ones before (0) and after them (1), rising. Up to mostGenerated.
+inline constexpr float imageTimes[]{0.5f, 1 / 3.f, 2 / 3.f, 0.25f, 0.5f, 0.75f};
+constexpr std::span<const float> generatedTimes(unsigned generator) {
+    const std::span all(imageTimes);
+    return !generator ? all.first(0) : generator == FsrThree ? all.subspan(1, 2) : generator == XessFour ? all.subspan(3) : all.first(1);
+}
 
 // What this device, driver and installation can do.
 struct Abilities {

@@ -427,7 +427,7 @@ VkResult fetch(Pending &pair) {
         if (made[i].state == Result::None) pair.missing = made[i].reason;
         if (made[i].state == Result::Pending) {
             pair.missing = "XeSS did not answer";
-            withdraw(Generation, XessGenerator);
+            withdraw(Generation, rendering > 1 ? XessFour : XessGenerator);
             break;
         }
     }
@@ -996,7 +996,7 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
         }
     }
     if (state.size.width != size.width || state.size.height != size.height) return;
-    const bool xess = made.generating == XessGenerator;
+    const bool xess = madeByXess(made.generating);
     if (!pass.pool || (xess && !pass.interface.image)) {
         auto result = pass.pool ? VK_SUCCESS : createPass(d, family, pass);
         if (result == VK_SUCCESS && xess) result = create(d, VK_IMAGE_USAGE_SAMPLED_BIT, pass.interface);
@@ -1007,7 +1007,7 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
         }
     }
     auto *const source = xess ? intelFrames() : nullptr;
-    const auto times = source ? source->times() : generatedTimes();
+    const auto times = source ? source->times() : generatedTimes(made.generating);
     if (xess) {
         if (!source) return;
         // The frame that had the last one was never presented.
@@ -1031,10 +1031,10 @@ void recordGeneration(const Device &d, uint32_t family, uint64_t frame, VkComman
         split(pass.cmd, family, pass, made, ui);
         describe(pass.shot, made, camera);
     } else {
-        for (size_t i = 0; i < times.size() && shows; ++i) {
+        for (size_t i = 0; i < times.size(); ++i) {
             const auto generated = generate(pass.cmd, times[i]);
-            shows = generated.view != VK_NULL_HANDLE;
-            if (shows) compose(pass.cmd, generated, state.composed[i], ui, bgra);
+            shows &= generated.view != VK_NULL_HANDLE;
+            if (generated.view) compose(pass.cmd, generated, state.composed[i], ui, bgra);
         }
     }
     if (profileLevel()) profileEnd(pass.cmd);

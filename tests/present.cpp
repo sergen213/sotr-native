@@ -139,7 +139,6 @@ void markSubmission() {}
 void markLastSubmission() {}
 unsigned withdrawn;
 void withdraw(Feature, unsigned) { ++withdrawn; }
-std::span<const float> generatedTimes() { return times; }
 Image generate(VkCommandBuffer cb, float at) {
     clear(cb, inScene.image, color(frameTime - 1 + at, 0.4f));
     return inScene.image;
@@ -308,7 +307,7 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
             for (int k = 0; k < int(pieces); ++k) scenes.emplace_back(t.scene[k], i * int(pieces) + k);
         }
         const auto frame = gameFrames.record(t.scene[pieces - 1]);
-        Output made{picture.image, depth.image, motion.image, !i, run.xess ? unsigned(XessGenerator) : unsigned(FsrGenerator)};
+        Output made{picture.image, depth.image, motion.image, !i, run.xess ? unsigned(XessGenerator) : run.images > 1 ? unsigned(FsrThree) : unsigned(FsrGenerator)};
         Camera camera{};
         camera.jitterX = float(frameTime / 1000); // Tells the stand-in the time.
         auto shown = ui;
@@ -497,12 +496,12 @@ int main() {
 
     using namespace std::chrono_literals;
     const Run runs[]{
-        {1, false}, {2, false}, {3, false}, {1, true}, {2, true}, {3, true},
-        {.images = 3, .xess = false, .mode = VK_PRESENT_MODE_FIFO_KHR}, {.images = 3, .xess = true, .mode = VK_PRESENT_MODE_FIFO_KHR},
+        {1, false}, {2, false}, {1, true}, {2, true}, {3, true},
+        {.images = 2, .xess = false, .mode = VK_PRESENT_MODE_FIFO_KHR}, {.images = 3, .xess = true, .mode = VK_PRESENT_MODE_FIFO_KHR},
         {.images = 1, .xess = true, .missing = {0}}, {.images = 3, .xess = true, .missing = {0}}, {.images = 3, .xess = true, .missing = {1}},
         {.images = 3, .xess = true, .missing = {2}}, {.images = 3, .xess = true, .missing = {0, 1, 2}}, {.images = 2, .xess = true, .missing = {0, 1}},
-        {.images = 3, .xess = false, .room = 1}, {.images = 3, .xess = true, .room = 1}, {.images = 3, .xess = true, .room = 2},
-        {.images = 1, .xess = false, .frames = 60, .period = 24ms}, {.images = 3, .xess = false, .frames = 60, .period = 24ms},
+        {.images = 2, .xess = false, .room = 1}, {.images = 3, .xess = true, .room = 1}, {.images = 3, .xess = true, .room = 2},
+        {.images = 1, .xess = false, .frames = 60, .period = 24ms}, {.images = 2, .xess = false, .frames = 60, .period = 24ms},
         {.images = 1, .xess = true, .frames = 60, .period = 24ms}, {.images = 2, .xess = true, .frames = 60, .period = 24ms}, {.images = 3, .xess = true, .frames = 60, .period = 24ms},
     };
     for (const auto& run : runs) play(run, surface, ui, hud, upscaled, work);

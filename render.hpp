@@ -2,7 +2,6 @@
 #include <volk.h>
 #include <vulkan/vk_layer.h>
 #include <cstdint>
-#include <span>
 
 namespace sotr {
 struct Device {
@@ -47,9 +46,8 @@ struct Output {
     unsigned generating; // The generator for the images between this frame and the last one. FSR: generate().
 };
 Output temporal(const Device&, VkCommandBuffer, const TemporalFrame&);
-// When FSR's images are, between the rendered ones before (0) and after them (1). Up to mostGenerated.
-std::span<const float> generatedTimes();
-// The one at that time, for the frame upscaled last. No view when there is nothing to show yet.
+// The image of FSR at one of the generatedTimes(), for the frame upscaled last. Every frame that wants one gets all
+// calls, in the order of the times. No view when there is nothing to show yet.
 Image generate(VkCommandBuffer, float at);
 void destroyGeneration(); // The GPU no longer uses it. Made again when a frame asks for it.
 void destroyTemporal();

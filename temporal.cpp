@@ -437,7 +437,7 @@ struct Temporal {
     Output dispatch(VkCommandBuffer cmd, const TemporalFrame& frame) {
         const auto render = frame.color.size;
         const auto display = frame.outputSize;
-        if (frame.generator == FsrGenerator && !interpolation) createGeneration(render, display);
+        if (madeByFsr(frame.generator) && !interpolation) createGeneration(render, display);
         FfxFsr3UpscalerDispatchDescription up{};
         up.commandList = ffxGetCommandListVK(cmd);
         const auto& preparedColor = prepareInputs(cmd, frame);
@@ -477,7 +477,7 @@ struct Temporal {
             if (!history) std::fprintf(stderr, "[SOTR] Upscaler dispatched: FSR 3.1.4\n");
         }
         if (profileLevel()) profileEffect(cmd, fsr4 ? "companion: FSR 4" : xess ? "companion: XeSS" : "companion: FSR 3");
-        generating = frame.generator == FsrGenerator;
+        generating = madeByFsr(frame.generator);
         if (generating) toGenerate = up;
 
         // onScale and generateFrame issue the transfer-read and compute-read barriers at first use.
@@ -530,10 +530,6 @@ Output temporal(const Device& device, VkCommandBuffer cmd, const TemporalFrame& 
     return {};
 }
 
-std::span<const float> generatedTimes() {
-    static constexpr float times[]{0.5f}; // The shaders know no other.
-    return times;
-}
 Image generate(VkCommandBuffer cmd, float) {
     if (!active || active->failed) return {};
     try {
