@@ -40,11 +40,13 @@ void beginFrame(void*, uint32_t);
 void endSimulation(void*, uint32_t);
 void drawFrame(void*, uint32_t);
 void renderFrame(void*, uint32_t);
+void finishFrame(void*, uint32_t);
 const Hook hooks[]{
     {*reinterpret_cast<std::atomic<Method>*>(0x39ed9c0), reinterpret_cast<Method>(0x11970e0), beginFrame}, // Before input.
     {*reinterpret_cast<std::atomic<Method>*>(0x3a77eb0), reinterpret_cast<Method>(0x1807770), endSimulation}, // Before the wait.
     {*reinterpret_cast<std::atomic<Method>*>(0x3a77ea8), reinterpret_cast<Method>(0x18065d0), drawFrame}, // After it.
     {*reinterpret_cast<std::atomic<Method>*>(0x3a77eb8), reinterpret_cast<Method>(0x1806660), renderFrame}, // On the render thread.
+    {*reinterpret_cast<std::atomic<Method>*>(0x3a77ec0), reinterpret_cast<Method>(0x1807910), finishFrame}, // There, at its end.
 };
 
 struct Driver {
@@ -188,6 +190,11 @@ void drawFrame(void* self, uint32_t frame) {
 void renderFrame(void* self, uint32_t frame) {
     if (std::lock_guard guard(lock); true) pairs.render(frame - 1); // The game has counted on since it was drawn.
     hooks[3].original(self, frame);
+}
+
+void finishFrame(void* self, uint32_t unused) {
+    if (std::lock_guard guard(lock); true) pairs.finish();
+    hooks[4].original(self, unused);
 }
 
 bool patchLoop(bool install) {
