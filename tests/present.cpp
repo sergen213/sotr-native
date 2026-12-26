@@ -156,6 +156,7 @@ Image generate(VkCommandBuffer cb, float at) {
 
 // The stand-in for XeSS. Its commands follow the scene on the same queue.
 uint32_t presentNumber;
+void holdFrames(std::chrono::nanoseconds) {}
 uint32_t presentedNumber() { return late ? presentNumber : 0; }
 struct FrameGeneration::Impl {};
 struct Stand {

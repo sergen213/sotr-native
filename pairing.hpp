@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <utility>
 
@@ -63,4 +65,12 @@ private:
     unsigned behind{}; // Presents in a row with another finished frame waiting.
     bool known{}, submitting{};
 };
+
+// The time from one frame to the next in the main loop while the display holds the game back. `shortest` is what the
+// presenter allows per frame. `queue` is how long the last frame lay waiting for the render thread: that much later it
+// could have been simulated. A small rest stays, so that a slow frame does not come late to its flip.
+inline std::chrono::nanoseconds heldFrame(std::chrono::nanoseconds shortest, std::chrono::nanoseconds queue) {
+    constexpr std::chrono::nanoseconds rest = std::chrono::microseconds(2500);
+    return shortest + std::clamp((queue - rest) / 16, -shortest / 100, shortest / 24);
+}
 } // namespace sotr

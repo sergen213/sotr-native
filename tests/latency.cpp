@@ -4,6 +4,7 @@
 #include "../xess/latency.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -175,6 +176,37 @@ void pairing() {
     check(!play.wrong && !play.holes(after), "after a loading screen");
 }
 
+// A main loop, a render thread that takes a frame when the display has room for it, and a GPU that is slower or faster.
+void holding() {
+    using namespace std::chrono;
+    using Ms = duration<double, std::milli>;
+    const auto play = [](double shortest, double gpu, double& waited) { // Returns the time per frame, both at the end.
+        double loop = 0, taken = 0, queue = 0, start = 0;
+        waited = 0;
+        for (int i = 0; i < 3000; ++i) {
+            const auto held = sotr::heldFrame(duration_cast<nanoseconds>(Ms(shortest)), duration_cast<nanoseconds>(Ms(queue)));
+            const double work = 2 + (i * 37 % 11) * .1; // Simulation and draw lists.
+            loop = std::max({loop + Ms(held).count(), loop + work, taken}); // The game's own wait: one frame may lie there.
+            const double ready = loop + work;
+            taken = std::max(ready, taken + std::max(shortest, gpu));
+            queue = taken - ready;
+            if (i == 1999) start = taken;
+            if (i >= 2000) waited += queue / 1000;
+        }
+        return (taken - start) / 1000;
+    };
+    double waited;
+    for (const double shortest : {4., 12.755, 19.13, 25.5, 51.}) {
+        const double frame = play(shortest, 1, waited);
+        check(frame < shortest * 1.001, "the display never waits for the main loop");
+        check(waited > 1 && waited < 4, "a simulation hardly waits");
+        for (const double slower : {1.01, 1.03, 1.2, 2.}) {
+            const double busy = play(shortest, shortest * slower, waited);
+            check(busy < shortest * slower * 1.001, "a GPU that is the limit never waits for the main loop");
+        }
+    }
+}
+
 // ---- The game
 using Pump = void (*)();
 using Loop = void (*)(void*, uint32_t);
@@ -263,12 +295,32 @@ void markers() {
         check(mine.marks[mine.sleeps[i]] == all, "a frame has six markers in their order");
     }
 
+    const auto pace = [&](int frames) { // Milliseconds per frame.
+        const auto begin = std::chrono::steady_clock::now();
+        for (int i = 0; i < frames; ++i) simulate(), present();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count() / frames;
+    };
+    sotr::holdFrames(std::chrono::milliseconds(4));
+    const double held = pace(50);
+    check(held > 3.9 && held < 6, "the main loop keeps to the presenter's pace"); // A busy machine may be late.
+    double least = 100; // After a menu or a loading screen. A busy machine may be late once, not each time.
+    for (int i = 0; i < 5; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        least = std::min(least, pace(1));
+    }
+    check(least < 3, "the first frame after a pause does not wait for an old deadline");
+    sotr::holdFrames({});
+    check(pace(50) < 3, "and only while it has one");
+
     retire(xell);
     for (int i = 0; i < 10; ++i) check(!present(), "no numbers after XeLL"), simulate(), pump();
     check(driverInputs > 10 && driverOn, "Anti-Lag 2 comes back");
     choice = sotr::NoLatency;
     present();
     const auto inputs = driverInputs;
+    sotr::holdFrames(std::chrono::milliseconds(4));
+    check(pace(50) < 3, "nothing holds the game back without low latency");
+    sotr::holdFrames({});
     for (int i = 0; i < 10; ++i) present(), simulate(), pump();
     check(driverInputs == inputs && !driverOn && driverOffs == 2, "off is off");
     sotr::removeInputHook();
@@ -320,6 +372,7 @@ void threads() {
 
 int main() {
     pairing();
+    holding();
     if (!makeGame()) return std::printf("skipped: the game's addresses are taken\n"), failures ? 1 : 77;
     markers();
     threads();

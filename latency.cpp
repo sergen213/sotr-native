@@ -149,6 +149,30 @@ void sampleInput() {
     if (first) std::fprintf(stderr, "[SOTR] AMD Anti-Lag 2 on\n");
 }
 
+// Frame generation shows only so many images a second. When that holds the game back and not the GPU, neither limiter
+// sees a reason to wait: finished simulations then lie waiting, one or two frames long. So the main loop itself waits
+// before it reads the input.
+class Hold {
+    std::atomic<std::chrono::nanoseconds> shortest{}, queue{};
+    std::array<Clock::time_point, 8> drawn{}; // Under the lock, by the game's numbers.
+    Clock::time_point last{}; // Only the main loop uses it.
+
+public:
+    void limit(std::chrono::nanoseconds frame) { shortest.store(frame, std::memory_order_relaxed); }
+    void draw(uint32_t frame) { drawn[frame % drawn.size()] = Clock::now(); }
+    void render(uint32_t frame) { queue.store(Clock::now() - drawn[frame % drawn.size()], std::memory_order_relaxed); }
+    void wait() {
+        const auto now = Clock::now();
+        const auto frame = shortest.load(std::memory_order_relaxed);
+        const auto due = last + heldFrame(frame, queue.load(std::memory_order_relaxed));
+        last = now;
+        if (!frame.count() || now >= due) return;
+        last = due;
+        std::this_thread::sleep_until(due - std::chrono::microseconds(100));
+        while (Clock::now() < due) __builtin_ia32_pause(); // The scheduler wakes up late.
+    }
+} hold;
+
 // Runs number(pairs), then call(xell, that number) without the lock. Does nothing without XeLL or for number zero.
 void withXell(auto number, auto call) {
     std::unique_lock guard(lock);
@@ -169,6 +193,7 @@ void markSimulationEnd() {
 
 void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
+    if (std::unique_lock guard(lock); xell || (driver.update && lowLatency() == AntiLag)) guard.unlock(), hold.wait();
     withXell([](FramePairs& p) { return simulating = p.simulate(); }, [](Xell& x, uint32_t frame) {
         x.sleep(frame);
         x.mark(frame, Xell::Marker::SimulationStart);
@@ -183,12 +208,12 @@ void endSimulation(void* self, uint32_t unused) {
 }
 
 void drawFrame(void* self, uint32_t frame) {
-    if (std::lock_guard guard(lock); true) pairs.draw(frame);
+    if (std::lock_guard guard(lock); true) pairs.draw(frame), hold.draw(frame);
     hooks[2].original(self, frame);
 }
 
 void renderFrame(void* self, uint32_t frame) {
-    if (std::lock_guard guard(lock); true) pairs.render(frame - 1); // The game has counted on since it was drawn.
+    if (std::lock_guard guard(lock); true) pairs.render(frame - 1), hold.render(frame - 1); // The game has counted on since it was drawn.
     hooks[3].original(self, frame);
 }
 
@@ -253,6 +278,8 @@ bool installInputHook(const Device& gpu, bool antiLag) {
     driver = {gpu.device, fn};
     return fn != nullptr;
 }
+
+void holdFrames(std::chrono::nanoseconds shortest) { hold.limit(shortest); }
 
 void useXell(Xell* next) {
     std::unique_lock guard(lock);
