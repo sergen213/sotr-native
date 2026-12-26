@@ -4,6 +4,7 @@
 #include <asm/prctl.h>
 #include <climits>
 #include <csetjmp>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,7 +30,7 @@ constexpr size_t page = 4096, maxModules = 64;
 struct Directory {
     uint32_t address, size;
 };
-enum { exportTable = 0, importTable = 1, exceptionTable = 3, relocationTable = 5, tlsTable = 9, delayTable = 13 };
+enum { exportTable = 0, importTable = 1, resourceTable = 2, exceptionTable = 3, relocationTable = 5, tlsTable = 9, delayTable = 13 };
 struct Headers {
     uint32_t signature;
     uint16_t machine, sections;
@@ -168,7 +169,7 @@ struct Exports {
     std::mutex lock;
     std::unordered_map<std::string_view, void*> table;
     Exports() {
-        for (auto part : {win32Exports(), crtExports(), exceptionExports(), streamExports()})
+        for (auto part : {win32Exports(), fileExports(), crtExports(), stdioExports(), exceptionExports(), streamExports()})
             for (auto& entry : part) table.emplace(entry.name, entry.address);
     }
 };
@@ -191,7 +192,7 @@ void bind(const Module& module, const Headers& headers) {
             if (auto found = ordinal ? nullptr : standIn(name)) *to = found;
             else if (trap) {
                 *to = traps.add(at<char>(module, dll), name);
-                if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: %s wants %s!%s\n", module.name.c_str(), at<char>(module, dll), name);
+                trace("%s wants %s!%s", module.name.c_str(), at<char>(module, dll), name);
             }
         }
     };
@@ -345,14 +346,29 @@ Module* moduleAt(uintptr_t address) {
     return nullptr;
 }
 
+const uint8_t* resources(const Module& module) {
+    auto address = at<Headers>(module, *at<uint32_t>(module, 60))->directories[resourceTable].address;
+    return address ? module.image.base + address : nullptr;
+}
+
 const Image* imageAt(uintptr_t address) {
     auto module = moduleAt(address);
     return module ? &module->image : nullptr;
 }
 
 bool tracing() {
-    static const bool on = [] { auto v = std::getenv("SOTR_TRACE"); return v && !std::strcmp(v, "1"); }();
+    static const bool on = [] { auto v = std::getenv("SOTR_XESS_TRACE"); return v && !std::strcmp(v, "1"); }();
     return on;
+}
+
+void trace(const char* format, ...) {
+    if (!tracing()) return;
+    char line[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(line, sizeof line, format, arguments);
+    va_end(arguments);
+    std::fprintf(stderr, "[SOTR] XeSS: %s\n", line);
 }
 
 void provide(std::span<const Export> more) {
@@ -476,7 +492,7 @@ Module* load(const char* path) {
         &start);
     module->state = start.accepted ? Module::ready : Module::failed;
     if (!start.accepted) return refuse("refused to start", 1114); // ERROR_DLL_INIT_FAILED
-    if (tracing()) std::fprintf(stderr, "[SOTR] XeSS: %s is at %p\n", resolved, static_cast<void*>(module->image.base));
+    trace("%s is at %p", resolved, static_cast<void*>(module->image.base));
     return module;
 }
 

@@ -216,21 +216,32 @@ MSABI int32_t _wgetenv_s(size_t* needed, char16_t* out, size_t space, const char
     return !value || !space ? 0 : copy<char16_t>(out, space, 0, wide);
 }
 MSABI uint32_t ___lc_codepage_func() { return 0; } // The "C" locale.
+// Microsoft's struct lconv. In the "C" locale only the decimal point is not empty.
+struct Conventions {
+    const char* text[10];
+    char numbers[8];
+    const char16_t* wide[8];
+};
+MSABI const Conventions* localeconv() {
+    static constexpr Conventions plain{{".", "", "", "", "", "", "", "", "", ""},
+                                       {CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX},
+                                       {u".", u"", u"", u"", u"", u"", u"", u""}};
+    return &plain;
+}
 MSABI int32_t _waccess(const char16_t* path, int32_t mode) {
     if (!path) return fail(msInvalid), -1;
     if (!access(linuxPath(narrow(path)).c_str(), mode & 6)) return 0; // 2 and 4 mean the same on Linux.
-    crtErrno() = errno; // ENOENT, EACCES: the same numbers.
+    crtErrno() = crtError(errno);
     return -1;
 }
 
-#define ENTRY(function) {#function, reinterpret_cast<void*>(&function)}
 const Export table[] = {
     ENTRY(___lc_codepage_func), ENTRY(_callnewh), ENTRY(_cexit), ENTRY(_configure_narrow_argv),
     ENTRY(_crt_at_quick_exit), ENTRY(_crt_atexit), ENTRY(_dclass), ENTRY(_dsign), ENTRY(_dupenv_s), ENTRY(_errno),
     ENTRY(_execute_onexit_table), ENTRY(_fdclass), ENTRY(_initialize_narrow_environment), ENTRY(_initialize_onexit_table),
     ENTRY(_initterm), ENTRY(_initterm_e), ENTRY(_invalid_parameter_noinfo), ENTRY(_invalid_parameter_noinfo_noreturn),
     ENTRY(_ldclass), ENTRY(_register_onexit_function), ENTRY(_seh_filter_dll), ENTRY(_splitpath_s), ENTRY(_stricmp), ENTRY(_waccess),
-    ENTRY(_wgetenv_s), ENTRY(abort), ENTRY(atof), ENTRY(atoi), ENTRY(calloc), ENTRY(ceilf), ENTRY(free), ENTRY(getenv),
+    ENTRY(_wgetenv_s), ENTRY(abort), ENTRY(atof), ENTRY(atoi), ENTRY(calloc), ENTRY(ceilf), ENTRY(free), ENTRY(getenv), ENTRY(localeconv),
     ENTRY(malloc), ENTRY(memchr), ENTRY(memcmp), ENTRY(memcpy), ENTRY(memmove), ENTRY(memset), ENTRY(powf), ENTRY(realloc),
     ENTRY(roundf), ENTRY(sqrt), ENTRY(strcat_s), ENTRY(strchr), ENTRY(strcpy_s), ENTRY(strncmp), ENTRY(strtol), ENTRY(tanf),
     ENTRY(terminate), ENTRY(wcschr), ENTRY(wcscpy_s), ENTRY(wcsncpy_s), ENTRY(wcsrchr), ENTRY(wcsstr), ENTRY(wcstol),

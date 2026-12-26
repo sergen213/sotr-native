@@ -1,7 +1,10 @@
 # Every part adds its sources to this library. An object library, so that exceptions.cpp and streams.cpp
 # replace the empty tables of host.cpp wherever they are linked.
 find_package(Threads REQUIRED)
-add_library(sotr_xess OBJECT ${CMAKE_CURRENT_LIST_DIR}/host.cpp ${CMAKE_CURRENT_LIST_DIR}/win32.cpp ${CMAKE_CURRENT_LIST_DIR}/crt.cpp)
+add_library(sotr_xess OBJECT)
+foreach(source host win32 files crt stdio)
+    target_sources(sotr_xess PRIVATE ${CMAKE_CURRENT_LIST_DIR}/${source}.cpp)
+endforeach()
 target_include_directories(sotr_xess PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_compile_options(sotr_xess PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(sotr_xess PUBLIC Threads::Threads)
@@ -10,6 +13,9 @@ if(BUILD_TESTING)
     set(here ${CMAKE_CURRENT_LIST_DIR}/tests)
     add_executable(test_xess_host ${here}/host.cpp)
     target_link_libraries(test_xess_host PRIVATE sotr_xess)
+    add_executable(test_xess_windows ${here}/windows.cpp)
+    target_link_libraries(test_xess_windows PRIVATE sotr_xess)
+    add_test(NAME xess_windows COMMAND test_xess_windows)
     # Loads a small DLL of our own. Skipped without a compiler for one.
     find_program(CLANG_FOR_DLL clang)
     find_program(LINKER_FOR_DLL lld-link)
