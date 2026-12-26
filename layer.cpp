@@ -6,6 +6,7 @@
 #include "frames.hpp"
 #include "intel.hpp"
 #include "light.hpp"
+#include "memory.hpp"
 #include "menu.hpp"
 #include "probe_light.hpp"
 #include "sun_mask.hpp"
@@ -1224,6 +1225,10 @@ VkResult mapMemory(VkDevice d,VkDeviceMemory m,VkDeviceSize offset,VkDeviceSize 
     }
     return r;
 }
+void freeMemory(VkDevice d,VkDeviceMemory m,const VkAllocationCallbacks* a){
+    if(!a && d==gpu.device && (rtAvailable || lightAvailable))retire(gpu,m);
+    else vkFreeMemory(d,m,a);
+}
 void unmapMemory(VkDevice d,VkDeviceMemory m){
     {std::lock_guard guard(resources.mutex);resources.maps.erase(m);}
     vkUnmapMemory(d,m);
@@ -1494,6 +1499,7 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
         }else if(wanted==surface.minImageCount)sizing.asked=0;
     }
     const auto number=endFrame();
+    collectRetired();
     const bool generated=shown && frame.displayed && frame.output.generating;
     if(shown){
         frame.done=number;
@@ -1525,6 +1531,7 @@ void destroyDevice(VkDevice d,const VkAllocationCallbacks* a){
         else destroyShadows();
         waitForDevice(d);
         destroyLight();
+        finishMemory();
         for(const auto& [image,view]:resources.motionViews)vkDestroyImageView(d,view,nullptr);
         resources.motionViews.clear();
         swapchain={};
@@ -1901,6 +1908,7 @@ PFN_vkVoidFunction route(const char* n){
     PROC(CreateBuffer,createBuffer);
     PROC(BindBufferMemory,bindBufferMemory);
     PROC(DestroyBuffer,destroyBuffer);
+    PROC(FreeMemory,freeMemory);
     PROC(MapMemory,mapMemory);
     PROC(UnmapMemory,unmapMemory);
     return nullptr;

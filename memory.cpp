@@ -97,11 +97,13 @@ struct Retired {
     VkAccelerationStructureKHR structure;
     Block block;
     Picture picture;
+    VkDeviceMemory memory;
 };
 void destroy(Retired& r) {
     if (r.structure) vkDestroyAccelerationStructureKHR(r.device, r.structure, nullptr);
     if (r.block.buffer) destroyBlock(r.device, r.block);
     if (r.picture.image.image) destroyPicture(r.device, r.picture);
+    if (r.memory) vkFreeMemory(r.device, r.memory, nullptr);
 }
 // Bytes the driver would still give this process. Negative when it uses too much already.
 bool freeMemory(const Device& d, int64_t& bytes) {
@@ -167,10 +169,11 @@ struct MemoryWorker {
 };
 static MemoryWorker worker;
 
-static void retire(const Device& d, VkAccelerationStructureKHR structure, const Block& block, const Picture& picture) {
+static void retire(const Device& d, VkAccelerationStructureKHR structure, const Block& block, const Picture& picture,
+                   VkDeviceMemory memory = VK_NULL_HANDLE) {
     std::lock_guard lock(worker.mutex);
     worker.start(d);
-    worker.retired.push_back({frameValue(), d.device, structure, block, picture});
+    worker.retired.push_back({frameValue(), d.device, structure, block, picture, memory});
 }
 void retire(const Device& d, Block& block) {
     if (block.buffer) retire(d, VK_NULL_HANDLE, std::exchange(block, {}), {});
@@ -180,6 +183,9 @@ void retire(const Device& d, Picture& picture) {
 }
 void retire(const Device& d, VkAccelerationStructureKHR structure) {
     if (structure) retire(d, structure, {}, {});
+}
+void retire(const Device& d, VkDeviceMemory memory) {
+    if (memory) retire(d, VK_NULL_HANDLE, {}, {}, memory);
 }
 void collectRetired() {
     std::lock_guard lock(worker.mutex);

@@ -442,7 +442,6 @@ void renewMemory(uint64_t frame) {
         captures.adopt();
         arrangeStreams();
     }
-    collectRetired();
 }
 void setFlag(uint32_t index,uint32_t value) {
     std::memcpy(scene.table.data+(blockCount+index)*sizeof(value),&value,sizeof(value));

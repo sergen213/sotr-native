@@ -32,6 +32,9 @@ void destroyPicture(VkDevice, Picture&); // The GPU no longer uses it.
 void retire(const Device&, Block&);
 void retire(const Device&, Picture&);
 void retire(const Device&, VkAccelerationStructureKHR);
+// What the game frees. Our rays, builds and lookups read its meshes, matrices and textures up to a frame after the
+// game's own last use: the game presents on another thread, so its frames and ours are not told apart exactly.
+void retire(const Device&, VkDeviceMemory);
 void collectRetired(); // Once per frame.
 void finishMemory(); // The device is idle: destroy what is left and stop the thread.
 

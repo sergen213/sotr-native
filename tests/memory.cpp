@@ -144,6 +144,20 @@ int main() {
     finishMemory();
     CHECK(alive()==0);
 
+    // The same for memory that the game frees.
+    VkDeviceMemory theirs{};
+    const VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,mb,0};
+    CHECK(vkAllocateMemory(d.device,&info,nullptr,&theirs)==VK_SUCCESS && alive()==1);
+    const auto last=frameValue();
+    retire(d,theirs);
+    finished=last-1;
+    collectRetired();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(alive()==1);
+    finished=last;
+    collectRetired();
+    CHECK(soon([] { return alive()==0; }));
+
     // The arena of the frames: wraps around, never into a part that is still read.
     FrameArena arena;
     CHECK(!arena.next() && arena.open(d,1000,usage));
