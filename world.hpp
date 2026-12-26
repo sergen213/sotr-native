@@ -23,7 +23,7 @@ struct MeshDraw {
 void noteMesh(const Device&, const MeshDraw&); // Any recording thread.
 void forgetMeshes(VkBuffer); // The game destroys it.
 void forgetMeshes(VkBuffer, VkDeviceSize offset, VkDeviceSize bytes); // The game writes into it.
-void advanceWorld(); // Once per present.
+void advanceWorld(); // Before the game records a frame, on its render thread.
 
 // Mirrored in world.glsl.
 constexpr uint32_t maxNotes = 8192, maxPlaces = 32768, maxInstances = 16384;

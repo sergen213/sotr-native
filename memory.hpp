@@ -32,8 +32,8 @@ void destroyPicture(VkDevice, Picture&); // The GPU no longer uses it.
 void retire(const Device&, Block&);
 void retire(const Device&, Picture&);
 void retire(const Device&, VkAccelerationStructureKHR);
-// What the game destroys. Frames that are recorded already can still read it: the textures and materials of a cascade
-// that is held for one more frame, and the meshes and matrices of the traced level, which are known by address only.
+// What the game destroys. A frame that is recorded but not submitted yet can still read it: a cascade that is held for
+// one more frame uses the textures and materials of the frame before.
 void retire(const Device&, VkObjectType, uint64_t handle);
 void collectRetired(); // Once per frame.
 bool freeRetired(); // Room for the game: destroy now what the GPU is through with. False when there is nothing.

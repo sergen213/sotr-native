@@ -166,7 +166,6 @@ uint32_t surfaceMinImages{}, pushLimit{};
 // What the size of the swapchain depends on, besides the generator that it was made for.
 struct { uint32_t game{}, most{}, asked{}; } sizing;
 bool active{}, rtAvailable{}, fgAvailable{}, fsrAvailable{}, fsr4Available{}, xessAvailable{}, xessGenerationAvailable{}, antiLagAvailable{}, cortaoAvailable{}, lightAvailable{};
-bool framesCounted{}; // The traced level learns from the game's render thread when a frame begins.
 std::atomic<bool> rt{}, fg{}, tracedLight{};
 std::atomic<unsigned> fsr{};
 Generating generation{};
@@ -1453,12 +1452,14 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
         // Handhelds save their battery instead.
         if(enabled("SOTR_DISK_AWAKE") && props.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)keepDiskAwake(true);
         const bool latency=hooked && (antiLagAvailable || canGenerate || lightAvailable) && installInputHook(gpu,antiLagAvailable);
-        framesCounted=hooked && lightAvailable && countFrames(advanceWorld);
+        // Presents cannot tell the frames apart: they come late, from another thread. A frame on the GPU would then
+        // follow the notes of the next one into memory that it does not know yet.
+        const bool framesCounted=hooked && lightAvailable && countFrames(advanceWorld);
         // Full INT8 has a nondeterministic border prepass on odd output sizes.
         const bool evenExtent=!(config.imageExtent.width%2 || config.imageExtent.height%2);
         configureGraphics({.fsr=fsrAvailable,.fsr4=fsr4Available && evenExtent,.xess=xessAvailable,.generation=canGenerate,
                            .xessGeneration=xessGenerationAvailable && canGenerate && hooked,.antiLag=latency,.xell=false,
-                           .shadows=rtAvailable,.light=lightAvailable,.cortao=cortaoAvailable});
+                           .shadows=rtAvailable,.light=framesCounted,.cortao=cortaoAvailable});
         std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",offered(Upscaling,Fsr4Int8) ? "available" : "unsupported or disabled");
         std::fprintf(stderr,"[SOTR] Intel XeSS %s: %s\n",Xess::version(),xessAvailable ? "available" : "unsupported, disabled or not installed");
         std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
@@ -1489,8 +1490,6 @@ VkResult queuePresent(VkQueue q,const VkPresentInfoKHR* info){
         return presentAlone(q,info);
     }
     if(rtAvailable)advanceCasterFrame();
-    // Too late while the last frame waits for its present and the next one is recorded already, but better than nothing.
-    if(lightAvailable && !framesCounted)advanceWorld();
     updateOptions();
     presenter=std::this_thread::get_id();
     presentFamily=family;
