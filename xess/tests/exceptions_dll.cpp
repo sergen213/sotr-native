@@ -2,6 +2,8 @@
 
 // What only a DLL can do: structured exceptions, walking its own stack, and mistakes that end a call.
 extern "C" int _fltused = 0;
+extern void* const typeInfoTable __asm__("??_7type_info@@6B@"); // Every type descriptor names it, nothing here uses it.
+void* const typeInfoTable = nullptr;
 extern "C" int __std_type_info_compare(const void*, const void*);
 bool type_info::operator==(const type_info& other) const {
     return !__std_type_info_compare(&undecorated, &other.undecorated);
