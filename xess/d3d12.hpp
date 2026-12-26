@@ -65,7 +65,8 @@ public:
     };
     bool share(Timeline&);
     void destroy(Timeline&);
-    // What the queue got so far comes before it, and what it gets later comes after it.
+    // What the queue got so far comes before it, and what it gets later comes after it. Whatever signals the
+    // value has to be submitted before wait(), or the driver may hold up the thread.
     bool wait(ID3D12CommandQueue*, const Timeline&, uint64_t value);
     bool signal(ID3D12CommandQueue*, const Timeline&, uint64_t value);
 
