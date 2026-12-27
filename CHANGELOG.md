@@ -21,7 +21,7 @@ Older versions are described in the [GitHub releases](https://github.com/sergen2
 
 - Frame generation could fall to half the frame rate and stay there until you opened a menu. Two benchmark scenes at 4K: 58 to 136 and 84 to 156 shown FPS.
 - After a short hitch, frame generation left out two images, and after some window changes it stayed off until the next start. The log now says when it is on, paused or off, and why images are missing.
-- Global illumination and reflections could make the graphics card reset. Rays for one frame followed objects of the next one into memory that the card did not know yet, most likely together with frame generation.
+- With global illumination or reflections on, one frame could follow the objects of the next one into memory that the graphics card did not know yet, most likely together with frame generation. Such a page fault resets the card.
 - AMD Anti-Lag 2 had no effect. It waited in a place that does not hold the game back. Now it more than halves the time from reading the input to the finished frame: from 36 to 16 ms in the village at 4K, at the same frame rate, without frame generation.
 - With frame generation, finished frames waited in line for the display whenever it could not show more images. Now the game reads your input later instead, and the image shows a newer moment, whether Low Latency is on or off. On a 160 Hz display, from reading the input to the image: 44 to 24 ms with FSR 2x, 70 to 37 ms with FSR 3x, 51 to 31 ms with XeSS 2x and 102 to 57 ms with XeSS 4x, at the same frame rate.
 

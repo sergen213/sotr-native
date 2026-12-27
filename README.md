@@ -10,7 +10,7 @@ You need an installed copy of the game. This is not a game port, a Proton mod or
 - **Up to three generated images.** FSR 3x and XeSS 4x join 2x from both makers. Every upscaler works with every frame generation.
 - **Frame generation that keeps going.** Version 0.4.0 could fall to half the frame rate until you opened a menu, and lose generated images without telling you.
 - **Low latency that works.** AMD Anti-Lag 2 had no effect before. Now a frame is finished 16 instead of 36 ms after the game read your input.
-- **No more resets of the graphics card** that global illumination and reflections could cause, mostly together with frame generation.
+- **One cause of graphics card resets fixed.** Global illumination and reflections could read memory that the card did not know yet, most likely together with frame generation.
 
 | Shown FPS at 4K, all ray tracing on Ultra | 0.4.0 with FSR 2x | FSR 2x | FSR 3x | XeSS 2x | XeSS 4x |
 | --- | --- | --- | --- | --- | --- |
