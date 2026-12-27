@@ -199,9 +199,9 @@ void markSimulationEnd() {
 
 void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
-    const bool held = lowLatency() != NoLatency && hold.wait();
-    withXell([](FramePairs& p) { return simulating = p.simulate(); }, [held](Xell& x, uint32_t frame) {
-        if (!held) x.sleep(frame); // Now and then it sleeps far too long, also when the hold has done its work.
+    const bool wait = lowLatency() != NoLatency && !hold.wait();
+    withXell([](FramePairs& p) { return simulating = p.simulate(); }, [wait](Xell& x, uint32_t frame) {
+        if (wait) x.sleep(frame); // Now and then it sleeps far too long, also when the hold has done its work.
         x.mark(frame, Xell::Marker::SimulationStart);
     });
     sampleInput();

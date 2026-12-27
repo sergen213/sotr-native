@@ -156,8 +156,8 @@ struct MenuData {
     Option options[rowCount] = {
         {Upscaling, "UPSCALER", "Renders fewer pixels and rebuilds the picture at full size. Requires TAA. FSR is made by AMD, XeSS by Intel."},
         {Upscaling, "UPSCALER QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
-        {Generation, "FRAME GENERATION", "Shows one (2x), two (3x) or three (4x) generated images between two rendered ones. Requires TAA, turns on an upscaler, and XeSS also Intel XeLL."},
-        {Latency, "LOW LATENCY", "Your input reaches the screen sooner: each frame starts as late as possible. XeSS Frame Generation needs Intel XeLL and selects it."},
+        {Generation, "FRAME GENERATION", "Shows one (2x), two (3x) or three (4x) generated images between two rendered ones. Requires TAA and turns on an upscaler."},
+        {Latency, "LOW LATENCY", "Your input reaches the screen sooner: each frame starts as late as possible. XeSS Frame Generation uses Intel XeLL for this."},
         {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
         {IndirectLight, "RAY-TRACED GLOBAL ILLUMINATION", "Light bounces off nearby surfaces and takes on their color, and corners get darker. Higher quality traces more rays at a cost to frame rate."},
         {Reflections, "RAY-TRACED REFLECTIONS", "Smooth and wet surfaces also reflect what is not on the screen. Lowers the frame rate a little."},
@@ -263,8 +263,7 @@ Choices choicesOf(unsigned row) {
     else if (row == generationRow) {
         for (unsigned i : {NoGenerator, FsrGenerator, FsrThree, XessGenerator, XessFour})
             if (offered(Generation, i)) choices.add(i, generatorNames[i]);
-    } else if (row == latencyRow && madeByXess(generator())) choices.add(XeLL, latencyNames[XeLL]);
-    else if (row == latencyRow) offer(Latency, latencyNames);
+    } else if (row == latencyRow) offer(Latency, latencyNames);
     else {
         for (const auto& preset : presets)
             if (const unsigned f = fraction(preset)) choices.add(f, preset.name);
@@ -281,7 +280,7 @@ void syncDisplay(void* container) {
         const unsigned value = i == upscalerRow ? upscaler() : i == generationRow ? generator() : i == latencyRow ? lowLatency() : menu->scale.quality;
         const unsigned index = std::min(choices.index(value), choices.count - 1);
         const bool locked = i == qualityRow ? !selected(Upscaling) || displaySettings(nxApp()).scaleLocked
-                                            : choices.count < 2; // Nothing works here, or XeSS needs XeLL.
+                                            : choices.count < 2; // Nothing works here.
         auto& shown = menu->shown[i];
         if (shown.count == choices.count && std::equal(choices.values, choices.values + choices.count, shown.values)) {
             setValue(container, rowIds[i], index);

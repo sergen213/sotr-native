@@ -93,6 +93,12 @@ bool regression() {
             select(Generation, FsrGenerator, savedScale());
             if (generator() != FsrGenerator || lowLatency() != AntiLag) return false;
             select(Generation, XessGenerator, savedScale());
+            select(Latency, NoLatency, savedScale());
+            if (lowLatency() || offered(Latency, AntiLag)) return false;
+            select(Generation, FsrGenerator, savedScale());
+            if (lowLatency()) return false; // Off stays off with either.
+            select(Generation, XessGenerator, savedScale());
+            select(Latency, XeLL, savedScale());
             return lowLatency() == XeLL;
         }) &&
         session("XeSS without its files", plain, [] {
@@ -124,7 +130,7 @@ bool regression() {
         session("FSR 3x saved, XeSS 4x beside FSR", everything, [] {
             if (generator() != FsrThree || upscaler() != Fsr4Int8) return false;
             select(Generation, XessFour, savedScale());
-            if (generator() != XessFour || lowLatency() != XeLL || upscaler() != Fsr4Int8 || generatedTimes(XessFour).size() != 3) return false;
+            if (generator() != XessFour || lowLatency() || upscaler() != Fsr4Int8 || generatedTimes(XessFour).size() != 3) return false;
             withdraw(Generation, XessFour); // The second generator found no memory.
             return generator() == FsrGenerator && offered(Generation, XessGenerator) && !offered(Generation, XessFour);
         }) &&
