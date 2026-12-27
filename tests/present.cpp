@@ -64,7 +64,7 @@ VKAPI_ATTR VkResult VKAPI_CALL noteSubmit(VkQueue queue, uint32_t count, const V
                 for (auto& [cb, number] : scenes)
                     if (cb == info[s].pCommandBuffers[i]) event.pieces.push_back(number);
         event.fence = fence;
-        for (uint32_t s = 0; s < count && answers; ++s) // Nothing on the queue waits for a picture of XeSS: the next scene would, too.
+        for (uint32_t s = 0; s < count && times.size() > 1; ++s) // Several pictures of XeSS must not hold up the queue: the next scene would wait, too.
             for (uint32_t i = 0; i < info[s].waitSemaphoreCount; ++i) {
                 if (info[s].pWaitSemaphores[i] != answers) continue;
                 uint64_t reached;

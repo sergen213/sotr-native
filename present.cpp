@@ -448,7 +448,7 @@ VkResult fetch(Pending &pair) {
         while (which < rendering && made[which].state != Result::Ready) ++which;
         const bool ready = which < rendering, again = which == std::exchange(last, which); // Still in `composed`.
         pair.made += ready && !again;
-        // Here and not on the queue, where the game's next scene would have to wait as well.
+        // Here and not on the queue, where the game's next scene would have to wait as well. After one image it does anyway.
         if (ahead && ready && !again) reached(pair.source->outputs(), made[which].value);
         const VkSemaphore waits[]{pair.acquired[flip], pair.source->outputs()};
         const uint64_t values[]{0, ready ? made[which].value : 0};
