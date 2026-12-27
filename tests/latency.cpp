@@ -207,6 +207,27 @@ void holding() {
     }
 }
 
+void displayLimit() {
+    using namespace std::chrono_literals;
+    constexpr std::chrono::nanoseconds pace = 25500us;
+    sotr::DisplayLimit display;
+    const auto frames = [&](int count, std::chrono::nanoseconds frame) { // How many of them it takes for the display's.
+        int limited = 0;
+        for (int i = 0; i < count; ++i) limited += display.judge(pace, frame);
+        return limited;
+    };
+    check(frames(100, pace) == 100, "the display is the limit from the first frame");
+    check(frames(1, 200ms) == 1 && frames(50, pace) == 50, "one slow frame changes nothing");
+    check(frames(50, pace * 25 / 24) == 50 && frames(1, 200ms) == 1 && frames(50, pace) == 50, "nor while the hold empties the queue");
+    check(frames(100, pace * 3 / 2) < 20, "a GPU that is the limit is soon noticed");
+    int limited = 0; // XeLL makes short and long frames, only their mean counts.
+    for (int i = 0; i < 100; ++i) limited += display.judge(pace, i % 2 ? pace * 8 / 10 : pace * 22 / 10);
+    check(!limited, "short frames between long ones are no limit of the display");
+    check(frames(200, pace) > 80, "and it comes back");
+    check(!display.judge({}, pace) && !display.judge({}, 0ns), "no limit without a pace");
+    check(display.judge(pace / 2, pace), "a new pace begins anew");
+}
+
 // ---- The game
 using Pump = void (*)();
 using Loop = void (*)(void*, uint32_t);
@@ -301,8 +322,15 @@ void markers() {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count() / frames;
     };
     sotr::holdFrames(std::chrono::milliseconds(4));
+    const auto sleeps = mine.sleeps.size(), marked = mine.marks.size();
     const double held = pace(50);
     check(held > 3.9 && held < 6, "the main loop keeps to the presenter's pace"); // A busy machine may be late.
+    check(mine.sleeps.size() == sleeps && mine.marks.size() == marked + 50, "XeLL does not sleep meanwhile, but gets its markers");
+    for (int i = 0; i < 30; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(8)), simulate(), present();
+    check(mine.sleeps.size() > sleeps + 10, "XeLL sleeps while the GPU is the limit");
+    sotr::holdFrames({});
+    pace(1);
+    sotr::holdFrames(std::chrono::milliseconds(4));
     double least = 100; // After a menu or a loading screen. A busy machine may be late once, not each time.
     for (int i = 0; i < 5; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -376,6 +404,7 @@ void threads() {
 int main() {
     pairing();
     holding();
+    displayLimit();
     if (!makeGame()) return std::printf("skipped: the game's addresses are taken\n"), failures ? 1 : 77;
     markers();
     threads();
