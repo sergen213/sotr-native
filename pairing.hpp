@@ -73,4 +73,22 @@ inline std::chrono::nanoseconds heldFrame(std::chrono::nanoseconds shortest, std
     constexpr std::chrono::nanoseconds rest = std::chrono::microseconds(2500);
     return shortest + std::clamp((queue - rest) / 16, -shortest / 100, shortest / 24);
 }
+
+// Whether the display holds the game back and not the GPU, by the last thirty or so frames. A single slow frame does not
+// change that, and neither do the uneven frames that XeLL makes.
+class DisplayLimit {
+public:
+    // `shortest` as above, zero without a limit. `frame` is what the last one took.
+    bool judge(std::chrono::nanoseconds shortest, std::chrono::nanoseconds frame) {
+        // It takes a moment to see that the display is the limit, but only a few frames to see that it is not.
+        if (shortest != limit) limit = average = shortest, limits = true;
+        average += (std::min(frame, 2 * limit) - average) / 32;
+        // The hold itself makes frames up to 4 % longer.
+        return limits = limit.count() && average <= limit + limit / (limits ? 10 : 20);
+    }
+
+private:
+    std::chrono::nanoseconds limit{}, average{};
+    bool limits{};
+};
 } // namespace sotr

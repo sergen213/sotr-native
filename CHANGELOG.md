@@ -7,6 +7,7 @@ Older versions are described in the [GitHub releases](https://github.com/sergen2
 ### Fixed
 
 - AMD Anti-Lag 2 had no effect. It waited in a place that does not hold the game back. Now it more than halves the time from reading the input to the finished frame: from 36 to 16 ms in the village at 4K, at the same frame rate, without frame generation.
+- With frame generation and low latency on, finished frames waited in line for the display whenever it could not show more images. Now the game reads your input later instead, and the image shows a newer moment. On a 160 Hz display, from reading the input to the image: 44 to 23 ms with FSR 2x, 70 to 37 ms with FSR 3x, 51 to 28 ms with XeSS 2x and 77 to 60 ms with XeSS 4x. The shown frame rate drops by less than 1%.
 
 ## 0.4.0 (2026-12-26)
 

@@ -66,6 +66,30 @@ Both are off by default and then cost nothing: with and without this code, the b
 
 Medium is the mean of 8 runs, the other rows are one run each: ±0.6 ms in Cozumel, ±0.3 ms or less elsewhere. A game that ran at 100 FPS runs at 77 if they add 3 ms. A third to two thirds of the time goes into rays, most of all between leaves. The rest is about the same at every level: smoothing 0.8 to 1.0 ms, placing several thousand objects in the level 0.2 to 0.5 ms.
 
+## Input delay
+
+From the moment the game reads the input until the rendered image goes to the display. Mouse and display come on top. Same settings as above with Global Illumination on Ultra, FSR 4.1.2 INT8 Balanced and Low Latency on, standing still, one session per row, "before" and "now" in turns of 10 seconds.
+
+Village on a 160 Hz display. The display is the limit, not the graphics card:
+
+| Frame generation | Before | Now | Shown FPS before | now |
+|---|---|---|---|---|
+| FSR 2x | 44.3 ms | **23.5 ms** | 156.1 | 156.2 |
+| FSR 3x | 69.9 ms | **37.2 ms** | 156.1 | 156.1 |
+| XeSS 2x | 50.6 ms | **27.6 ms** | 155.4 | 154.3 |
+| XeSS 4x | 76.5 ms | **59.7 ms** | 156.1 | 156.1 |
+
+The images stay evenly spaced: 95% come no more than 0.3 ms later than usual.
+
+Lagoon, where the graphics card is the limit. There is nothing to gain here:
+
+| Frame generation | Before | Now | Shown FPS before | now |
+|---|---|---|---|---|
+| FSR 2x | 51.2 ms | 51.3 ms | 133.2 | 132.8 |
+| XeSS 2x, two sessions | 47.6 and 49.4 ms | 46.3 and 52.7 ms | 100.8 and 105.5 | 97.4 and 101.1 |
+
+Without frame generation, AMD Anti-Lag 2 off and on, 14 changes in two sessions, village: 36.2 to 15.7 ms from reading the input to the finished frame, at 108.9 and 109.3 FPS.
+
 ## Changes, one by one
 
 Each number is the GPU time of a whole frame with the change on, compared with the same session with it off, unless noted. Ultra means Ray-Traced Shadows on Ultra at 4K output, FSR 4 INT8 Quality.

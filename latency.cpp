@@ -155,21 +155,27 @@ void sampleInput() {
 class Hold {
     std::atomic<std::chrono::nanoseconds> shortest{}, queue{};
     std::array<Clock::time_point, 8> drawn{}; // Under the lock, by the game's numbers.
-    Clock::time_point last{}; // Only the main loop uses it.
+    Clock::time_point last{}; // Only the main loop uses these.
+    DisplayLimit display;
+    bool limits{};
 
 public:
     void limit(std::chrono::nanoseconds frame) { shortest.store(frame, std::memory_order_relaxed); }
     void draw(uint32_t frame) { drawn[frame % drawn.size()] = Clock::now(); }
     void render(uint32_t frame) { queue.store(Clock::now() - drawn[frame % drawn.size()], std::memory_order_relaxed); }
-    void wait() {
+    // Whether it is in charge. Then nobody else may wait, whether or not this frame had to.
+    bool wait() {
         const auto now = Clock::now();
         const auto frame = shortest.load(std::memory_order_relaxed);
         const auto due = last + heldFrame(frame, queue.load(std::memory_order_relaxed));
-        last = now;
-        if (!frame.count() || now >= due) return;
-        last = due;
-        std::this_thread::sleep_until(due - std::chrono::microseconds(100));
-        while (Clock::now() < due) __builtin_ia32_pause(); // The scheduler wakes up late.
+        const auto begin = limits && frame.count() ? std::max(now, due) : now;
+        limits = display.judge(frame, begin - last);
+        last = begin;
+        if (begin > now) {
+            std::this_thread::sleep_until(begin - std::chrono::microseconds(100));
+            while (Clock::now() < begin) __builtin_ia32_pause(); // The scheduler wakes up late.
+        }
+        return limits;
     }
 } hold;
 
@@ -193,9 +199,9 @@ void markSimulationEnd() {
 
 void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
-    if (lowLatency() != NoLatency) hold.wait();
-    withXell([](FramePairs& p) { return simulating = p.simulate(); }, [](Xell& x, uint32_t frame) {
-        x.sleep(frame);
+    const bool held = lowLatency() != NoLatency && hold.wait();
+    withXell([](FramePairs& p) { return simulating = p.simulate(); }, [held](Xell& x, uint32_t frame) {
+        if (!held) x.sleep(frame); // Now and then it sleeps far too long, also when the hold has done its work.
         x.mark(frame, Xell::Marker::SimulationStart);
     });
     sampleInput();
