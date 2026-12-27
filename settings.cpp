@@ -145,7 +145,8 @@ bool offered(Feature f, unsigned choice) {
     case Upscaling: return choice == Fsr3 ? a.fsr : choice == XessUpscaler ? a.xess : a.fsr4;
     // Both need the inputs that the layer prepares for an upscaler.
     case Generation: return (a.fsr || a.xess) && (madeByFsr(choice) ? a.generation : a.xessGeneration);
-    case Latency: return choice == AntiLag ? a.antiLag : a.xell;
+    // XeLL allows no other pacing next to it, and XeSS frame generation never runs without it. Off means that it does not wait.
+    case Latency: return madeByXess(generator()) ? choice == XeLL : choice == AntiLag ? a.antiLag : a.xell;
     case SunShadows: case AdaptiveRays: return a.shadows;
     case IndirectLight: case Reflections: return a.light;
     case Cortao: return a.cortao;
@@ -160,13 +161,10 @@ void withdraw(Feature f, unsigned choice) {
 }
 unsigned upscaler() { return effective(Upscaling); }
 unsigned generator() { return upscaler() ? effective(Generation) : 0u; }
-// XeSS frame generation refuses to run without XeLL, and XeLL allows no other pacing next to it.
-unsigned lowLatency() { return madeByXess(generator()) ? XeLL : effective(Latency); }
+unsigned lowLatency() { return effective(Latency); }
 unsigned shadowQuality() { return effective(SunShadows); }
 unsigned lightQuality() { return effective(IndirectLight); }
-bool selected(Feature f) {
-    return (f == Upscaling ? upscaler() : f == Generation ? generator() : f == Latency ? lowLatency() : effective(f)) != 0;
-}
+bool selected(Feature f) { return (f == Generation ? generator() : effective(f)) != 0; }
 RenderScale savedScale() { return requested().scale; }
 void selectScale(RenderScale scale) {
     // A quality edit must not persist the fallback mode in place of the user's choice.
