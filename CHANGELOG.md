@@ -2,10 +2,26 @@
 
 Older versions are described in the [GitHub releases](https://github.com/sergen213/sotr-native/releases).
 
-## Unreleased
+## 0.5.0 (unreleased)
+
+### Added
+
+- **Display → Upscaler → XeSS**: the upscaler of Intel's XeSS SDK 3.0.2, from Native AA to Ultra Performance. Intel's unchanged DLL runs inside the game without Wine or Proton, also on AMD cards. At the same render size it is 15% faster than FSR 4.1.2 INT8 there: 124 and 108 FPS standing in the village at 4K.
+- **Display → Frame Generation → FSR 3x, XeSS 2x and XeSS 4x**, each with any upscaler. FSR 3x shows two and XeSS 4x three generated images between two rendered ones. XeSS 4x needs about 1.3 GB more video memory at 4K than 2x.
+- **Display → Low Latency → Intel XeLL**, for XeSS frame generation. It gives the lowest delay while the graphics card is the limit, but less even images than Off.
+
+### Changed
+
+- The Display menu names what a row does, and the maker is the choice: **Upscaler**, **Upscaler Quality**, **Frame Generation** and **Low Latency**. Your settings stay.
+- FSR frame generation draws the background that a moving object uncovers more cleanly.
+- FSR 3.1.4 with frame generation needs 836 MB less video memory. Turning frame generation off releases what it used.
+- The installer brings Intel's files and a Direct3D 12 library, so it is 103 MB instead of 41 MB. Version 0.4.0 gives up a download after two minutes: on a slow connection, download the new installer yourself once.
 
 ### Fixed
 
+- Frame generation could fall to half the frame rate and stay there until you opened a menu. Two benchmark scenes at 4K: 58 to 136 and 84 to 156 shown FPS.
+- After a short hitch, frame generation left out two images, and after some window changes it stayed off until the next start. The log now says when it is on, paused or off, and why images are missing.
+- Global illumination and reflections could make the graphics card reset. Rays for one frame followed objects of the next one into memory that the card did not know yet, most likely together with frame generation.
 - AMD Anti-Lag 2 had no effect. It waited in a place that does not hold the game back. Now it more than halves the time from reading the input to the finished frame: from 36 to 16 ms in the village at 4K, at the same frame rate, without frame generation.
 - With frame generation, finished frames waited in line for the display whenever it could not show more images. Now the game reads your input later instead, and the image shows a newer moment, whether Low Latency is on or off. On a 160 Hz display, from reading the input to the image: 44 to 24 ms with FSR 2x, 70 to 37 ms with FSR 3x, 51 to 31 ms with XeSS 2x and 102 to 57 ms with XeSS 4x, at the same frame rate.
 

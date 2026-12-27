@@ -28,7 +28,7 @@ Every feature is detected on its own when the game creates its Vulkan device. A 
 - Frame generation needs an upscaler. Turning the upscaler off turns frame generation off.
 - Every upscaler works with every frame generation: FSR 4.1.2 with XeSS 4x as well as XeSS with FSR 3x.
 - Low Latency means Intel XeLL with XeSS frame generation, and Anti-Lag 2 with anything else. Intel requires XeLL, so it stays on when you choose Off, but then it never makes the game wait.
-- With any frame generation, the companion holds the game back while the display cannot show more images, also with Low Latency off. That costs nothing and halves the delay.
+- With any frame generation, the companion holds the game back while the display cannot show more images, also with Low Latency off. That costs no images and nearly halves the delay.
 - There is no XeSS 3x: on cards that are not Intel's, its library only makes the image in the middle. XeSS 4x uses it twice, once for the middle and once for the images on both sides of it.
 - Ray-traced shadows, CORTAO, Anti-Lag 2 and every upscaler can be combined freely.
 - Adaptive ray tracing only has an effect while ray-traced shadows are on.
