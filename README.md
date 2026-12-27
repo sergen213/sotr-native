@@ -1,6 +1,6 @@
 # sotr-native
 
-An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4 and FSR 4.1.2 upscaling (INT8 and Lite), frame generation, AMD Anti-Lag 2, ray-traced shadows, global illumination and reflections, and CORTAO to the game’s own menus.
+An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam release** of [Shadow of the Tomb Raider](https://store.steampowered.com/app/750920/). It adds FSR 3.1.4, FSR 4.1.2 (INT8 and Lite) and Intel XeSS upscaling, FSR and XeSS frame generation, AMD Anti-Lag 2, ray-traced shadows, global illumination and reflections, and CORTAO to the game’s own menus.
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version, which has no ray-traced global illumination or reflections.
 
@@ -147,9 +147,10 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 
 | In-game menu | What to expect |
 | --- | --- |
-| **Display**, below AMD FidelityFX CAS | Select **TAA**, then choose **Off**, **FSR 3.1.4**, **FSR 4.1.2 INT8** or **FSR 4.1.2 Lite**. Lite is AMD’s smaller network: faster than INT8, with slightly less detail. All upscalers use **FSR Quality** instead of the resolution modifier. **Native AA** renders at full resolution. |
-| **Display → Frame Generation** | FSR 2x or 3x and XeSS 2x or 4x show one, two or three generated images between two rendered ones, with any upscaler. Enabling it turns on an upscaler, and turning that off turns off frame generation. The more generated images, the fewer rendered ones fit below the display’s refresh rate: 3x and 4x are for fast displays. XeSS 4x needs about 1.2 GB more video memory at 4K than 2x. Menus and loading screens don’t use generated frames. |
-| **Display → AMD Anti-Lag 2** | Requires driver support for `VK_AMD_anti_lag` and a compatible game input hook. |
+| **Display → Upscaler**, below AMD FidelityFX CAS | Select **TAA** first, then **FSR 3.1.4**, **FSR 4.1.2 INT8**, **FSR 4.1.2 Lite** or **XeSS**. Lite is AMD’s smaller network: faster than INT8, with slightly less detail. XeSS is made by Intel and also runs on other cards. |
+| **Display → Upscaler Quality** | How many pixels the game renders, from **Native AA** (all of them) to **Ultra Performance**. It takes the place of the resolution modifier. AMD and Intel name the same size differently: when you switch the upscaler, the size stays and the name changes. |
+| **Display → Frame Generation** | FSR 2x or 3x and XeSS 2x or 4x show one, two or three generated images between two rendered ones, with any upscaler. Enabling it turns on an upscaler, and turning that off turns off frame generation. The more generated images, the fewer rendered ones fit below the display’s refresh rate: 3x and 4x are for fast displays. XeSS 4x needs about 1.3 GB more video memory at 4K than 2x. Menus and loading screens don’t use generated frames. |
+| **Display → Low Latency** | Your input reaches the screen sooner, because each frame starts as late as possible. **AMD Anti-Lag 2** requires driver support for `VK_AMD_anti_lag`. **Intel XeLL** belongs to XeSS frame generation: Intel requires it, so the two are switched on together. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
 | **Graphics → Ray-Traced Global Illumination** | Off by default. Light bounces off sunlit ground, walls and lamps and takes on their color, and corners and covered places get darker. It learns a place as you look around, so close-ups in cutscenes change the least. **High** looks further than **Medium**, and **Ultra** traces twice as many rays. [What it costs](docs/performance.md#global-illumination-and-reflections). |
 | **Graphics → Ray-Traced Reflections** | Off by default. Wet, polished and metal surfaces also reflect what is outside the picture. Water keeps the game’s own reflections. Works with or without global illumination. |
@@ -157,13 +158,13 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | **Graphics → Ambient Occlusion** | Choose **CORTAO** for screen-space contact shading or **BTAO** for the original effect. Neither requires hardware ray tracing. |
 | **Graphics → Performance Diagnostics** | Off by default. Writes the time of every frame and GPU pass to `~/.local/state/sotr-native` while you play, about 60 MB per hour. [How to read it](docs/performance.md#how-to-measure-it-yourself). |
 
-FSR 3.1.4 remains the default. Both FSR 4.1.2 choices need Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`.
+FSR 3.1.4 remains the default. Both FSR 4.1.2 choices need Vulkan 1.3, FP16 and INT8 arithmetic, integer dot products, 32-wide compute subgroups, extended storage image formats and linear compute derivatives. If unavailable, the game uses FSR 3.1.4 where supported without erasing your FSR 4 preference. To force that fallback, use `SOTR_FSR4=0 ./bin/sotr-native/run %command%`. The same goes for XeSS and `SOTR_XESS=0`. [What each choice needs](docs/compatibility.md).
 
 On supported hardware, ray-traced shadows start at **High**. Everything else in the Graphics menu that the companion adds starts off, and so do frame generation and Anti-Lag. The game stores the resolution modifier; the companion stores its choices in `$XDG_CONFIG_HOME/sotr-native.conf` (normally `~/.config/sotr-native.conf`). To reset the companion, close the game and rename that file.
 
 ## Disable or troubleshoot
 
-- **Return to the stock game:** Restore your previous Steam launch options. If you changed FSR Quality, turn FSR off in the game first to restore the previous resolution modifier.
+- **Return to the stock game:** Restore your previous Steam launch options. If you changed **Upscaler Quality**, set **Upscaler** to **Off** in the game first to restore the previous resolution modifier.
 - **Crash when minimizing or resizing, or a black picture with FSR 4.1.2:** Update to 0.3.0 or newer.
 - **Window or input problems on Wayland:** Use `SOTR_WAYLAND=0 ./bin/sotr-native/run %command%` to keep the game's original display backend.
 - **Startup problems or missing Feral launcher:** Prefix the launch option with `SOTR_STEAM_RUNTIME=1 ` to keep Steam’s runtime instead of using host libraries. To bypass just the layer, use `SOTR_DISABLE=1 ` instead.

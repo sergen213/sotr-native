@@ -83,7 +83,8 @@ Characters are not in the traced level. They receive the light, but only the gam
 |---|---|---|
 | `vkDeviceWaitIdle` in `resetTemporal` | Resize, change of upscaler, swapchain or device teardown | Frees images that the GPU may still use |
 | Fence in `onTaa` | Third frame back | Descriptor sets are reused after three frames; normally signalled long before |
-| `outputConsumed`, at most 20 ms | Frame generation only | Keeps the next frame from overwriting an image not yet shown |
+| `framePresented`, at most 100 ms | Three upscaled frames are recorded and none of them was presented yet | The upscalers keep descriptors for three frames; on timeout the frame uses the game's own TAA |
 | Waits on `changed` and the copy fence in `present.cpp` | Frame generation only | Order of generated and real frames; without a pending pair they return at once |
+| Top of the main loop, before the game reads its input (`latency.cpp`) | Low latency on | The wait is the feature: Anti-Lag 2 or XeLL while the graphics card is the limit, and `Hold` while the display is, which happens with frame generation |
 | Caster workers in `buildScene`, two times 6 ms and 0.35 ms | RT only | Shadow geometry is recorded on other threads; on timeout the frame uses the game's shadow maps. About 2.7 ms of CPU time in the village, hidden while the GPU is the limit |
-| `idle` in `latency.cpp` | Anti-Lag turned off or removed | Lets a driver call finish before its device goes away |
+| `idle` in `latency.cpp` | Low latency turned off, changed or removed | Lets a call into the driver or XeLL finish before its device goes away |
