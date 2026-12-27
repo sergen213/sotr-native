@@ -113,6 +113,10 @@ std::atomic<uint64_t> passSent{}, frameOver{};
 
 // From the end of a scene until XeSS has made its one image. The worker measures it.
 std::atomic<Clock::rep> beside{};
+// Several images take XeSS most of a frame, so it works while the images of the last one flip: it gets the scene before
+// that, and nothing of a scene waits longer than it has to. One image is quick. Then the end of a scene behind the last
+// flip is better: the GPU has work until the game's next scene.
+bool worksAhead(const FrameGeneration *source) { return source && source->times().size() > 1; }
 
 struct Presentation {
     VkDevice device{};
@@ -402,8 +406,7 @@ struct Pending {
     VkResult result{};
     bool busy{};
     unsigned sent{}; // Flips of generated images.
-    Clock::time_point deadline{}, last{}; // Of the next flip, and when the rendered image before this pair was out.
-    bool overlapped{}; // The next scene came while this pair was flipping.
+    Clock::time_point deadline{}; // Of the next flip.
 } pending;
 
 // The finished one in `pending`, or one shown without the worker.
@@ -419,13 +422,11 @@ void countPair(const Pending &pair) {
 // XeSS answers when the GPU is through with the scene. The game goes on submitting the next one meanwhile.
 VkResult fetch(Pending &pair) {
     constexpr uint64_t second = 1'000'000'000;
-    const auto reached = [&](VkSemaphore semaphore, uint64_t value, uint64_t wait) {
+    const auto reached = [&](VkSemaphore semaphore, uint64_t value) {
         const VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &value};
-        return vkWaitSemaphores(pair.device, &info, wait) == VK_SUCCESS;
+        return vkWaitSemaphores(pair.device, &info, second) == VK_SUCCESS;
     };
-    // Unless XeSS has begun before.
-    const bool timed = pair.images == 1 && !reached(pair.source->inputs(), pair.slot->value, 0) &&
-                       reached(pair.source->inputs(), pair.slot->value, second);
+    const bool ahead = worksAhead(pair.source), timed = !ahead && reached(pair.source->inputs(), pair.slot->value);
     const auto begin = Clock::now();
     using Result = FrameGeneration::Result;
     const auto times = pair.source->times();
@@ -448,10 +449,7 @@ VkResult fetch(Pending &pair) {
         const bool ready = which < rendering, again = which == std::exchange(last, which); // Still in `composed`.
         pair.made += ready && !again;
         // Here and not on the queue, where the game's next scene would have to wait as well.
-        if (ready && !again && reached(pair.source->outputs(), made[which].value, second) && timed) {
-            const auto took = (Clock::now() - begin).count(), old = beside.load(std::memory_order_relaxed);
-            beside.store(old ? old + (took - old) / 8 : took, std::memory_order_relaxed);
-        }
+        if (ahead && ready && !again) reached(pair.source->outputs(), made[which].value);
         const VkSemaphore waits[]{pair.acquired[flip], pair.source->outputs()};
         const uint64_t values[]{0, ready ? made[which].value : 0};
         constexpr VkPipelineStageFlags stages[]{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
@@ -463,6 +461,10 @@ VkResult fetch(Pending &pair) {
         result = submitPoint(pair.queue, &submit, VK_NULL_HANDLE);
         if (result != VK_SUCCESS) return result;
         pair.copied = lastPoint();
+    }
+    if (timed && !pair.missing && made[0].state == Result::Ready && reached(pair.source->outputs(), made[0].value)) {
+        const auto took = (Clock::now() - begin).count(), old = beside.load(std::memory_order_relaxed);
+        beside.store(old ? old + (took - old) / 8 : took, std::memory_order_relaxed);
     }
     result = waitPoint(pair.copied);
     pair.source->release(pair.slot);
@@ -492,10 +494,10 @@ VkResult timedPresent(VkQueue queue, const VkPresentInfoKHR &info, Clock::time_p
     return result;
 }
 
-// Whether so many flips are enough for the whole scene and its fence. Without XeSS the fence and all that the game
-// submits next follow the last flip. XeSS works while the images of the last frame flip, so there it must not wait.
+// Whether so many flips are enough for the whole scene and its fence. The fence and all that the game submits next
+// follow the last flip, unless XeSS works ahead.
 bool lastPiece(unsigned flips) {
-    return flips > pending.images || (pending.source && tail.ends[flips] == tail.ends[pending.images + 1]);
+    return flips > pending.images || (worksAhead(pending.source) && tail.ends[flips] == tail.ends[pending.images + 1]);
 }
 // What may follow so many flips. The caller holds wsi.
 VkResult sendTail(unsigned flips, VkFence done) {
@@ -550,8 +552,7 @@ void presentImages(std::stop_token stop) {
             }
         }
         lock.lock();
-        // For XeSS a scene goes on without its last piece behind a flip, but the GPU is as busy.
-        state.cadence.overlapped = pending.source ? pending.overlapped : tail.fence != VK_NULL_HANDLE;
+        state.cadence.overlapped = tail.fence != VK_NULL_HANDLE;
         if (tail.fence) {
             const bool lost = result == VK_ERROR_DEVICE_LOST || sendTail(pending.images + 1, tail.fence) != VK_SUCCESS;
             std::lock_guard update(tail.mutex);
@@ -714,18 +715,14 @@ VkResult interleave(std::unique_lock<std::mutex> &lock, const VkSubmitInfo &scen
     // The game's copy to the swapchain and ours follow each scene.
     constexpr auto copies = std::chrono::microseconds(150);
     const auto images = pending.images;
-    pending.overlapped = true;
-    // Several images of XeSS need the whole time between two frames, so the scene goes as early as the flips allow. What
-    // is longer than the time between two flips delays one, instead of staying behind all of them.
-    const bool soon = pending.source && images > 1;
-    const auto shortest = ticks(state.cadence.shortest());
-    const auto step = std::max(ticks(state.cadence.spacing), soon ? timing.split.longest(count, frame) : 0);
-    auto cuts = pending.sent || soon
+    // Ahead means as early as the flips allow. What is longer than the time between two flips delays one, instead of
+    // staying behind all of them.
+    const bool ahead = worksAhead(pending.source);
+    const auto step = std::max(ticks(state.cadence.spacing), ahead ? timing.split.longest(count, frame) : 0);
+    auto cuts = pending.sent || ahead
                     ? timing.split.late(count, ticks(pending.deadline - Clock::now()), frame, step, images, pending.sent)
-                : pending.source
-                    ? timing.split.complete(count, shortest, ticks(copies), ticks(Clock::duration(beside.load(std::memory_order_relaxed))),
-                                            ticks(Clock::now() - pending.last), frame)
-                    : timing.split.early(count, shortest, ticks(copies), frame, images);
+                    : timing.split.early(count, ticks(state.cadence.shortest()), ticks(copies),
+                                         ticks(Clock::duration(beside.load(std::memory_order_relaxed))), frame, images);
     const bool sample = timing.queries && !timing.unread && (frame - timing.sampled >= 5 || !timing.split.fresh(count, frame));
     unsigned end = 0, mark = 0, pieces = 0;
     auto &list = tail.buffers;
@@ -1133,8 +1130,8 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     const bool fits = !state.disabled && info.swapchainCount == 1 && canCopyGeneratedFrame(swap) && swap.imageExtent.width == state.size.width &&
                       swap.imageExtent.height == state.size.height && (!state.chain || state.chain == info.pSwapchains[0]);
     const bool xess = wanted == Generating::On && shows && fits && turn.source && turn.slot && turn.number;
-    // Before waiting for the last frame: XeSS works while the images of that one flip. The game still waits for them.
-    if (xess && state.chain)
+    // Before waiting for the last frame. The game still waits for its images.
+    if (xess && state.chain && worksAhead(turn.source))
         if (const auto result = give(); result != VK_SUCCESS) return fail("submitting the inputs of XeSS", result);
     VkResult previous = VK_SUCCESS;
     uint32_t held = 1;
@@ -1267,10 +1264,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
                  .gameLimit = maxAcquired - images - 1, .paced = paced, .source = source, .slot = turn.slot, .late = pass.late,
                  .still = pass.still, .made = source ? 0 : images, .busy = true};
     // When its first flip is due.
-    if (source) {
-        pair.last = state.cadence.real == Clock::time_point{} ? Clock::now() : state.cadence.real;
-        pair.deadline = pair.last + state.cadence.spacing;
-    }
+    if (source) pair.deadline = state.cadence.real == Clock::time_point{} ? Clock::now() : state.cadence.real + state.cadence.spacing;
     slot.copied = lastPoint();
     state.slot = (state.slot + 1) % state.slots.size();
 
