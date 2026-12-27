@@ -26,15 +26,16 @@ public:
     };
 
     // The scene arrived before the first flip. Equal parts without an idle GPU, then the
-    // earliest flips. `shortest` is the least time per image, `rest` the work between two scenes.
-    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t now, unsigned images = 1) {
+    // earliest flips. `shortest` is the least time per image, `rest` the work between two scenes,
+    // `beside` how long the generated image takes elsewhere: without a scene to work on, the queue idles.
+    Cuts early(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t now, unsigned images = 1) {
         const auto &sum = sums(count, now);
         struct Choice {
             Cuts cuts;
             uint64_t longest; // Time between two flips.
         };
         const auto choice = [&](unsigned a, unsigned b) {
-            Choice c{{a, b}, sum.back() + rest + sum[a] - sum[b]};
+            Choice c{{a, b}, sum.back() + rest + std::max(beside, sum[a]) - sum[b]};
             auto last = sum[a];
             for (unsigned i = 1; i <= images; ++i) {
                 if (i < images) { // The cut next to an equal share.
@@ -60,27 +61,6 @@ public:
             for (unsigned b = a; b <= count; ++b)
                 if (const auto c = choice(a, b); c.longest <= enough && (best.cuts.generated != a || c.longest < best.longest)) best = c;
         return best.cuts;
-    }
-
-    // The same for one image of XeSS, which it makes beside the queue in `beside`, but only when the scene is complete.
-    // The game sends its next scene `pause` after the rendered image, and until then the GPU only has what is left of
-    // this one. Of the cuts with the shortest time between two flips the one that completes the scene first.
-    Cuts complete(unsigned count, uint64_t shortest, uint64_t rest, uint64_t beside, uint64_t pause, uint64_t now) {
-        const auto &sum = sums(count, now);
-        const auto longest = [&](unsigned a, unsigned b) {
-            const auto between = sum[b] - sum[a], left = sum[count] - sum[b];
-            // XeSS has until the next generated flip: one time, two or three from the flip in front of the last piece on.
-            const auto answer = left ? left + rest + beside : between ? (between + rest + beside) / 2 : (sum[a] + rest + beside) / 3;
-            return std::max({shortest, between, std::max(left + rest, pause) + sum[a], answer});
-        };
-        auto best = longest(0, count);
-        for (unsigned a = 0; a <= count; ++a)
-            for (unsigned b = a; b <= count; ++b) best = std::min(best, longest(a, b));
-        const auto enough = best + best / 50;
-        if (longest(count, count) <= enough) return {count, count};
-        for (unsigned b = count;; --b)
-            for (unsigned a = 0; a <= b; ++a)
-                if (longest(a, b) <= enough) return {a, b};
     }
 
     // `sent` flips are out: as much as fits before the next one, and before each one that follows `step` later. Also for
