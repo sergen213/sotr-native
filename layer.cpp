@@ -1461,7 +1461,8 @@ VkResult createSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* i,const VkAl
                            .xessGeneration=xessGenerationAvailable && canGenerate && hooked,.antiLag=latency,.xell=false,
                            .shadows=rtAvailable,.light=framesCounted,.cortao=cortaoAvailable});
         std::fprintf(stderr,"[SOTR] FSR 4.1.2 INT8: %s\n",offered(Upscaling,Fsr4Int8) ? "available" : "unsupported or disabled");
-        std::fprintf(stderr,"[SOTR] Intel XeSS %s: %s\n",Xess::version(),xessAvailable ? "available" : "unsupported, disabled or not installed");
+        std::fprintf(stderr,"[SOTR] Intel XeSS%s%s: %s\n",xessAvailable ? " " : "",xessAvailable ? Xess::version() : "",
+                     xessAvailable ? "available" : "unsupported, disabled or not installed");
         std::fprintf(stderr,"[SOTR] AMD Anti-Lag 2: %s\n",latency ? "available" :
                      antiLagAvailable ? "no matching input hook" : "unsupported or disabled");
         updateOptions();
