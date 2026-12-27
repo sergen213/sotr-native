@@ -1,6 +1,6 @@
 {
   "name": "sotr-native",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Enable or disable SOTR Native for Shadow of the Tomb Raider on Linux.",
   "type": "module",

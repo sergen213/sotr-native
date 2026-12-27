@@ -14,11 +14,11 @@ You need an installed copy of the game. This is not a game port, a Proton mod or
 
 | Shown FPS at 4K, all ray tracing on Ultra | 0.4.0 with FSR 2x | FSR 2x | FSR 3x | XeSS 2x | XeSS 4x |
 | --- | --- | --- | --- | --- | --- |
-| Benchmark: Cozumel at night | 118 | 117 | 150 | 107 | 153 |
-| Benchmark: jungle | 58 | **134** | 156 | 127 | 156 |
+| Benchmark: Cozumel at night | 118 | 118 | 149 | 107 | 153 |
+| Benchmark: jungle | 58 | **136** | 156 | 129 | 156 |
 | Benchmark: overlook | 84 | **156** | 156 | 156 | 156 |
-| Benchmark: village | 126 | **138** | 154 | 131 | 156 |
-| Benchmark: market | 121 | 123 | 154 | 117 | 155 |
+| Benchmark: village | 126 | **139** | 154 | 138 | 156 |
+| Benchmark: market | 121 | 124 | 154 | 122 | 155 |
 
 Measured on a Radeon RX 7900 XTX with RADV, FSR 4.1.2 INT8 Balanced and a 160 Hz display, on which the companion stops at 156. Every second image is rendered with 2x, every third with 3x and every fourth with 4x. More generated images look smoother, but your input shows later: after 24 ms with FSR 2x, 37 ms with FSR 3x and 57 ms with XeSS 4x. Results on other GPUs will differ. [All results and what changed](docs/performance.md) · [Changelog](CHANGELOG.md)
 

@@ -2,6 +2,27 @@
 
 ## Results
 
+**Version 0.5.0.** Shown FPS with frame generation. Same hardware as below, Linux 7.4, Mesa 26.3.3, 3840x2160 output on a 160 Hz display, FSR 4.1.2 INT8 Balanced (2258x1270 inside), Ray-Traced Shadows and Global Illumination on Ultra, Reflections, Adaptive Ray Tracing, CORTAO, Low Latency on. One run each. At 160 Hz the companion stops at 156 FPS.
+
+| Benchmark scene | 0.4.0, FSR 2x | FSR 2x | FSR 3x | XeSS 2x | XeSS 4x |
+|---|---|---|---|---|---|
+| Cozumel | 118 | 118 | 149 | 107 | 153 |
+| Jungle | 58 | **136** | 156 | 129 | 156 |
+| Overlook | 84 | **156** | 156 | 156 | 156 |
+| Village | 126 | **139** | 154 | 138 | 156 |
+| Market | 121 | 124 | 154 | 122 | 155 |
+
+With 2x half of these images are rendered, with 3x a third and with 4x a quarter: 59 to 78, 50 to 52 and 38 to 39 real FPS. With Low Latency off, XeSS 2x shows about as many images, but the slowest 1% come much sooner: 118 instead of 54 FPS in the jungle, 77 instead of 63 in the market.
+
+What the upscalers cost, all at 2258x1270 inside, standing in the village without frame generation:
+
+| Upscaler | GPU time | FPS |
+|---|---|---|
+| FSR 3.1.4 | 0.80 ms | 137 |
+| FSR 4.1.2 Lite | 1.24 ms | 127 |
+| XeSS | 1.50 ms | 124 |
+| FSR 4.1.2 INT8 | 2.37 ms | 108 |
+
 **Version 0.4.0.** Real rendered FPS, Ray-Traced Shadows on Ultra, same hardware and settings as below, but Linux 7.4 and Mesa 26.3.3. The first two columns are the mean of 2 runs each, in turns; the last one is a single run.
 
 | Benchmark scene | 0.3.0 | 0.4.0 | 0.4.0 with Global Illumination and Reflections on High |
@@ -104,6 +125,8 @@ Each number is the GPU time of a whole frame with the change on, compared with t
 | **Ray lists** (`shadow_extra.comp`, `shadow_gather.comp`, `local_disk.comp`, `local_gather.comp`) | Only some pixels of a group need extra rays, and one slow ray held up its whole group | Extra, overlap and lamp rays are collected first and then traced side by side. Tiles where most pixels want rays skip the list, which matters at a full 4K render size | jungle -1.6 ms, night market -1.3 ms, standing village -0.9 ms | Bit-identical masks |
 | **Adaptive ray tracing** (menu, off by default) | Extra rays also went to pixels whose neighbours already agreed | Extra rays only where light and shadow meet; fewer lamp rays where contacts are short; no shadow history | jungle another -0.7 ms, market -0.3 ms, village -0.1 ms | Error against 128 rays per pixel rises by up to 2.5% for the sun; a lamp in the jungle changes by about 1 in 255 |
 | **Lamps skip characters and plants** (`moving_mask.comp`, 0.4.0) | Where the sun is not traced in the same step, lamp rays only have the camera's depth. It knows just the front of things, so hair and noses drew wrong shadows on faces, and plants took many rays | Whatever moves on its own keeps the game's own lamp shadows. One bit per pixel tells it apart | jungle -1.0 ms, 107 to 118 FPS; the other benchmark scenes the same within about 1% | No more hard shadows of hair and nose on faces; plants look the same |
+| **Frame generation in a command buffer of its own** (`present.cpp`, `cadence.hpp`, 0.5.0) | The end of the scene, the upscaler and frame generation were one block, longer than the time between two flips. No flip can interrupt a block, so the graphics card waited for the display, its clock fell, and the frame rate stayed at half until the next menu | The next scene is cut in front of each flip by the measured GPU time of its command buffers | Benchmark jungle 58 to 136 shown FPS, overlook 84 to 156 | None |
+| **Fewer descriptors for FSR** (`fsr3.patch`, 0.5.0) | The SDK reserved room for 512 descriptors of each kind in every set, and its passes use 12 at most | Room for 16 | 836 MB less video memory for FSR 3.1.4 with frame generation | None |
 | **512 draws per command buffer** (`engine.cpp`) | The game cut each frame into about 80 command buffers, and the GPU restarted for each one | Feral's own hidden setting is raised from 128 to 512 | -0.33 ms Ultra, -0.30 ms in the stock renderer; when the CPU is the limit 168 to 176 FPS | Same draws |
 | **No TAA under FSR** (`layer.cpp`) | The game's anti-aliasing ran although FSR replaces it | Skipped once an upscaled frame has reached the screen, runs again when FSR has no result | -0.16 ms | Nothing reads its result |
 | **Shorter sun filter** (`sun_mask.cpp`) | The game filtered a second shadow cascade and then mixed it in with weight zero on 87 to 99% of the screen | The weight is tested first | -0.10 ms | Bit-identical in 689 compared frames |

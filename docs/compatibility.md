@@ -60,6 +60,8 @@ Missing features were simulated on that card with a small Vulkan layer that hide
 
 Global illumination and reflections were on Ultra in eleven such cases. They went away without position fetch, with fewer than 26 push descriptors or 25 storage buffers, and wherever ray-traced shadows went away. Everything else stayed on, and the picture was correct.
 
+XeSS with XeSS 4x was selected in six more cases. Without INT8 arithmetic, scalar block layout or mutable descriptors, FSR 3.1.4 took over from XeSS, and XeSS 4x went on. Without timeline semaphores or memory that can be shared between Vulkan and Direct3D 12, FSR 2x took over from XeSS 4x, and XeSS went on. Without Intel's files FSR took over from both. The settings kept the player's choice.
+
 The 6 and 8 GB cards in the measurements were simulated as well: the Linux kernel enforced the limit on the same card.
 
 ## Switches for troubleshooting
