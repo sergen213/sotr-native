@@ -88,7 +88,8 @@ void* address(F* function) {
 }
 template <class R = void, class... A>
 R callVirtual(void* object, int slot, A... arguments) {
-    return reinterpret_cast<R MSABI (*)(void*, A...)>((*static_cast<void***>(object))[slot])(object, arguments...);
+    using Method = R(MSABI*)(void*, A...); // Written inside the cast, GCC 13 loses the calling convention.
+    return reinterpret_cast<Method>((*static_cast<void***>(object))[slot])(object, arguments...);
 }
 template <class F>
 F* windows(const char* name) {
