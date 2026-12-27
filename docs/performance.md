@@ -68,27 +68,31 @@ Medium is the mean of 8 runs, the other rows are one run each: ±0.6 ms in Cozum
 
 ## Input delay
 
-From the moment the game reads the input until the rendered image goes to the display. Mouse and display come on top. Same settings as above with Global Illumination on Ultra, FSR 4.1.2 INT8 Balanced and Low Latency on, standing still, one session per row, "before" and "now" in turns of 10 seconds.
+From the moment the game reads the input until the rendered image goes to the display. Mouse and display come on top. Same settings as above with Global Illumination on Ultra and FSR 4.1.2 INT8 Balanced, standing still, one session per row, both columns in turns of 10 seconds.
 
-Village on a 160 Hz display. The display is the limit, not the graphics card:
+**The display is the limit** (village, 160 Hz). With any frame generation the companion lets the game read its input later instead of letting finished frames wait in line. This does not depend on Low Latency, which was off here, except for FSR 3x with Anti-Lag 2:
 
 | Frame generation | Before | Now | Shown FPS before | now |
 |---|---|---|---|---|
-| FSR 2x | 44.3 ms | **23.4 ms** | 156.2 | 156.2 |
+| FSR 2x | 44.3 ms | **23.6 ms** | 156.1 | 156.1 |
 | FSR 3x | 69.9 ms | **37.0 ms** | 156.1 | 156.1 |
-| XeSS 2x | 50.5 ms | **31.3 ms** | 154.1 | 155.0 |
-| XeSS 4x | 84.4 ms | **56.9 ms** | 156.1 | 156.1 |
+| XeSS 2x | 50.8 ms | **31.2 ms** | 155.1 | 155.0 |
+| XeSS 4x | 101.9 ms | **56.6 ms** | 156.1 | 156.1 |
 
 The images stay evenly spaced: 95% come no more than 0.3 ms later than usual.
 
-Lagoon, where the graphics card is the limit. The game never waits longer than before here, so nothing changes. XeSS 2x differs only by chance:
+**The graphics card is the limit** (lagoon). Here Low Latency decides. A long gap is an image that comes more than 6 ms later than usual:
 
-| Frame generation | Before | Now | Shown FPS before | now |
+| Frame generation | Low Latency | Delay | Shown FPS | Long gaps per minute |
 |---|---|---|---|---|
-| FSR 2x | 51.2 ms | 51.3 ms | 133.2 | 132.8 |
-| XeSS 2x | 35.9 ms | 37.4 ms | 124.4 | 125.1 |
+| XeSS 2x | Off | 52.2 ms | **129.7** | **12** |
+| XeSS 2x | Intel XeLL | **45.7 ms** | 121.6 | 87 |
+| XeSS 4x, 240 Hz | Off | 90.8 ms | **172.2** | **0** |
+| XeSS 4x, 240 Hz | Intel XeLL | **74.2 ms** | 169.2 | 2 |
 
-Without frame generation, AMD Anti-Lag 2 off and on, 14 changes in two sessions, village: 36.2 to 15.7 ms from reading the input to the finished frame, at 108.9 and 109.3 FPS.
+You can choose because XeLL trades smoothness for a shorter delay: it empties the line of waiting frames, and then every slow frame shows.
+
+**Without frame generation**, AMD Anti-Lag 2 off and on, 14 changes in two sessions, village: 36.2 to 15.7 ms from reading the input to the finished frame, at 108.9 and 109.3 FPS.
 
 ## Changes, one by one
 
@@ -177,6 +181,8 @@ Real and generated images already alternate evenly: with FSR 4, Ultra and a 160 
 | Show the real image as soon as it is ready | 93 to 101 real FPS with ray tracing off, but gaps of 5.3 and 4.6 ms instead of 5.4 and 5.4 |
 | Cut the frame exactly around the ray tracing work | 71.1 and 70.4 to 70.3 and 69.6 real FPS |
 | Write the generated image straight to the screen image | The copy costs only 0.05 ms |
+| Hold the game back while the graphics card is the limit too, in place of Intel XeLL | XeSS 2x: 34 instead of 40 ms, but about 50 long gaps a minute in play, and once it got stuck at 43 instead of 62 real FPS |
+| Leave out XeLL's wait for everybody | XeSS 2x in play: 19 and 30 instead of 45 and 77 long gaps a minute, but 6 to 14 ms more delay. That is what Low Latency Off does now |
 
 **Memory**
 
