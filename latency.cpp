@@ -151,7 +151,7 @@ void sampleInput() {
 
 // Frame generation shows only so many images a second. When that holds the game back and not the GPU, neither limiter
 // sees a reason to wait: finished simulations then lie waiting, one or two frames long. So the main loop itself waits
-// before it reads the input.
+// before it reads the input. It loses no images, so it belongs to frame generation and not to the player's choice.
 class Hold {
     std::atomic<std::chrono::nanoseconds> shortest{}, queue{};
     std::array<Clock::time_point, 8> drawn{}; // Under the lock, by the game's numbers.
@@ -199,7 +199,7 @@ void markSimulationEnd() {
 
 void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
-    const bool wait = lowLatency() != NoLatency && !hold.wait();
+    const bool wait = !hold.wait() && lowLatency() != NoLatency;
     withXell([](FramePairs& p) { return simulating = p.simulate(); }, [wait](Xell& x, uint32_t frame) {
         if (wait) x.sleep(frame); // Now and then it sleeps far too long, also when the hold has done its work.
         x.mark(frame, Xell::Marker::SimulationStart);

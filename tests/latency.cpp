@@ -338,12 +338,15 @@ void markers() {
     }
     check(least < 3, "the first frame after a pause does not wait for an old deadline");
     const unsigned chosen = choice.exchange(sotr::NoLatency); // XeSS frame generation still needs XeLL.
+    pace(100); // After the slow frames, until the hold sees that the display is the limit again.
     const auto slept = mine.sleeps.size(), seen = mine.marks.size();
-    check(pace(50) < 3, "off never holds");
-    check(mine.sleeps.size() == slept && mine.marks.size() == seen + 50, "and XeLL only gets its markers");
+    const double off = pace(50);
+    check(off > 3.9 && off < 6, "the hold does not depend on the choice");
+    for (int i = 0; i < 30; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(8)), simulate(), present();
+    check(mine.sleeps.size() == slept && mine.marks.size() == seen + 80, "with Off XeLL only gets its markers, also while the GPU is the limit");
     choice = chosen;
     sotr::holdFrames({});
-    check(pace(50) < 3, "and only while it has one");
+    check(pace(50) < 3, "no hold without a pace");
 
     retire(xell);
     for (int i = 0; i < 10; ++i) check(!present(), "no numbers after XeLL"), simulate(), pump();
@@ -352,7 +355,8 @@ void markers() {
     present();
     const auto inputs = driverInputs;
     sotr::holdFrames(std::chrono::milliseconds(4));
-    check(pace(50) < 3, "nothing holds the game back without low latency");
+    const double alone = pace(50);
+    check(alone > 3.5 && alone < 6, "the hold needs no limiter of a vendor"); // The first frame is free.
     sotr::holdFrames({});
     for (int i = 0; i < 10; ++i) present(), simulate(), pump();
     check(driverInputs == inputs && !driverOn && driverOffs == 2, "off is off");

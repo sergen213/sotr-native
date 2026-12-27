@@ -157,7 +157,7 @@ struct MenuData {
         {Upscaling, "UPSCALER", "Renders fewer pixels and rebuilds the picture at full size. Requires TAA. FSR is made by AMD, XeSS by Intel."},
         {Upscaling, "UPSCALER QUALITY", "Native AA renders at full resolution. Lower quality modes render fewer pixels for higher frame rates."},
         {Generation, "FRAME GENERATION", "Shows one (2x), two (3x) or three (4x) generated images between two rendered ones. Requires TAA and turns on an upscaler."},
-        {Latency, "LOW LATENCY", "Your input reaches the screen sooner: each frame starts as late as possible. XeSS Frame Generation uses Intel XeLL for this."},
+        {Latency, "LOW LATENCY", "Your input reaches the screen sooner: each frame starts as late as possible. XeSS Frame Generation uses Intel XeLL, which makes its images less even."},
         {SunShadows, "RAY-TRACED SHADOWS", "Traces nearby sun shadows or spotlight contact shadows. Higher quality smooths shadow edges at a cost to frame rate."},
         {IndirectLight, "RAY-TRACED GLOBAL ILLUMINATION", "Light bounces off nearby surfaces and takes on their color, and corners get darker. Higher quality traces more rays at a cost to frame rate."},
         {Reflections, "RAY-TRACED REFLECTIONS", "Smooth and wet surfaces also reflect what is not on the screen. Lowers the frame rate a little."},
