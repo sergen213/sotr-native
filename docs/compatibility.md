@@ -10,7 +10,7 @@ Every feature is detected on its own when the game creates its Vulkan device. A 
 | FSR frame generation, 2x and 3x | An upscaler, push descriptors, an 8-bit RGBA or BGRA swapchain that can be copied to, one spare swapchain image. With only one, 3x shows one generated image less | Real frames only |
 | XeSS frame generation, 2x and 4x | Everything FSR frame generation needs, timeline semaphores, the known game build, Intel's `libxess_fg.dll` and `libxell.dll`, and Direct3D 12 from `libvkd3d-proton-d3d12core.so` next to them | FSR 2x |
 | AMD Anti-Lag 2 | `VK_AMD_anti_lag` and the known game build | Off |
-| Intel XeLL | Comes with XeSS frame generation | AMD Anti-Lag 2 when it was chosen, otherwise off |
+| Intel XeLL | Comes with XeSS frame generation | AMD Anti-Lag 2 |
 | Ray-traced shadows | Ray queries, acceleration structures, buffer device addresses, transform feedback, push descriptors | The game's shadow maps |
 | Ray-traced global illumination and reflections | Everything ray-traced shadows need, `VK_KHR_ray_tracing_position_fetch`, 26 push descriptors, 25 storage buffers per stage, the known game build | The game's light probes and screen space reflections |
 | Fast geometry capture | Geometry shaders that may write to buffers | Transform feedback (slower on RDNA 3) |
@@ -27,7 +27,8 @@ Every feature is detected on its own when the game creates its Vulkan device. A 
 
 - Frame generation needs an upscaler. Turning the upscaler off turns frame generation off.
 - Every upscaler works with every frame generation: FSR 4.1.2 with XeSS 4x as well as XeSS with FSR 3x.
-- XeSS frame generation always runs with Intel XeLL, as Intel requires, and Anti-Lag 2 is off meanwhile. With FSR frame generation or none you choose between Anti-Lag 2 and Off.
+- Low Latency means Intel XeLL with XeSS frame generation, and Anti-Lag 2 with anything else. Intel requires XeLL, so it stays on when you choose Off, but then it never makes the game wait.
+- With any frame generation, the companion holds the game back while the display cannot show more images, also with Low Latency off. That costs nothing and halves the delay.
 - There is no XeSS 3x: on cards that are not Intel's, its library only makes the image in the middle. XeSS 4x uses it twice, once for the middle and once for the images on both sides of it.
 - Ray-traced shadows, CORTAO, Anti-Lag 2 and every upscaler can be combined freely.
 - Adaptive ray tracing only has an effect while ray-traced shadows are on.

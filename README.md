@@ -4,24 +4,23 @@ An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam releas
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version, which has no ray-traced global illumination or reflections.
 
-## New in 0.4.0
+## New in 0.5.0
 
-- **Ray-traced global illumination.** Light bounces off sunlit ground, walls and lamps and takes on their color, and covered places get darker. You see it most in dark rooms lit by fire and in narrow sunny streets.
-- **Ray-traced reflections.** Wet, polished and metal surfaces also reflect what is outside the picture.
-- **Clean faces.** Ray-traced shadows no longer draw hard, jagged shadows of hair and nose on faces near lamps.
-- **Faster in the jungle:** 11% more FPS with ray-traced shadows on Ultra.
+- **Intel XeSS, native on Linux.** Upscaling and frame generation come from Intel’s own, unchanged DLLs, without Wine or Proton, and also run on AMD cards. At the same render size, XeSS upscaling was 15% faster here than FSR 4.1.2 INT8.
+- **Up to three generated images.** FSR 3x and XeSS 4x join 2x from both makers. Every upscaler works with every frame generation.
+- **Frame generation that keeps going.** Version 0.4.0 could fall to half the frame rate until you opened a menu, and lose generated images without telling you.
+- **Low latency that works.** AMD Anti-Lag 2 had no effect before. Now a frame is finished 16 instead of 36 ms after the game read your input.
+- **No more resets of the graphics card** that global illumination and reflections could cause, mostly together with frame generation.
 
-Global illumination and reflections are off by default. Turn them on in the game’s **Graphics** menu.
+| Shown FPS at 4K, all ray tracing on Ultra | 0.4.0 with FSR 2x | FSR 2x | FSR 3x | XeSS 2x | XeSS 4x |
+| --- | --- | --- | --- | --- | --- |
+| Benchmark: Cozumel at night | 118 | 117 | 150 | 107 | 153 |
+| Benchmark: jungle | 58 | **134** | 156 | 127 | 156 |
+| Benchmark: overlook | 84 | **156** | 156 | 156 | 156 |
+| Benchmark: village | 126 | **138** | 154 | 131 | 156 |
+| Benchmark: market | 121 | 123 | 154 | 117 | 155 |
 
-| Real FPS at 4K, FSR 4.1.2 INT8 Quality, Ultra ray-traced shadows | 0.3.0 | 0.4.0 | 0.4.0 with both new options, High |
-| --- | --- | --- | --- |
-| Benchmark: Cozumel at night | 81 | 82 | 66 |
-| Benchmark: jungle | 107 | **118** | 82 |
-| Benchmark: overlook | 166 | 165 | 130 |
-| Benchmark: village | 103 | 103 | 80 |
-| Benchmark: market | 87 | 86 | 68 |
-
-Measured on a Radeon RX 7900 XTX with RADV. Generated frames are not counted, and results on other GPUs will differ. [All results and what changed](docs/performance.md) · [Changelog](CHANGELOG.md)
+Measured on a Radeon RX 7900 XTX with RADV, FSR 4.1.2 INT8 Balanced and a 160 Hz display, on which the companion stops at 156. Every second image is rendered with 2x, every third with 3x and every fourth with 4x. More generated images look smoother, but your input shows later: after 24 ms with FSR 2x, 37 ms with FSR 3x and 57 ms with XeSS 4x. Results on other GPUs will differ. [All results and what changed](docs/performance.md) · [Changelog](CHANGELOG.md)
 
 ## Install with the AppImage
 
@@ -150,7 +149,7 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | **Display → Upscaler**, below AMD FidelityFX CAS | Select **TAA** first, then **FSR 3.1.4**, **FSR 4.1.2 INT8**, **FSR 4.1.2 Lite** or **XeSS**. Lite is AMD’s smaller network: faster than INT8, with slightly less detail. XeSS is made by Intel and also runs on other cards. |
 | **Display → Upscaler Quality** | How many pixels the game renders, from **Native AA** (all of them) to **Ultra Performance**. It takes the place of the resolution modifier. AMD and Intel name the same size differently: when you switch the upscaler, the size stays and the name changes. |
 | **Display → Frame Generation** | FSR 2x or 3x and XeSS 2x or 4x show one, two or three generated images between two rendered ones, with any upscaler. Enabling it turns on an upscaler, and turning that off turns off frame generation. The more generated images, the fewer rendered ones fit below the display’s refresh rate: 3x and 4x are for fast displays. XeSS 4x needs about 1.3 GB more video memory at 4K than 2x. Menus and loading screens don’t use generated frames. |
-| **Display → Low Latency** | Your input reaches the screen sooner, because each frame starts as late as possible. **AMD Anti-Lag 2** requires driver support for `VK_AMD_anti_lag`. **Intel XeLL** belongs to XeSS frame generation: Intel requires it, so the two are switched on together. |
+| **Display → Low Latency** | Your input reaches the screen sooner while the graphics card is the limit, because each frame starts as late as possible. **AMD Anti-Lag 2** requires driver support for `VK_AMD_anti_lag`. **Intel XeLL** takes its place with XeSS frame generation and gives the lowest delay, but less even images: choose **Off** there if you notice stutter. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
 | **Graphics → Ray-Traced Global Illumination** | Off by default. Light bounces off sunlit ground, walls and lamps and takes on their color, and corners and covered places get darker. It learns a place as you look around, so close-ups in cutscenes change the least. **High** looks further than **Medium**, and **Ultra** traces twice as many rays. [What it costs](docs/performance.md#global-illumination-and-reflections). |
 | **Graphics → Ray-Traced Reflections** | Off by default. Wet, polished and metal surfaces also reflect what is outside the picture. Water keeps the game’s own reflections. Works with or without global illumination. |
