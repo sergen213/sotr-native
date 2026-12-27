@@ -74,19 +74,19 @@ Village on a 160 Hz display. The display is the limit, not the graphics card:
 
 | Frame generation | Before | Now | Shown FPS before | now |
 |---|---|---|---|---|
-| FSR 2x | 44.3 ms | **23.5 ms** | 156.1 | 156.2 |
-| FSR 3x | 69.9 ms | **37.2 ms** | 156.1 | 156.1 |
-| XeSS 2x | 50.6 ms | **27.6 ms** | 155.4 | 154.3 |
-| XeSS 4x | 76.5 ms | **59.7 ms** | 156.1 | 156.1 |
+| FSR 2x | 44.3 ms | **23.4 ms** | 156.2 | 156.2 |
+| FSR 3x | 69.9 ms | **37.0 ms** | 156.1 | 156.1 |
+| XeSS 2x | 50.5 ms | **31.3 ms** | 154.1 | 155.0 |
+| XeSS 4x | 84.4 ms | **56.9 ms** | 156.1 | 156.1 |
 
 The images stay evenly spaced: 95% come no more than 0.3 ms later than usual.
 
-Lagoon, where the graphics card is the limit. There is nothing to gain here:
+Lagoon, where the graphics card is the limit. The game never waits longer than before here, so nothing changes. XeSS 2x differs only by chance:
 
 | Frame generation | Before | Now | Shown FPS before | now |
 |---|---|---|---|---|
 | FSR 2x | 51.2 ms | 51.3 ms | 133.2 | 132.8 |
-| XeSS 2x, two sessions | 47.6 and 49.4 ms | 46.3 and 52.7 ms | 100.8 and 105.5 | 97.4 and 101.1 |
+| XeSS 2x | 35.9 ms | 37.4 ms | 124.4 | 125.1 |
 
 Without frame generation, AMD Anti-Lag 2 off and on, 14 changes in two sessions, village: 36.2 to 15.7 ms from reading the input to the finished frame, at 108.9 and 109.3 FPS.
 
