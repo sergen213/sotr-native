@@ -2,7 +2,9 @@
 
 ## Results
 
-**Version 0.5.0.** Shown FPS with frame generation. Same hardware as below, Linux 7.4, Mesa 26.3.3, 3840x2160 output on a 160 Hz display, FSR 4.1.2 INT8 Balanced (2258x1270 inside), Ray-Traced Shadows and Global Illumination on Ultra, Reflections, Adaptive Ray Tracing, CORTAO, Low Latency on. One run each. At 160 Hz the companion stops at 156 FPS.
+**XeSS 2x pacing in 0.5.0.** In two 4K market runs per build with XeLL on, the 99th percentile of the interval between GPU completions fell from 13.74 to 11.19 ms compared with the previous test build. The longest interval fell from 37.55 to 15.76 ms. These are GPU measurements during camera movement and walking, not monitor scanout times. The test used XeSS upscaling at 2558x1439, Ultra ray tracing and a 160 Hz Wayland session with VSync off.
+
+**Earlier 0.5.0 development benchmarks, before the final XeSS pacing changes.** Shown FPS with frame generation. Same hardware as below, Linux 7.4, Mesa 26.3.3, 3840x2160 output on a 160 Hz display, FSR 4.1.2 INT8 Balanced (2258x1270 inside), Ray-Traced Shadows and Global Illumination on Ultra, Reflections, Adaptive Ray Tracing, CORTAO, Low Latency on. One run each. At 160 Hz the companion stops at 156 FPS.
 
 | Benchmark scene | 0.4.0, FSR 2x | FSR 2x | FSR 3x | XeSS 2x | XeSS 4x |
 |---|---|---|---|---|---|
@@ -12,7 +14,7 @@
 | Village | 126 | **139** | 154 | 138 | 156 |
 | Market | 121 | 124 | 154 | 122 | 155 |
 
-With 2x half of these images are rendered, with 3x a third and with 4x a quarter: 59 to 78, 50 to 52 and 38 to 39 real FPS. With Low Latency off, XeSS 2x shows about as many images, but the slowest 1% come much sooner: 118 instead of 54 FPS in the jungle, 77 instead of 63 in the market.
+With 2x half of these images are rendered, with 3x a third and with 4x a quarter.
 
 What the upscalers cost, all at 2258x1270 inside, standing in the village without frame generation:
 
@@ -111,7 +113,7 @@ The images stay evenly spaced: 95% come no more than 0.3 ms later than usual.
 | XeSS 4x, 240 Hz | Off | 90.8 ms | **172.2** | **0** |
 | XeSS 4x, 240 Hz | Intel XeLL | **74.2 ms** | 169.2 | 2 |
 
-You can choose because XeLL trades smoothness for a shorter delay: it empties the line of waiting frames, and then every slow frame shows.
+These XeLL measurements predate the final pacing changes. In the release, XeSS 2x spaces input samples using the measured time for a generated and a rendered image together, then lets XeLL make its adjustment.
 
 **Without frame generation**, AMD Anti-Lag 2 off and on, 14 changes in two sessions, village: 36.2 to 15.7 ms from reading the input to the finished frame, at 108.9 and 109.3 FPS.
 

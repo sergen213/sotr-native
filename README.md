@@ -8,19 +8,12 @@ You need an installed copy of the game. This is not a game port, a Proton mod or
 
 - **Intel XeSS, native on Linux.** Upscaling and frame generation come from Intel’s own, unchanged DLLs, without Wine or Proton, and also run on AMD cards. At the same render size, XeSS upscaling was 15% faster here than FSR 4.1.2 INT8.
 - **Up to three generated images.** FSR 3x and XeSS 4x join 2x from both makers. Every upscaler works with every frame generation.
+- **Smoother XeSS 2x camera motion.** The game times input to each pair of frames and checks when the GPU finishes work before showing each image. XeLL stays active across changes in GPU load when selected.
 - **Frame generation that keeps going.** Version 0.4.0 could fall to half the frame rate until you opened a menu, and lose generated images without telling you.
 - **Low latency that works.** AMD Anti-Lag 2 had no effect before. Now a frame is finished 16 instead of 36 ms after the game read your input.
 - **One cause of graphics card resets fixed.** Global illumination and reflections could read memory that the card did not know yet, most likely together with frame generation.
 
-| Shown FPS at 4K, all ray tracing on Ultra | 0.4.0 with FSR 2x | FSR 2x | FSR 3x | XeSS 2x | XeSS 4x |
-| --- | --- | --- | --- | --- | --- |
-| Benchmark: Cozumel at night | 118 | 118 | 149 | 107 | 153 |
-| Benchmark: jungle | 58 | **136** | 156 | 129 | 156 |
-| Benchmark: overlook | 84 | **156** | 156 | 156 | 156 |
-| Benchmark: village | 126 | **139** | 154 | 138 | 156 |
-| Benchmark: market | 121 | 124 | 154 | 122 | 155 |
-
-Measured on a Radeon RX 7900 XTX with RADV, FSR 4.1.2 INT8 Balanced and a 160 Hz display, on which the companion stops at 156. Every second image is rendered with 2x, every third with 3x and every fourth with 4x. More generated images look smoother, but your input shows later: after 24 ms with FSR 2x, 37 ms with FSR 3x and 57 ms with XeSS 4x. Results on other GPUs will differ. [All results and what changed](docs/performance.md) · [Changelog](CHANGELOG.md)
+Every second image is rendered with 2x, every third with 3x and every fourth with 4x. Higher multipliers can make motion look smoother, but your input can take longer to appear. [Benchmarks and test settings](docs/performance.md) · [Changelog](CHANGELOG.md)
 
 ## Install with the AppImage
 
@@ -98,7 +91,7 @@ CMake builds only the required [AMD FidelityFX SDK](https://github.com/GPUOpen-L
 
 FSR 4 uses the unofficial [fsr4up-vk](https://github.com/auz466/fsr4up-vk) native provider. The build reads the [AMD SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0) Vulkan upscaler DLL as data, verifies its hash and embeds the Full INT8 and Lite shaders and models in `sotr-native.so`. FSR 4 needs no Windows DLL at runtime.
 
-XeSS runs from the DLLs in [Intel’s XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2). The companion loads them itself, without Wine or Proton. They are not in this repository and stay as Intel made them. XeSS Frame Generation also needs D3D12, which `xess/build-vkd3d.sh` builds from vkd3d-proton as a Linux library.
+The game stays on native Linux and Vulkan. [Intel’s XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2) ships the implementation as Windows DLLs, not source code. The companion loads them unchanged without running Wine or Proton. XeSS upscaling uses Vulkan directly. XeSS Frame Generation uses D3D12, so a Linux build of vkd3d-proton translates those calls to Vulkan. [Download the corresponding vkd3d-proton source, submodules, patch and build instructions](https://github.com/sergen213/sotr-native/releases/download/v0.5.0/SOTR-Native-vkd3d-proton-source-0.5.0.tar.xz).
 
 For existing checkouts, set `-DYAMI=/path/to/etiyami`, `-DUNDERWORLD=/path/to/openunderworld`, `-DFSR4UP=/path/to/fsr4up-vk`, `-DFSR4UP_AMD_DLL=/path/to/amd_fidelityfx_upscaler_vk.dll`, `-DVKD3D_PROTON=/path/to/vkd3d-proton` and `-DXESS_SDK=/path/to/XeSS_SDK_3.0.2` as needed. To reuse matching generated FSR 3 shaders, add `-DBLOBS=/absolute/path/to/ffx_shader_blobs.cpp`. The frame interpolation shaders are changed by `fsr3.patch` and always compiled. If CMake can’t find `volk.c`, add `-DVOLK_DIR=/absolute/path/to/volk`.
 
@@ -149,7 +142,7 @@ Paste `./bin/sotr-native/run %command%` into Steam → **Properties → General 
 | **Display → Upscaler**, below AMD FidelityFX CAS | Select **TAA** first, then **FSR 3.1.4**, **FSR 4.1.2 INT8**, **FSR 4.1.2 Lite** or **XeSS**. Lite is AMD’s smaller network: faster than INT8, with slightly less detail. XeSS is made by Intel and also runs on other cards. |
 | **Display → Upscaler Quality** | How many pixels the game renders, from **Native AA** (all of them) to **Ultra Performance**. It takes the place of the resolution modifier. AMD and Intel name the same size differently: when you switch the upscaler, the size stays and the name changes. |
 | **Display → Frame Generation** | FSR 2x or 3x and XeSS 2x or 4x show one, two or three generated images between two rendered ones, with any upscaler. Enabling it turns on an upscaler, and turning that off turns off frame generation. The more generated images, the fewer rendered ones fit below the display’s refresh rate: 3x and 4x are for fast displays. XeSS 4x needs about 1.3 GB more video memory at 4K than 2x. Menus and loading screens don’t use generated frames. |
-| **Display → Low Latency** | Your input reaches the screen sooner while the graphics card is the limit, because each frame starts as late as possible. **AMD Anti-Lag 2** requires driver support for `VK_AMD_anti_lag`. **Intel XeLL** takes its place with XeSS frame generation and gives the lowest delay, but less even images: choose **Off** there if you notice stutter. |
+| **Display → Low Latency** | **AMD Anti-Lag 2** requires driver support for `VK_AMD_anti_lag`. **Intel XeLL** takes its place with XeSS frame generation. Both aim to reduce input delay when the GPU is the limit. **Off** keeps frame generation and its pacing but disables the vendor's latency limiter. |
 | **Graphics → Ray-Traced Shadows** | Requires Vulkan ray queries. **Medium** targets spotlight contact shadows. **High** and **Ultra** also trace nearby sun shadows. Choose **Off** to unlock the original **Shadow Quality** control. |
 | **Graphics → Ray-Traced Global Illumination** | Off by default. Light bounces off sunlit ground, walls and lamps and takes on their color, and corners and covered places get darker. It learns a place as you look around, so close-ups in cutscenes change the least. **High** looks further than **Medium**, and **Ultra** traces twice as many rays. [What it costs](docs/performance.md#global-illumination-and-reflections). |
 | **Graphics → Ray-Traced Reflections** | Off by default. Wet, polished and metal surfaces also reflect what is outside the picture. Water keeps the game’s own reflections. Works with or without global illumination. |
