@@ -38,8 +38,32 @@ bool splits() {
     }
     // XeSS works on the image beside the queue. Without enough scene in front of the flip the queue would idle.
     cuts = split.early(8, 0, 150, 2500, 1);
+    if (cuts.real != 8 || sum(light, cuts.generated, cuts.real) > 9000) {
+        std::fputs("Carried scene work past the real flip into the next XeSS pair\n", stderr);
+        return false;
+    }
     if (sum(light, 0, cuts.generated) + whole * 4 / 100 < 2500) {
         std::fputs("Left the queue idle while XeSS works\n", stderr);
+        return false;
+    }
+    // XeSS still needs 2.5 ms. Overlap the first three commands even when the display
+    // leaves enough time to put them all behind the generated flip.
+    cuts = split.early(8, 12000, 150, 2500, 1);
+    if (cuts.generated != 3 || sum(light, cuts.generated, cuts.real) > 12000) {
+        std::fputs("Wasted the wait for the XeSS midpoint\n", stderr);
+        return false;
+    }
+    // With a queued midpoint, filling only the time left before each flip can
+    // put the entire upscale after the real image, delaying the next pair.
+    cuts = split.queuedPair(8, 750, 6500, false, 1);
+    if (sum(light, 0, cuts.generated) > 750 + 3200 || sum(light, cuts.generated, cuts.real) > 6500 + 3200 ||
+        sum(light, cuts.real, 8) > 3200) {
+        std::fputs("One flip absorbed the whole overrun of a late scene\n", stderr);
+        return false;
+    }
+    cuts = split.queuedPair(8, 6500, 6500, true, 1);
+    if (cuts.generated || cuts.real != 6) {
+        std::fputs("Late scene reused an elapsed midpoint or delayed the next pair\n", stderr);
         return false;
     }
     // More geometry buffers than ever measured: the upscaler stays in the last but two.
@@ -93,11 +117,27 @@ bool pieces() {
     if (longest(cuts) > whole * 30 / 100) return fail("a flip waits behind a long piece");
     if (split.early(40, whole, 150, 0, 1, 3).generated) return fail("delayed without need");
     // XeSS starts when the scene is complete, so it goes in front of the first flips that have room for it.
-    if (split.longest(40, 1) != 2600) return fail("lost the longest piece");
-    if (const auto c = split.late(40, 4000, 1, 4000, 3, 0); c != SceneSplit::Cuts{20, 40, {30, 40}}) return fail("the scene stays behind for XeSS");
+    if (const auto c = split.late(40, 4000, 1, 4000, 3, 0); c != SceneSplit::Cuts{20, 40, {30, 38}}) return fail("unused time carried across a flip");
+    // A late first flip leaves only one millisecond. The next slot cannot borrow the unused 900 us.
+    const uint64_t uneven[]{100, 3500, 1200, 4800, 300};
+    SceneSplit staggered;
+    staggered.measure(5, play(uneven, {}), {}, 0);
+    if (staggered.late(5, 1000, 1, 4000, 3, 0) != SceneSplit::Cuts{1, 4, {2, 3}}) return fail("work crosses a generated image deadline");
+    if (staggered.late(5, 5000, 1, 4000, 3, 0) != SceneSplit::Cuts{3, 5, {4, 5}}) return fail("long buffer not isolated");
     // Two flips are out. The next one is 700 away, and the last one 1000 behind it.
     if (split.late(40, 700, 1, 1000, 3, 2) != SceneSplit::Cuts{0, 8, {0, 3}}) return fail("a late scene missed the remaining time");
     if (split.late(40, 700, 1, 1000, 3, 3) != SceneSplit::Cuts{0, 3}) return fail("a scene behind the last generated flip");
+    // On the first frame of a new layout the old estimate can fit the upscale
+    // with geometry. In reality they would miss the second generated flip.
+    SceneSplit turn;
+    const uint64_t separate[]{700, 1500, 600, 3100, 20, 1800, 170, 310};
+    turn.measure(8, play(separate, {}), {}, 0);
+    const auto cold = turn.late(6, 2400, 1, 6400, 3, 0);
+    if (cold.between[0] != 3 || cold.between[1] != 6) return fail("crowded a newly combined upscale");
+    // A returning buffer count can have the lighting and upscale merged into one command now.
+    const uint64_t merged[]{100, 3500, 1200, 2200, 300};
+    staggered.measure(5, play(merged, {}), {}, 60);
+    if (staggered.late(5, 4800, 61, 2500, 3, 0).between[0] != 5) return fail("reused a stale scene layout");
     // Any cuts read back the same costs.
     for (const SceneSplit::Cuts c : {SceneSplit::Cuts{0, 9, {0, 4}}, {3, 3, {3, 3}}, {2, 40, {7, 7}}, {0, 0, {}}, {40, 40, {40, 40}}, {1, 39, {2, 31}}}) {
         SceneSplit fresh;

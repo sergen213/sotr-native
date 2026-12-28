@@ -224,6 +224,13 @@ void displayLimit() {
     for (int i = 0; i < 100; ++i) limited += display.judge(pace, i % 2 ? pace * 8 / 10 : pace * 22 / 10);
     check(!limited, "short frames between long ones are no limit of the display");
     check(frames(200, pace) > 80, "and it comes back");
+    // On a 160 Hz display 2x can render in 14–15 ms, inside the input reserve.
+    // Do not switch to XeLL sleeps on every small increase in scene cost.
+    constexpr auto pair = 12755us;
+    for (int i = 0; i < 100; ++i)
+        check(display.judge(pair, 14500us), "near-limit 2x lost its input reserve");
+    for (int i = 0; i < 100; ++i) display.judge(pair, 20ms);
+    check(!display.judge(pair, 20ms), "GPU-bound 2x cannot use XeLL");
     check(!display.judge({}, pace) && !display.judge({}, 0ns), "no limit without a pace");
     check(display.judge(pace / 2, pace), "a new pace begins anew");
 }
@@ -328,6 +335,13 @@ void markers() {
     check(mine.sleeps.size() == sleeps && mine.marks.size() == marked + 50, "XeLL does not sleep meanwhile, but gets its markers");
     for (int i = 0; i < 30; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(8)), simulate(), present();
     check(mine.sleeps.size() > sleeps + 10, "XeLL sleeps while the GPU is the limit");
+    sotr::holdFrames(std::chrono::milliseconds(4), std::chrono::milliseconds(7));
+    const auto beforePair = mine.sleeps.size();
+    const auto pairTime = pace(20);
+    check(pairTime > 6.5 && pairTime < 9, "2x input follows the whole pair, not the faster refresh limit");
+    sotr::holdFrames(std::chrono::milliseconds(4), std::chrono::milliseconds(4));
+    pace(100);
+    check(mine.sleeps.size() == beforePair + 120, "XeLL feedback stays continuous as 2x reaches the display limit");
     sotr::holdFrames({});
     pace(1);
     sotr::holdFrames(std::chrono::milliseconds(4));
@@ -344,6 +358,8 @@ void markers() {
     check(off > 3.9 && off < 6, "the hold does not depend on the choice");
     for (int i = 0; i < 30; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(8)), simulate(), present();
     check(mine.sleeps.size() == slept && mine.marks.size() == seen + 80, "with Off XeLL only gets its markers, also while the GPU is the limit");
+    sotr::holdFrames(std::chrono::milliseconds(4), std::chrono::milliseconds(7));
+    check(pace(20) > 6.5 && mine.sleeps.size() == slept, "2x keeps the simulation cadence without XeLL sleep when off");
     choice = chosen;
     sotr::holdFrames({});
     check(pace(50) < 3, "no hold without a pace");

@@ -15,6 +15,7 @@ namespace sotr {
 class SceneSplit {
 public:
     static constexpr unsigned limit = 128; // Command buffers. The game submits up to about 90.
+    static constexpr unsigned samplePeriod = 5;
     // One timestamp in front of every piece, because the GPU may wait there, and one behind each buffer.
     static constexpr unsigned mostImages = 3, marks = limit + mostImages + 2;
     struct Cuts {
@@ -50,15 +51,22 @@ public:
             }
             return c;
         };
-        auto best = choice(0, count / 2);
-        for (unsigned a = 0; a <= count; ++a)
-            for (unsigned b = a; b <= count; ++b)
+        // XeSS must finish before the midpoint can flip. Work that fits beside it
+        // costs no extra time and leaves less scene between the real flip and the next midpoint.
+        unsigned overlap = 0;
+        if (newest && beside && images == 1)
+            while (overlap < count && sum[overlap + 1] <= beside) ++overlap;
+        // With one XeSS midpoint the next generation waits for this scene. A tail
+        // after the real flip delays the next midpoint whenever the layout changes.
+        const auto finish = beside && images == 1 ? count : 0u;
+        auto best = choice(overlap, std::max({overlap, count / 2, finish}));
+        for (unsigned a = overlap; a <= count; ++a)
+            for (unsigned b = std::max(a, finish); b <= count; ++b)
                 if (const auto c = choice(a, b); c.longest < best.longest) best = c;
-        // Every buffer in front of the first flip delays all images: take the
-        // first cut that costs at most 3 % of the frame rate, or nothing below the display's limit.
+        // Beyond that, take the first cut that costs at most 3 % of the frame rate.
         const auto enough = std::max(shortest, best.longest + best.longest / 32);
-        for (unsigned a = 0; a < best.cuts.generated; ++a)
-            for (unsigned b = a; b <= count; ++b)
+        for (unsigned a = overlap; a < best.cuts.generated; ++a)
+            for (unsigned b = std::max(a, finish); b <= count; ++b)
                 if (const auto c = choice(a, b); c.longest <= enough && (best.cuts.generated != a || c.longest < best.longest)) best = c;
         return best.cuts;
     }
@@ -69,24 +77,49 @@ public:
         if (!newest) return {};
         const auto &sum = sums(count, now);
         Cuts cuts{};
-        for (unsigned i = sent, b = 0; i <= images; ++i, remaining += step) {
-            while (b < count && sum[b + 1] <= remaining) ++b;
+        for (unsigned i = sent, b = 0; i <= images; ++i) {
+            // Each piece starts after its flip. Time left idle before that flip is gone.
+            const auto first = b;
+            const auto budget = i == sent ? remaining : step;
+            // In an unmeasured layout the upscale may now include lighting. Give
+            // it a separate slot from geometry while there is a flip to spare.
+            const auto end = &sum == &guess && images > 1 && i < images && count > first + 3 ? count - 3 : count;
+            while (b < end && sum[b + 1] - sum[first] <= budget) ++b;
+            // A buffer longer than a full interval must run alone, not inflate every interval.
+            if (b == first && b < count && i != sent && step) ++b;
             cuts.flip(i, images) = b;
         }
         return cuts;
     }
 
-    // The longest single buffer.
-    uint64_t longest(unsigned count, uint64_t now) {
+    // After the XeSS 2x copy is queued, work after the real flip delays the
+    // next input. Minimize the worst overrun, including that third interval.
+    Cuts queuedPair(unsigned count, uint64_t remaining, uint64_t step, bool sent, uint64_t now) {
+        if (!newest) return {};
         const auto &sum = sums(count, now);
-        uint64_t result = 0;
-        for (unsigned i = 0; i < count; ++i) result = std::max(result, sum[i + 1] - sum[i]);
-        return result;
+        const auto over = [](uint64_t cost, uint64_t room) { return cost > room ? cost - room : 0; };
+        Cuts best{};
+        auto worst = sum.back();
+        for (unsigned a = 0; a <= (sent ? 0u : count); ++a) {
+            const auto first = over(sum[a], remaining);
+            if (first >= worst) break;
+            for (unsigned b = a; b <= count; ++b) {
+                const auto middle = over(sum[b] - sum[a], sent ? remaining : step);
+                if (middle >= worst) break;
+                const auto delay = std::max({first, middle, sum.back() - sum[b]});
+                if (delay < worst) {
+                    best = {a, b};
+                    worst = delay;
+                }
+            }
+        }
+        return best;
     }
 
-    // Whether scenes with this many buffers were measured lately.
+    // Alternate layouts recur within a few samples. After a turn the same count
+    // may instead include a single combined lighting and upscale command.
     bool fresh(unsigned count, uint64_t now) const {
-        return !table[count].sum.empty() && now - table[count].time < 600;
+        return !table[count].sum.empty() && now - table[count].time < 3 * samplePeriod;
     }
 
     void measure(unsigned count, std::span<const uint64_t> ticks, Cuts cuts, uint64_t now) {

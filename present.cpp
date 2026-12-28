@@ -65,11 +65,11 @@ void waitUntil(Clock::time_point target) {
     while (Clock::now() < target) __builtin_ia32_pause();
 }
 
-void beginPair(Cadence &cadence, unsigned images) {
+Clock::time_point schedulePair(Cadence &cadence, unsigned images, bool xess) {
     const int hz = refreshOverride < 0 ? displayHz.load(std::memory_order_relaxed) : refreshOverride;
     const auto due = cadence.generatedDeadline(Clock::now(), hz, images);
-    holdFrames(cadence.shortest() * int(images + 1));
-    waitUntil(due);
+    holdFrames(cadence.shortest() * int(images + 1), xess && images == 1 ? 2 * cadence.spacing : Clock::duration{});
+    return due;
 }
 
 struct SceneTiming {
@@ -396,6 +396,7 @@ struct Pending {
     std::array<uint32_t, mostGenerated> extra{};
     uint32_t images{}, index{}, gameLimit{};
     bool paced{};
+    uint64_t scenePoint{}; // Next-scene work queued after the XeSS copy, before the next flip.
     // For XeSS the worker makes `copied` itself.
     FrameGeneration *source{};
     FrameGeneration::Slot *slot{};
@@ -457,7 +458,7 @@ VkResult fetch(Pending &pair) {
         const uint32_t count = ready ? 2 : 1;
         const VkTimelineSemaphoreSubmitInfo numbers{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, count, values, 0, nullptr};
         const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &numbers, count, waits, stages, again ? 1u : 2u, commands + again, 1, &pair.middle[flip]};
-        std::lock_guard access(queueAccess);
+        std::scoped_lock access(wsi, queueAccess);
         result = submitPoint(pair.queue, &submit, VK_NULL_HANDLE);
         if (result != VK_SUCCESS) return result;
         pair.copied = lastPoint();
@@ -507,6 +508,11 @@ VkResult sendTail(unsigned flips, VkFence done) {
     const bool last = lastPiece(flips);
     if (!submit.commandBufferCount && !last) return VK_SUCCESS;
     std::lock_guard access(queueAccess);
+    if (pending.source && pending.paced && pending.copied && flips <= pending.images) {
+        const auto result = submitPoint(pending.queue, &submit, last ? done : VK_NULL_HANDLE);
+        if (result == VK_SUCCESS) pending.scenePoint = lastPoint();
+        return result;
+    }
     return vkQueueSubmit(pending.queue, 1, &submit, last ? done : VK_NULL_HANDLE);
 }
 
@@ -522,7 +528,16 @@ void presentImages(std::stop_token stop) {
                 info.pWaitSemaphores = &wait;
                 info.pSwapchains = &pending.chain;
                 info.pImageIndices = &index;
-                std::scoped_lock access(queueAccess, wsi);
+                // A late scene can delay the overlay even when the image was ready.
+                // Start the next interval from a flip the GPU can actually execute.
+                std::unique_lock scene(wsi);
+                while (pending.scenePoint) {
+                    const auto point = std::exchange(pending.scenePoint, 0);
+                    scene.unlock();
+                    if (waitPoint(point) != VK_SUCCESS) return VK_ERROR_DEVICE_LOST;
+                    scene.lock();
+                }
+                std::lock_guard access(queueAccess);
                 const auto before = presented;
                 const auto result = timedPresent(pending.queue, info, presented);
                 if (index == pending.index || !success(result)) return result;
@@ -539,7 +554,12 @@ void presentImages(std::stop_token stop) {
                 changed.notify_all();
                 return result;
             };
-            if (pending.paced) beginPair(state.cadence, pending.images);
+            if (pending.paced) {
+                lock.lock();
+                pending.deadline = schedulePair(state.cadence, pending.images, pending.source != nullptr);
+                lock.unlock();
+                waitUntil(pending.deadline);
+            }
             auto shown = state.cadence.real;
             for (uint32_t i = 0; i < pending.images && result != VK_ERROR_DEVICE_LOST; ++i) {
                 const auto one = show(pending.middle[i], pending.extra[i], shown);
@@ -715,15 +735,22 @@ VkResult interleave(std::unique_lock<std::mutex> &lock, const VkSubmitInfo &scen
     // The game's copy to the swapchain and ours follow each scene.
     constexpr auto copies = std::chrono::microseconds(150);
     const auto images = pending.images;
-    // Ahead means as early as the flips allow. What is longer than the time between two flips delays one, instead of
-    // staying behind all of them.
     const bool ahead = worksAhead(pending.source);
-    const auto step = std::max(ticks(state.cadence.spacing), ahead ? timing.split.longest(count, frame) : 0);
-    auto cuts = pending.sent || ahead
-                    ? timing.split.late(count, ticks(pending.deadline - Clock::now()), frame, step, images, pending.sent)
-                    : timing.split.early(count, ticks(state.cadence.shortest()), ticks(copies),
-                                         ticks(Clock::duration(beside.load(std::memory_order_relaxed))), frame, images);
-    const bool sample = timing.queries && !timing.unread && (frame - timing.sampled >= 5 || !timing.split.fresh(count, frame));
+    // Once XeSS has queued the copy, the scene can no longer run beside generation.
+    const bool queued = pending.source && pending.paced && pending.copied;
+    const auto reserve = ahead || queued ? copies : Clock::duration::zero();
+    SceneSplit::Cuts cuts;
+    if (pending.sent || ahead || queued) {
+        const auto remaining = ticks(pending.deadline - Clock::now() - reserve);
+        const auto step = ticks(state.cadence.spacing - reserve);
+        cuts = queued && !ahead ? timing.split.queuedPair(count, remaining, step, pending.sent != 0, frame)
+                                : timing.split.late(count, remaining, frame, step, images, pending.sent);
+    } else {
+        cuts = timing.split.early(count, ticks(state.cadence.shortest()), ticks(copies),
+                                  ticks(Clock::duration(beside.load(std::memory_order_relaxed))), frame, images);
+    }
+    const bool sample = timing.queries && !timing.unread &&
+                        (frame - timing.sampled >= SceneSplit::samplePeriod || !timing.split.fresh(count, frame));
     unsigned end = 0, mark = 0, pieces = 0;
     auto &list = tail.buffers;
     for (unsigned flips = 0, i = 0; flips <= images + 1; ++flips) {
@@ -1282,7 +1309,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
         }
         if (worker.joinable()) {
             std::lock_guard access(wsi);
-            pair.copied = slot.copied;
+            if (!source) pair.copied = slot.copied;
             pending = pair;
             ++state.deferred;
             changed.notify_all();
@@ -1297,7 +1324,7 @@ VkResult present(const Device &d, VkQueue queue, uint32_t family, const VkPresen
     if (paced) {
         result = waitPoint(slot.copied);
         if (result != VK_SUCCESS) return fail("waiting for generated copy", result);
-        beginPair(state.cadence, images);
+        waitUntil(schedulePair(state.cadence, images, false));
     }
     const auto show = [&](const VkPresentInfoKHR &image, Clock::time_point &shown) {
         std::lock_guard access(queueAccess);

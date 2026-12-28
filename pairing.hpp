@@ -69,9 +69,9 @@ private:
 // The time from one frame to the next in the main loop while the display holds the game back. `shortest` is what the
 // presenter allows per frame. `queue` is how long the last frame lay waiting for the render thread: that much later it
 // could have been simulated. A small rest stays, so that a slow frame does not come late to its flip.
+inline constexpr std::chrono::nanoseconds inputReserve = std::chrono::microseconds(2500);
 inline std::chrono::nanoseconds heldFrame(std::chrono::nanoseconds shortest, std::chrono::nanoseconds queue) {
-    constexpr std::chrono::nanoseconds rest = std::chrono::microseconds(2500);
-    return shortest + std::clamp((queue - rest) / 16, -shortest / 100, shortest / 24);
+    return shortest + std::clamp((queue - inputReserve) / 16, -shortest / 100, shortest / 24);
 }
 
 // Whether the display holds the game back and not the GPU, by the last thirty or so frames. A single slow frame does not
@@ -83,8 +83,10 @@ public:
         // It takes a moment to see that the display is the limit, but only a few frames to see that it is not.
         if (shortest != limit) limit = average = shortest, limits = true;
         average += (std::min(frame, 2 * limit) - average) / 32;
-        // The hold itself makes frames up to 4 % longer.
-        return limits = limit.count() && average <= limit + limit / (limits ? 10 : 20);
+        // Near the ceiling a second limiter can drain the input reserve in one sleep.
+        // Keep the hold through that margin, with hysteresis when resuming it.
+        const auto margin = std::clamp(inputReserve, limit / 10, limit / 4);
+        return limits = limit.count() && average <= limit + (limits ? margin : margin / 2);
     }
 
 private:

@@ -156,7 +156,7 @@ Image generate(VkCommandBuffer cb, float at) {
 
 // The stand-in for XeSS. Its commands follow the scene on the same queue.
 uint32_t presentNumber;
-void holdFrames(std::chrono::nanoseconds) {}
+void holdFrames(std::chrono::nanoseconds, std::chrono::nanoseconds) {}
 uint32_t presentedNumber() { return late ? presentNumber : 0; }
 struct FrameGeneration::Impl {};
 struct Stand {
@@ -481,12 +481,21 @@ void play(const Run& run, VkSurfaceKHR surface, const Interface& ui, const Kept&
         // A busy computer upsets the frames before the presenter gets them.
         const double before = uneven(arrivals, period), after = uneven(flips, even);
         const bool calm = before < 0.1;
-        unsigned cut = 0;
-        for (const auto& e : events) cut += e.pieces.size() > 0 && e.pieces.size() < pieces;
+        unsigned cut = 0, flipped = 0, overlapped = 0;
+        for (const auto& e : events) {
+            if (e.kind == Event::Flip) ++flipped;
+            if (e.pieces.empty()) continue;
+            cut += e.pieces.size() < pieces;
+            const auto end = unsigned(e.pieces.back()) + 1;
+            if (end % pieces == 0 && flipped < (end / pieces - 1) * (most + 1)) ++overlapped;
+        }
         std::printf("%s: %.2f ms between flips, off by %.2f ms%s; %.1f pieces per scene\n", scenario.c_str(), even, after, calm ? "" : ", not judged on this busy computer",
                     double(std::ranges::count_if(events, [](auto& e) { return !e.pieces.empty(); })) / double(run.frames));
         CHECK(!calm || after < even / 4);
-        CHECK(cut);
+        // A small XeSS 2x scene can fit in one piece. Its last command
+        // should still run before the previous pair's real image flips.
+        if (run.xess && run.images == 1) CHECK(overlapped);
+        else CHECK(cut);
     }
 
     releaseSwapchainCopies();

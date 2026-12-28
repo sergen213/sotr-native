@@ -153,29 +153,41 @@ void sampleInput() {
 // sees a reason to wait: finished simulations then lie waiting, one or two frames long. So the main loop itself waits
 // before it reads the input. It loses no images, so it belongs to frame generation and not to the player's choice.
 class Hold {
-    std::atomic<std::chrono::nanoseconds> shortest{}, queue{};
+    std::atomic<std::chrono::nanoseconds> shortest{}, queue{}, period{};
     std::array<Clock::time_point, 8> drawn{}; // Under the lock, by the game's numbers.
-    Clock::time_point last{}; // Only the main loop uses these.
+    Clock::time_point last{}, sampled{}; // Only the main loop uses these.
     DisplayLimit display;
     bool limits{};
 
 public:
-    void limit(std::chrono::nanoseconds frame) { shortest.store(frame, std::memory_order_relaxed); }
+    void limit(std::chrono::nanoseconds frame, std::chrono::nanoseconds pair) {
+        shortest.store(frame, std::memory_order_relaxed);
+        period.store(pair, std::memory_order_relaxed);
+    }
+    void sampling() { sampled = Clock::now(); }
     void draw(uint32_t frame) { drawn[frame % drawn.size()] = Clock::now(); }
     void render(uint32_t frame) { queue.store(Clock::now() - drawn[frame % drawn.size()], std::memory_order_relaxed); }
-    // Whether it is in charge. Then nobody else may wait, whether or not this frame had to.
+    // True when display pacing replaces the vendor's wait.
     bool wait() {
         const auto now = Clock::now();
         const auto frame = shortest.load(std::memory_order_relaxed);
-        const auto due = last + heldFrame(frame, queue.load(std::memory_order_relaxed));
-        const auto begin = limits && frame.count() ? std::max(now, due) : now;
+        const auto queued = queue.load(std::memory_order_relaxed);
+        const auto pair = period.load(std::memory_order_relaxed);
+        auto begin = limits && frame.count() ? std::max(now, last + heldFrame(frame, queued)) : now;
         limits = display.judge(frame, begin - last);
         last = begin;
+        if (pair.count()) {
+            // Anchor the next simulation to the last input, not the start of
+            // XeLL's sleep. Leave XeLL only the fine adjustment, even at the cap:
+            // breaking its feedback at the transition can cost two whole frames.
+            const auto correction = std::clamp((queued - inputReserve / 2) / 4, -pair / 64, pair / 6);
+            begin = std::max(begin, sampled + pair + correction);
+        }
         if (begin > now) {
             std::this_thread::sleep_until(begin - std::chrono::microseconds(100));
             while (Clock::now() < begin) __builtin_ia32_pause(); // The scheduler wakes up late.
         }
-        return limits;
+        return limits && !pair.count();
     }
 } hold;
 
@@ -201,7 +213,8 @@ void beginFrame(void* self, uint32_t unused) {
     markSimulationEnd(); // Of a frame that was not drawn.
     const bool wait = !hold.wait() && lowLatency() != NoLatency;
     withXell([](FramePairs& p) { return simulating = p.simulate(); }, [wait](Xell& x, uint32_t frame) {
-        if (wait) x.sleep(frame); // Now and then it sleeps far too long, also when the hold has done its work.
+        if (wait) x.sleep(frame);
+        hold.sampling();
         x.mark(frame, Xell::Marker::SimulationStart);
     });
     sampleInput();
@@ -294,7 +307,7 @@ bool countFrames(void (*begins)()) {
     return found;
 }
 
-void holdFrames(std::chrono::nanoseconds shortest) { hold.limit(shortest); }
+void holdFrames(std::chrono::nanoseconds shortest, std::chrono::nanoseconds pair) { hold.limit(shortest, pair); }
 
 void useXell(Xell* next) {
     std::unique_lock guard(lock);

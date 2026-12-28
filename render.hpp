@@ -128,8 +128,8 @@ void markPresented(); // After it, also when it only handed the images on.
 void markSubmission(); // Before every submission of the game.
 void markLastSubmission(); // After the one that signals the semaphore of the frame's present.
 // The least time per rendered frame that the presenter allows while it generates images, zero otherwise. Any thread.
-// With low latency on, the game's main loop then waits before it reads the input, instead of letting frames queue up.
-void holdFrames(std::chrono::nanoseconds shortest);
+// For XeSS 2x, also pass the measured period of a complete generated/real pair.
+void holdFrames(std::chrono::nanoseconds shortest, std::chrono::nanoseconds pair = {});
 class Xell;
 // The latency limiter of XeSS frame generation, or null when it stops. Any thread. Waits for a sleep in progress;
 // afterwards nobody uses the old one any more. Anti-Lag 2 pauses meanwhile.
