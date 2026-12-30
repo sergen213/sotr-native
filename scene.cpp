@@ -74,6 +74,7 @@ constexpr VkDeviceSize indexBytes=(blockCount+shadowCascades)*sizeof(uint32_t);
 static_assert(maxDraws<=65536);
 static_assert(uint32_t(CasterMaterial::MaskedAlpha)==6);
 static_assert(uint32_t(CasterMaterial::LayeredTerrain)==9);
+static_assert(uint32_t(CasterMaterial::Unknown)==13);
 constexpr VkDeviceSize materialBytes=64;
 constexpr VkDeviceSize tableBytes=indexBytes+maxDraws*(sizeof(CutoutDraw)+materialBytes);
 bool enabled(const char* key) {
@@ -89,8 +90,7 @@ struct Stream {
     VkDeviceSize offset{};
     uint64_t wanted{}, peak{}; // Triangles, including those that did not fit.
 };
-// The distant cascade stays raster. Its solid ID identifies the sun grid;
-// its unused cutout slot holds a mutually exclusive standalone spot mesh.
+// The distant cascade stays raster, so its solid slot is empty; its cutout slot holds the surface that lamps trace.
 constexpr uint32_t receiverSlot=shadowCascades-1, meshSlot=geometryCount-1, topSlot=geometryCount;
 struct Structure {
     VkAccelerationStructureKHR handle{};
@@ -146,7 +146,7 @@ struct Scene {
     Structure structures[topSlot]{};
     VkDeviceSize placed{}; // End of the sun structures. Free storage follows.
     Demand captureDemand, storageDemand, workDemand;
-    uint32_t weights[geometryCount]{}, limits[geometryCount]{}, triangleLimit{}, gridCapacity{}, lampGridCapacity{};
+    uint32_t weights[geometryCount]{}, limits[geometryCount]{}, triangleLimit{}, lampGridCapacity{};
     uint32_t used{}, draws{};
     Stream streams[geometryCount]{}; // solids first, then cutouts, each near to far
     ShadowMaterials tables[2]{};
@@ -167,7 +167,6 @@ struct Scene {
     CulledStream plan[geometryCount]{};
     bool planned{}, culled{};
     uint64_t surprise{}, lampHold{}, surprises{}; // Frames with a lamp the culling did not expect.
-    uint32_t gridMaxVertex{};
     Kept kept;
     uint32_t history[shadowCascades]{}, reused{}; // One bit per frame: was this layer drawn?
     uint32_t held{}; // Reused layers whose whole structures are still in place.
@@ -260,11 +259,11 @@ struct Build {
             instances.data.deviceAddress=address;
         } else {
             geometry.geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-            geometry.flags=slot<receiverSlot || slot==meshSlot?VK_GEOMETRY_OPAQUE_BIT_KHR:0;
+            geometry.flags=slot<shadowCascades || slot==meshSlot?VK_GEOMETRY_OPAQUE_BIT_KHR:0;
             auto& data=geometry.geometry.triangles;
             data={VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
             data.vertexFormat=VK_FORMAT_R32G32B32_SFLOAT;
-            if(slot==receiverSlot || slot==meshSlot) {
+            if(slot==meshSlot) {
                 data.indexType=VK_INDEX_TYPE_UINT32;
                 data.indexData.deviceAddress=address;
                 data.vertexData.deviceAddress=address+3*count*sizeof(uint32_t);
@@ -338,7 +337,6 @@ VkAccelerationStructureInstanceKHR instanceOf(uint32_t slot) {
     VkAccelerationStructureInstanceKHR instance{};
     instance.accelerationStructureReference=scene.structures[slot].reference;
     // One transform per instance instead of transforming every outer vertex.
-    // The sun grid has its own mask so XFB spot queries never visit it.
     instance.instanceCustomIndex=slot==meshSlot?0:slot;
     instance.mask=slot==meshSlot?0xff:1u<<slot;
     if(slot>=receiverSlot)instance.flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -354,7 +352,6 @@ bool placeInstances(const VkAccelerationStructureInstanceKHR* instances,uint32_t
     return true;
 }
 
-VkDeviceSize gridBytes() { return alignUp(Grid{scene.gridCapacity,gridVertexLimit(scene.gridCapacity)}.bytes(),256); }
 constexpr VkDeviceSize streamStride(uint32_t slot) { return triangleBytes*(slot<shadowCascades?1:2); }
 uint32_t neededTriangles(uint32_t slot) { return uint32_t(std::min<uint64_t>(scene.streams[slot].peak,scene.limits[slot])); }
 // Divide the capture between the streams of the coming frame. The culled copies
@@ -370,7 +367,7 @@ void arrangeStreams() {
         shares[i]={neededTriangles(slot),scene.weights[slot],uint32_t(streamStride(slot))};
         needed+=VkDeviceSize(shares[i].needed)*shares[i].bytes;
     }
-    const auto available=captures->size-gridBytes()-counterBytes-1024;
+    const auto available=captures->size-counterBytes-1024;
     needed+=needed/16; // The next frame can draw a little more.
     const auto copies=std::clamp(scene.copyPeak,available/5,std::max(available/5,available-std::min(available,needed)));
     shareStreams(available-copies,scene.triangleLimit,uint64_t(blockCount)<<blockShift,shares,capacity);
@@ -379,11 +376,6 @@ void arrangeStreams() {
     for(uint32_t i=0;i<geometryCount;++i) {
         auto& stream=scene.streams[i];
         stream.offset=offset;
-        if(i==receiverSlot) {
-            stream.capacity=scene.gridCapacity;
-            offset+=gridBytes();
-            continue;
-        }
         offset+=stream.capacity*streamStride(i);
     }
     scene.counterOffset=offset;
@@ -413,7 +405,7 @@ void renewMemory(uint64_t frame) {
     for(uint32_t i=0;i<geometryCount;++i)copies+=scene.plan[i].wanted*streamStride(i);
     scene.copyPeak=std::max(copies/8*9+1024,scene.copyPeak-scene.copyPeak/256);
     std::fill(std::begin(scene.plan),std::end(scene.plan),CulledStream{});
-    if(wanted)scene.captureDemand.add(wanted+std::max(wanted/4,scene.copyPeak)+gridBytes()+counterBytes+1024,scene.dropped);
+    if(wanted)scene.captureDemand.add(wanted+std::max(wanted/4,scene.copyPeak)+counterBytes+1024,scene.dropped);
     // Without room for the structures casters are missing. Then the captures give up
     // spare room, and the scratch as well: builds in several batches and shorter ray
     // lists only cost time.
@@ -491,7 +483,7 @@ bool openMemory(const Device& d,VkDeviceSize budget,VkDeviceSize largest,VkExten
                      std::min<VkDeviceSize>(880ull<<20,room/100*53)&~255ull,largest) ||
        !workspace.open(d,shader|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                        std::min<VkDeviceSize>(336ull<<20,room/100*18)&~255ull,largest))return false;
-    if(captures->address%16 || captures->size<=gridBytes()+(1ull<<20))return false;
+    if(captures->address%16 || captures->size<=(1ull<<20))return false;
     arrangeStreams();
     std::fprintf(stderr,"[SOTR] RT scene: %.0f MiB for captures, %.0f structures, %.0f scratch and filter, %.0f history; may grow to %.0f MiB\n",
                  double(captures->size)/(1<<20),double(storage->size)/(1<<20),double(workspace->size)/(1<<20),
@@ -554,10 +546,9 @@ bool initialize(const Device& d) {
         const auto crowd=large?maxTriangles:std::min<uint64_t>(limit,sceneBudget(localHeap,shared)/512);
         for(uint32_t i=0;i<geometryCount;++i)
             scene.limits[i]=uint32_t(shared || (large && i%shadowCascades==2)?limit:crowd*desktop[i]/120);
-        // The spacing of the surface grid follows from this limit, and with it the
+        // The spacing of the lamps' surface grid follows from this limit, and with it the
         // picture. Keep it independent of how much memory the casters take.
-        scene.gridCapacity=shared?84'000:uint32_t(std::min<uint64_t>(540'000,sceneBudget(localHeap,shared)/4267))&~15u;
-        scene.lampGridCapacity=shared?scene.gridCapacity:uint32_t(std::min<uint64_t>(1'500'000,limit));
+        scene.lampGridCapacity=shared?84'000u&~15u:uint32_t(std::min<uint64_t>(1'500'000,limit));
         if(openMemory(d,bytes,largest,extent)) {
             scene.epochIndex=casterFrame()%std::size(scene.tables);
             scene.maxFeedbackBytes=xfb.maxTransformFeedbackBufferSize;
@@ -651,7 +642,8 @@ void sealMaterials() {
                 continue;
             }
             const auto before=m.textureCount;
-            uint32_t texture=bindTexture(draw.data.image);
+            const bool unknown=draw.data.material==CasterMaterial::Unknown;
+            uint32_t texture=unknown && before?0:bindTexture(draw.data.image);
             if(draw.data.mask.imageView && texture!=maxCutoutTextures) {
                 const auto mask=bindTexture(draw.data.mask);
                 if(mask==maxCutoutTextures) {
@@ -819,7 +811,7 @@ uint32_t placeCopies(bool culled) {
     return mask;
 }
 
-bool buildGeometry(VkCommandBuffer cb,ShadowFrame& target,uint32_t gridMaxVertex,uint32_t meshTriangles=0) {
+bool buildGeometry(VkCommandBuffer cb,ShadowFrame& target,uint32_t gridMaxVertex=0,uint32_t meshTriangles=0) {
     if(meshTriangles) {
         const auto instance=instanceOf(meshSlot);
         if(!placeInstances(&instance,1))return false;
@@ -1111,10 +1103,9 @@ static Grid gridFor(VkExtent2D size,uint32_t capacity,uint32_t& step) {
         if(triangles<=capacity)return {uint32_t(triangles),(columns+1)*(rows+1)};
     }
 }
-// The raster caster pass can omit visible relief. Add those surfaces to the
-// same BLAS, without replacing off-screen, animated or alpha-tested casters.
+// What the camera sees, as casters for lamps whose own ones are out of reach.
 static bool writeGrid(VkCommandBuffer cb,const ShadowFrame& light,VkDeviceSize offset,
-                      const Grid& mesh,uint32_t cascades,uint32_t step) {
+                      const Grid& mesh,uint32_t step) {
     const auto& depth=light.depth;
     const auto& camera=light.constants[0];
     const uint32_t columns=1+(depth.size.width-2)/step,rows=1+(depth.size.height-2)/step;
@@ -1127,8 +1118,7 @@ static bool writeGrid(VkCommandBuffer cb,const ShadowFrame& light,VkDeviceSize o
         }
     }
     const VkDescriptorBufferInfo vertices{captures->buffer,offset,mesh.bytes()};
-    const VkDescriptorImageInfo source{VK_NULL_HANDLE,depth.view,
-        cascades?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:depth.layout};
+    const VkDescriptorImageInfo source{VK_NULL_HANDLE,depth.view,depth.layout};
     const VkDescriptorBufferInfo projection{camera.buffer,camera.offset,cameraBytes};
     VkWriteDescriptorSet writes[3]{};
     for(uint32_t i=0;i<std::size(writes);++i) {
@@ -1143,19 +1133,19 @@ static bool writeGrid(VkCommandBuffer cb,const ShadowFrame& light,VkDeviceSize o
     barrier(cb,buildInput|captureWrite()|computeWrite,computeWrite);
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,scene.meshPipeline);
     vkCmdPushDescriptorSetKHR(cb,VK_PIPELINE_BIND_POINT_COMPUTE,scene.meshLayout,0,std::size(writes),writes);
-    const uint32_t grid[]={step,cascades};
-    vkCmdPushConstants(cb,scene.meshLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(grid),grid);
+    vkCmdPushConstants(cb,scene.meshLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(step),&step);
     vkCmdDispatch(cb,(columns+7)/8,(rows+7)/8,1);
     if(profileLevel())profileEffect(cb,"companion: receiver grid");
     return true;
 }
 // Place this frame's builds with every caster, as a lamp can ask for all of them
 // after the culling. Until more memory arrives, the farthest cascades stay out.
-static bool fitStructures(const Grid& grid) {
+static bool fitStructures() {
     Need needs[meshSlot];
     VkDeviceSize total=0,largest=0;
     for(uint32_t i=0;i<meshSlot;++i) {
-        needs[i]=i==receiverSlot?needOf(i,grid.triangles,grid.maxVertex):needOf(i,scene.streams[i].count);
+        if(i==receiverSlot)continue;
+        needs[i]=needOf(i,scene.streams[i].count);
         total+=needs[i].structure;
         largest=std::max(largest,needs[i].scratch);
     }
@@ -1177,7 +1167,7 @@ static bool fitStructures(const Grid& grid) {
         scene.pending[layer].clear();
         scene.incomplete|=1u<<layer;
     }
-    return total<=storage->size && needs[receiverSlot].scratch<=scratchRoom && placeStructures(needs);
+    return total<=storage->size && placeStructures(needs);
 }
 bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t cascades,ShadowFrame& sun) {
     std::unique_lock lock(mutex);
@@ -1276,11 +1266,7 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     const auto bytes=filterBytes(sun.mask.size.width,sun.mask.size.height);
     sun.lists=listRoom(sun.mask.size);
     scene.sunDeferred=quality<2 || bytes>workspace->size;
-    Grid grid;
-    uint32_t step=5-quality;
-    if(!scene.sunDeferred && (scene.streams[0].count || scene.streams[shadowCascades].count))
-        grid=gridFor(sun.depth.size,scene.streams[receiverSlot].capacity,step);
-    if(!fitStructures(grid)) {
+    if(!fitStructures()) {
         scene.used=0;
         return false;
     }
@@ -1312,16 +1298,13 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
     } else scene.incomplete|=shorter;
     sun.completeLayers=sun.tracedLayers&~scene.incomplete;
     if(scene.materials().drawCount)waitForTransfers(cb);
-    if(!(sun.tracedLayers&1u) || (grid.triangles && !writeGrid(cb,sun,scene.streams[receiverSlot].offset,grid,cascades,step)))grid={};
-    scene.streams[receiverSlot].count=grid.triangles;
-    scene.used+=grid.triangles;
     const bool overflow=scene.dropped || scene.unbound || scene.excessDraws;
     if(++scene.builds==1 || scene.builds%600==0 || (overflow && !scene.reportedOverflow)) {
         std::fprintf(stderr,"[SOTR] sun RT frame %lu: %u XFB draws, %u BLAS triangles, %u skipped draws, %u unbound cutouts, %u draw table overflow, %lu triangles over capacity, %lu overlaps, %lu early receivers recovered, %lu late passes, %lu caster timeouts\n",
                      frame,scene.draws,scene.used,scene.skipped,scene.unbound,scene.excessDraws,scene.dropped,scene.overlaps,scene.early,scene.late,scene.timeouts);
         const auto& s=scene.streams;
-        std::fprintf(stderr,"[SOTR] sun geometry solid+cutout: L0 %u+%u L1 %u+%u L2 %u+%u, %u surface triangles, %u textures, %u records, requested/traced/complete masks %x/%x/%x\n",
-                     s[0].count,s[4].count,s[1].count,s[5].count,s[2].count,s[6].count,s[receiverSlot].count,
+        std::fprintf(stderr,"[SOTR] sun geometry solid+cutout: L0 %u+%u L1 %u+%u L2 %u+%u, %u textures, %u records, requested/traced/complete masks %x/%x/%x\n",
+                     s[0].count,s[4].count,s[1].count,s[5].count,s[2].count,s[6].count,
                      scene.materials().textureCount,scene.materials().drawCount,requested,sun.tracedLayers,sun.completeLayers);
         if(scene.stripCount)std::fprintf(stderr,"[SOTR] bounded restart strips: %u\n",scene.stripCount);
         if(scene.reuses)std::fprintf(stderr,"[SOTR] far cascade held in %lu frames\n",scene.reuses);
@@ -1330,9 +1313,8 @@ bool buildScene(const Device& d,VkCommandBuffer cb,uint64_t frame,uint32_t casca
                      double(workspace->size)/(1<<20));
         scene.reportedOverflow|=overflow;
     }
-    scene.gridMaxVertex=grid.maxVertex;
     planCasters(d,frame);
-    if(!buildGeometry(cb,sun,grid.maxVertex))return false;
+    if(!buildGeometry(cb,sun))return false;
     if(!scene.sunDeferred)sun.filter={workspace->buffer,0,bytes};
     sun.history={scene.lasting.buffer,scene.historyOffset,scene.historyBytes};
     scene.tracedLayers=sun.tracedLayers;
@@ -1369,7 +1351,7 @@ bool buildReceivers(const Device& d,VkCommandBuffer cb,uint64_t frame,ShadowFram
                 const auto mask=placeCopies(false);
                 vkCmdUpdateBuffer(cb,arena.buffer(),scene.table.offset+(blockCount+receiverSlot)*sizeof(mask),sizeof(mask),&mask);
             }
-            recordBuilds(cb,scene.gridMaxVertex);
+            recordBuilds(cb);
             scene.sunDeferred=scene.culled=false;
         }
         light.scene=scene.tlas;
@@ -1402,7 +1384,7 @@ bool buildReceivers(const Device& d,VkCommandBuffer cb,uint64_t frame,ShadowFram
     // not: only the sun's command buffer writes and reads them.
     const bool gridFits=grid.bytes()<=scene.culledBytes;
     const auto workspaceNeed=need.scratch+scene.scratchAlignment;
-    scene.captureDemand.add((grid.bytes()+1024)*5+gridBytes(),!gridFits);
+    scene.captureDemand.add((grid.bytes()+1024)*5,!gridFits);
     scene.storageDemand.add(need.structure,need.structure>storage->size);
     scene.workDemand.add(workspaceNeed,workspaceNeed>workspace->size);
     scene.workDemand.least=std::max(scene.workDemand.least,workspaceNeed);
@@ -1416,7 +1398,7 @@ bool buildReceivers(const Device& d,VkCommandBuffer cb,uint64_t frame,ShadowFram
         scene.meshOverlaps=!apart;
     }
     if(scene.meshOverlaps && scene.held)return false;
-    if(!writeGrid(cb,light,scene.culledOffset,grid,0,step) || !buildGeometry(cb,light,grid.maxVertex,grid.triangles))return false;
+    if(!writeGrid(cb,light,scene.culledOffset,grid,step) || !buildGeometry(cb,light,grid.maxVertex,grid.triangles))return false;
     if(scene.sunCommand==cb)scene.sunCommand={};
     scene.meshCommand=cb;
     scene.meshDepth=depth.view;

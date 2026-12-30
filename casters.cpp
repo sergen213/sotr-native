@@ -491,14 +491,12 @@ struct Vertex {
         VkShaderModule module{};
         return vkCreateShaderModule(device, &info, nullptr, &module) == VK_SUCCESS ? module : VkShaderModule{};
     }
-    VkShaderModule variant(CasterMaterial material) {
-        const unsigned location = uvLocation(material);
+    VkShaderModule variant(unsigned location) {
         std::call_once(init[location], [&] { modules[location] = compile(device, capturePosition(source, location)); });
         return modules[location];
     }
     // Null when the shader has outputs that the geometry shader cannot forward.
-    const Interface* directVariant(CasterMaterial material, VkShaderModule& module) {
-        const unsigned location = uvLocation(material);
+    const Interface* directVariant(unsigned location, VkShaderModule& module) {
         std::call_once(directInit[location], [&] {
             directModules[location] = compile(device, capturePosition(source, location, &interfaces[location]));
         });
@@ -559,7 +557,7 @@ void rememberCasterShader(VkShaderModule module, const VkShaderModuleCreateInfo&
     if (!module || !info.pCode || info.codeSize % sizeof(uint32_t)) return;
     Words code(info.pCode, info.codeSize / sizeof(uint32_t));
     if (!isVertex(code)) {
-        // Only translated fragment programs with known discard equations.
+        // Fragment programs with translated discard equations.
         CasterMaterial material;
         switch (hash) {
             case 0x1db85747f032e440: material = CasterMaterial::Alpha; break;
@@ -575,7 +573,7 @@ void rememberCasterShader(VkShaderModule module, const VkShaderModuleCreateInfo&
             case 0x3c6c56bff16d85f6: material = CasterMaterial::Layered; break;
             case 0xd72e9357cf878dff: material = CasterMaterial::LayeredDetail; break;
             case 0x0301d39cce46ea58: material = CasterMaterial::LayeredTerrain; break;
-            default: return;
+            default: material = CasterMaterial::Unknown;
         }
         std::lock_guard guard(mutex);
         fragments.emplace(module, material);
@@ -630,6 +628,9 @@ void trackCasterPipeline(const Device& gpu, VkPipeline original, const VkGraphic
         vertex = it->second;
         if (!vertex->device) vertex->device = gpu.device;
     }
+    // Nothing samples the UV of an unknown one, but its stream has room for one.
+    unsigned location = Vertex::uvLocation(material);
+    if (material == CasterMaterial::Unknown && !vertex->variant(location)) location = 2;
     const bool restart = info.pInputAssemblyState->primitiveRestartEnable;
     // Only solid streams have a fixed 48-byte triangle and no UV ranges.
     if (restart && (material != CasterMaterial::Opaque ||
@@ -643,7 +644,7 @@ void trackCasterPipeline(const Device& gpu, VkPipeline original, const VkGraphic
     feedback.strip = info.pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     feedback.restart = restart;
     // Only feedback counts the triangles that a restarted strip leaves out.
-    const auto* io = feedback.direct && !restart ? vertex->directVariant(material, stages[vs].module) : nullptr;
+    const auto* io = feedback.direct && !restart ? vertex->directVariant(location, stages[vs].module) : nullptr;
     if (io) {
         auto& gs = stages[variant.stageCount++];
         gs = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -659,7 +660,7 @@ void trackCasterPipeline(const Device& gpu, VkPipeline original, const VkGraphic
     }
     if (!feedback.pipeline) {
         feedback.direct = {};
-        stages[vs].module = vertex->variant(material);
+        stages[vs].module = vertex->variant(location);
         if (!stages[vs].module || vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &variant, nullptr,
                                                             &feedback.pipeline) != VK_SUCCESS) return;
     }

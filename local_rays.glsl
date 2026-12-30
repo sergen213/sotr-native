@@ -28,7 +28,7 @@ uint cascade;
 float mipFraction;
 float contact(vec3 origin, vec3 direction, float start, float stop) {
     rayQueryEXT ray;
-    // The instance mask excludes other cascades and the sun receiver mesh.
+    // The instance mask excludes other cascades.
     // Opaque hits finish in hardware; only two-sided cutouts need an alpha test.
     uint flags = spacing == 0 ? gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT
                               : gl_RayFlagsCullNoOpaqueEXT;

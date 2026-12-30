@@ -39,16 +39,14 @@ layout(binding = 11, std430) buffer Rays { Ray list[]; };
 
 uint cascade;
 float mipFraction;
-float sheetContact(float t) { return smoothstep(0.5, 1.0, t) * (1.0 - smoothstep(175.0, 250.0, t)); }
-// Return distance and occlusion. Keep partial contacts separate so a
-// fading camera sheet cannot hide a solid caster farther along the ray.
+// Return distance and occlusion. Only the game's casters block the sun: a surface made from the camera's
+// depth catches or misses each blade of grass by the jitter of the frame, and its shadows blink.
 vec2 blocker(vec3 origin, vec3 direction) {
     rayQueryEXT ray;
-    vec2 contact = vec2(0);
     // Stop at the first accepted blocker, as in the directional DXR pass.
     // Instance masks select a single light projection, including its cutouts.
     // Only opaque XFB is single-sided. Hardware resolves those hits directly.
-    uint instances = (1u << cascade) | (cascade == 0u ? 8u : 0u);
+    uint instances = 1u << cascade;
 #ifdef CUTOUTS
     if (mipFraction < 1.0) instances |= 16u << cascade;
 #endif
@@ -59,24 +57,16 @@ vec2 blocker(vec3 origin, vec3 direction) {
     const uint flags = rays > 0 ? gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsCullNoOpaqueEXT;
     rayQueryInitializeEXT(ray, casters, flags, instances, origin, 0.0, direction, 1e32);
     while (rayQueryProceedEXT(ray)) {
-        uint geom = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false);
-        if (geom == 3u) {
-            // A camera depth sheet has no off-screen continuation. It can
-            // establish a contact, not a distant wall or its own silhouette.
-            float t = rayQueryGetIntersectionTEXT(ray, false);
-            float w = sheetContact(t);
-            if (w == 1.0) rayQueryConfirmIntersectionEXT(ray);
-            else if (w > contact.y) contact = vec2(t, w);
-        }
 #ifdef CUTOUTS
+        uint geom = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false);
         // Directional ShadowLib c25.x adds three mip levels on High, zero on Ultra.
-        else if (geom == cascade + 4u &&
+        if (geom == cascade + 4u &&
                  covered(geom, rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
                          rayQueryGetIntersectionBarycentricsEXT(ray, false), mipFraction, rays == 1 ? 3.0 : 0.0))
             rayQueryConfirmIntersectionEXT(ray);
 #endif
     }
     return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT
-        ? contact : vec2(rayQueryGetIntersectionTEXT(ray, true), 1.0);
+        ? vec2(0) : vec2(rayQueryGetIntersectionTEXT(ray, true), 1.0);
 }
 

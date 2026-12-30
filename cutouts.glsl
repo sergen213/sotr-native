@@ -40,6 +40,10 @@ bool covered(uint geometry, uint primitive, vec2 bary, float mipFraction, float 
     }
     if (lo == drawCount) return false;
     Material m = material[lo];
+    if (m.kind == 13u) { // CasterMaterial::Unknown
+        unknownMask = true;
+        return false;
+    }
     // A texture outside the descriptor budget leaves the cascade incomplete.
     uint tex = m.tex & 0xffffu;
     if (tex >= textureLimit || m.cutoff < 0.0) return false;

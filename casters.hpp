@@ -4,7 +4,10 @@
 namespace sotr {
 enum class CasterMaterial : uint32_t {
     Opaque, Alpha, Red, InstanceAlpha, ScaledAlpha, SelectAlpha, MaskedAlpha,
-    Layered, LayeredDetail, LayeredTerrain, Fade, FadeAlpha, FadeScaledAlpha
+    Layered, LayeredDetail, LayeredTerrain, Fade, FadeAlpha, FadeScaledAlpha,
+    // Its holes cannot be computed. Where a ray meets it, the pixel keeps the game's own shadow. Leaving such a
+    // draw out instead would switch every shadow of its cascade each time it comes or goes.
+    Unknown
 };
 constexpr bool textured(CasterMaterial material) {
     return material!=CasterMaterial::Opaque && material!=CasterMaterial::Fade;

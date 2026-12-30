@@ -2,11 +2,13 @@
 
 Older versions are described in the [GitHub releases](https://github.com/sergen213/sotr-native/releases).
 
-## 0.5.1 (unreleased)
+## 0.5.1 (2026-12-30)
 
 ### Fixed
 
 - After about 11 minutes, a small copy of the picture moved across the screen and grew and shrank until you restarted the game, and a few minutes later the game could crash. Version 0.5.0 changed two bytes of the game's code to allow very small XeSS sizes, and the game reacts to that. It is no longer changed.
+- With ray-traced sun shadows, small patches of shadow on grass, leaves and crops switched on and off every frame, also while you stood still.
+- Plants with a kind of shadow that the rays do not support changed the look of all other sun shadows at that distance whenever one came into view or left it. Now only the spots behind such a plant use the game's own shadow.
 
 ### Changed
 

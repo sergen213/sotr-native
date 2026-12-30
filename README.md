@@ -4,6 +4,10 @@ An unofficial Vulkan layer for Feral Interactive’s **native Linux Steam releas
 
 You need an installed copy of the game. This is not a game port, a Proton mod or a recreation of the Windows renderer. It contains no game files. The shadow effects differ from the Windows version, which has no ray-traced global illumination or reflections.
 
+## New in 0.5.1
+
+**Update from 0.5.0.** After about 11 minutes, that version showed a small copy of the picture moving across the screen, and a few minutes later the game could crash. Both are fixed. Sun shadows on grass and leaves no longer flicker. XeSS loses its Ultra Performance mode, which had caused the first problem.
+
 ## New in 0.5.0
 
 - **Intel XeSS, native on Linux.** Upscaling and frame generation come from Intel’s own, unchanged DLLs, without Wine or Proton, and also run on AMD cards. At the same render size, XeSS upscaling was 15% faster here than FSR 4.1.2 INT8.

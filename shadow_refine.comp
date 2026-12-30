@@ -126,12 +126,9 @@ void main() {
     barrier();
     if (wanted == ~0u) return;
 #endif
-    if (!wants) {
-        if ((light & partialHit) != 0u) data[dst].x = light & ~partialHit;
-        return;
-    }
+    if (!wants) return;
     receive(pixel);
-    const vec2 hit = vec2(t, (light & partialHit) != 0u ? sheetContact(t) : float(t > 0.0));
+    const vec2 hit = vec2(t, float(t > 0.0));
 #ifdef CUTOUTS
     unknownMask = (own & unknownHit) != 0u;
 #endif

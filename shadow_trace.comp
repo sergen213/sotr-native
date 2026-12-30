@@ -37,9 +37,10 @@ void main() {
     // Carry an uncertain miss through both spatial and history filtering.
     const float weight = confidence * (missing ? -coverage : coverage);
     uint light = packHalf2x16(vec2(visibility, min(32.0, solarRadius * (hit.x * hit.y) / footprint)));
-    if (hit.y > 0.0 && hit.y < 1.0) light |= partialHit;
-    if (overlap) light |= overlapping;
-    if (overlap || (light & partialHit) != 0u) first |= special;
+    if (overlap) {
+        light |= overlapping;
+        first |= special;
+    }
     data[dst] = uvec2(light, surface | packSnorm4x8(vec4(0, 0, 0, weight)));
     firstHit(dst) = first;
 }

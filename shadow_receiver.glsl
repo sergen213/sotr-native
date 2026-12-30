@@ -7,8 +7,8 @@ const uint noRay = ~0u, unknownHit = 0x80000000u, special = 0x40000000u;
 // A hit at zero must differ from a miss. The clamps lie far outside what changes a result.
 uint packHit(vec2 hit) { return hit.y > 0.0 ? floatBitsToUint(clamp(hit.x, 1e-18, 1e9) * exp2(-32.0)) : 0u; }
 float hitDistance(uint hit) { return uintBitsToFloat(hit & 0x3fffffffu) * exp2(32.0); }
-// Bits of a special pixel that no visibility or radius uses. They are gone before the filter runs.
-const uint partialHit = 0x8000u, overlapping = 0x80000000u;
+// A bit of a special pixel that no visibility or radius uses. It is gone before the filter runs.
+const uint overlapping = 0x80000000u;
 vec3 reconstruct(vec2 fragment, float depth) {
     float z = 1.0 / max(depth * c[18].x + c[18].y, 1e-6);
     vec2 uv = fragment * c[42].zw + c[42].xy;

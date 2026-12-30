@@ -698,11 +698,7 @@ void readRows(void* out,const unsigned char* mapped,size_t rows){
 }
 // The cutout programs use set 1, with tightly packed vec4 rows in UBOs 0 and 2.
 // Copy only the current draw's constants while its descriptor mapping is live.
-bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cutout& out){
-    std::shared_lock guard(resources.mutex);
-    const auto it=resources.sets.find(set.set);
-    if(!it || it->dynamicCount!=set.count)return false;
-    const auto& b=*it;
+bool readCutout(const BoundSet& set,const Bindings& b,CasterMaterial material,uint32_t instances,Cutout& out){
     using M=CasterMaterial;
     const bool dual=material==M::MaskedAlpha || material==M::Layered ||
                     material==M::LayeredDetail || material==M::LayeredTerrain;
@@ -771,6 +767,28 @@ bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cu
     };
     if(dual)return bind(out.image,5) && bind(out.mask,material==M::Layered?3:4);
     return bind(out.image,fade || material==M::FadeAlpha?4:3);
+}
+bool getCutout(const BoundSet& set,CasterMaterial material,uint32_t instances,Cutout& out){
+    std::shared_lock guard(resources.mutex);
+    const auto it=resources.sets.find(set.set);
+    if(!it || it->dynamicCount!=set.count)return false;
+    const auto& b=*it;
+    if(material!=CasterMaterial::Unknown && readCutout(set,b,material,instances,out))return true;
+    if(!textured(material))return false;
+    // The rays read neither, but every material needs a valid texture and constants.
+    static_cast<CutoutMaterial&>(out)={{},{},buffer(set,b,0),1,CasterMaterial::Unknown};
+    out.visible=true;
+    out.instanceCount=0;
+    for(unsigned slot=3;slot<8;++slot) {
+        const auto& in=b.images[slot];
+        if(!out.image.imageView && in.imageView && (in.imageLayout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+           in.imageLayout==VK_IMAGE_LAYOUT_GENERAL)) {
+            out.image.imageView=in.imageView;
+            out.image.imageLayout=in.imageLayout;
+        }
+        if(!out.image.sampler)out.image.sampler=in.sampler;
+    }
+    return out.image.imageView && out.image.sampler && out.constants.buffer && out.constants.range>=16;
 }
 template<class Draw>
 void captureDraw(VkCommandBuffer cb,uint32_t count,uint32_t instances,uint32_t firstInstance,bool indexed,Draw draw){
