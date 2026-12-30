@@ -170,3 +170,11 @@ On supported hardware, ray-traced shadows start at **High**. Everything else in 
 - [Compatibility](docs/compatibility.md): what each feature needs, what happens without it, and switches for troubleshooting.
 - [The game's engine](docs/engine.md), [its render passes](docs/passes.md) and [what can be left out](docs/visibility.md).
 - [Changelog](CHANGELOG.md)
+
+## Contributing
+
+Improvements are welcome here, as pull requests to this repository. Please don't publish your own version. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
+## Licence
+
+Source-available, all rights reserved. You may use SOTR Native for free, read its code, and fork it to prepare pull requests. You may not sell it, use it commercially, or publish copies or versions of your own. The [LICENSE](LICENSE) has the exact terms. Third-party parts keep their own licences.
