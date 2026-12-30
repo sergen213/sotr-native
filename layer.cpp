@@ -1594,7 +1594,6 @@ VkResult createInstance(const VkInstanceCreateInfo* i,const VkAllocationCallback
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     active=game();
     if(active){
-        allowSmallScales();
         if(i->pApplicationInfo)app=*i->pApplicationInfo;
         const bool newUpscalers=enabled("SOTR_FSR") && (enabled("SOTR_FSR4") || enabled("SOTR_XESS"));
         app.apiVersion=std::max(app.apiVersion,newUpscalers ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2);

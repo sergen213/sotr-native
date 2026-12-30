@@ -2,6 +2,16 @@
 
 Older versions are described in the [GitHub releases](https://github.com/sergen213/sotr-native/releases).
 
+## 0.5.1 (unreleased)
+
+### Fixed
+
+- After about 11 minutes, a small copy of the picture moved across the screen and grew and shrank until you restarted the game, and a few minutes later the game could crash. Version 0.5.0 changed two bytes of the game's code to allow very small XeSS sizes, and the game reacts to that. It is no longer changed.
+
+### Changed
+
+- XeSS no longer offers Ultra Performance, which needed that change, and its Performance mode renders 20 instead of 19% of the pixels. If you used Ultra Performance, you now get Performance.
+
 ## 0.5.0 (2026-12-28)
 
 ### Added

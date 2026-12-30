@@ -1,4 +1,5 @@
 #include "menu.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -73,8 +74,9 @@ Settings readSettings() {
         cortao = adaptive = diagnostics = level = light = reflections = 0;
         scale = {0, 0};
     }
-    // XeSS goes down to a ninth of the pixels.
+    // Version 0.5.0 saved sizes down to 112. The game allows no less than 200.
     if (scale.quality < 100 || scale.quality > 1000 || scale.restore < 100 || scale.restore > 1000) scale = {};
+    else scale = {std::max(scale.quality, 200u), std::max(scale.restore, 200u)};
     if (level < 1 || level > 3) level = 2;
     if (light > 3) light = 0;
     if (latency > highest[Latency]) latency = NoLatency;

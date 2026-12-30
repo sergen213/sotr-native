@@ -51,6 +51,10 @@ bool regression() {
             return all.find("upscaler=2\nframe_generation=1\nlow_latency=1\n") != all.npos && all.find("fsr=") == all.npos &&
                    upscaler() == Fsr4Int8 && generator() == FsrGenerator && lowLatency() == AntiLag && selected(Diagnostics);
         }) &&
+        write("upscaler=4\nquality=112\nrestore=189\n") && session("sizes of 0.5.0 that the game does not allow", everything, [] {
+            return savedScale().quality == 200 && savedScale().restore == 200; }) &&
+        write("upscaler=4\nquality=99\nrestore=1000\n") && session("a size that never existed", everything, [] {
+            return !savedScale().quality; }) &&
         write("fsr=0\ngeneration=0\nshadows=0\n") && session("off", plain, [] {
              select(Upscaling, Fsr4Int8, savedScale());
              return !upscaler() && !selected(Upscaling) && !shadowQuality();

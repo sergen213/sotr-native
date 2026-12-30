@@ -122,11 +122,11 @@ constexpr Literal generatorNames[] = {"Off", "FSR 2x", "XeSS 2x", "FSR 3x", "XeS
 constexpr Literal latencyNames[] = {"Off", "AMD Anti-Lag 2", "Intel XeLL"};
 constexpr Literal gradeNames[] = {"Off", "Medium", "High", "Ultra"};
 // ResolutionModifier is an area fraction in thousandths, not a linear percentage. AMD and Intel
-// give the same names to different fractions; zero: that vendor has no such mode. The game rounds
-// down, so the last one is a little more than a ninth, below which XeSS refuses to work.
+// give the same names to different fractions; zero: that vendor has no such mode. The game itself
+// allows no less than 200, so XeSS Performance is a little larger than Intel's 189.
 constexpr struct Preset { Literal name; unsigned fsr, xess; } presets[] = {
     {"Native AA", 1000, 1000}, {"Ultra Quality Plus", 0, 592}, {"Ultra Quality", 600, 444}, {"Quality", 450, 346},
-    {"Balanced", 346, 250}, {"Performance", 250, 189}, {"Ultra Performance", 0, 112}};
+    {"Balanced", 346, 250}, {"Performance", 250, 200}};
 
 // What a Display row offers right now. It depends on the device and on the other rows.
 struct Choices {
